@@ -1,0 +1,15 @@
+{
+    "version": "0.2.0",
+    "configurations": [
+        {
+            "name": "FEditor (Debug x64)",
+            "type": "cppvsdbg",
+            "request": "launch",
+            "program": "${workspaceFolder}/build/vscode/Debug/FEditor.exe",
+            "cwd": "${workspaceFolder}",
+            "args": [],
+            "console": "internalConsole",
+            "preLaunchTask": "FEditor: Build Debug"
+        }
+    ]
+}

@@ -1,0 +1,17 @@
+#pragma once
+
+#include <filesystem>
+#include <stop_token>
+#include <string>
+#include <string_view>
+
+#include "syntax.h"
+
+struct FormatResult {
+    std::string text;
+    std::wstring error;
+};
+
+bool CanFormat(Language language);
+FormatResult FormatDocument(Language language, const std::filesystem::path& path,
+                            std::string text, std::string_view eol, std::stop_token stop);

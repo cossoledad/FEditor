@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(FEditor VERSION 0.1.0 LANGUAGES CXX RC)
+project(FEditor VERSION 0.2.0 LANGUAGES CXX RC)
 
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "Windows" OR NOT MSVC OR
    NOT CMAKE_CXX_COMPILER_ARCHITECTURE_ID STREQUAL "x64")
@@ -46,9 +46,10 @@ add_library(editor_lexers STATIC ${lexilla_support} ${lexers})
 target_include_directories(editor_lexers PUBLIC "${lexilla_SOURCE_DIR}/include"
     PRIVATE "${lexilla_SOURCE_DIR}/lexlib" "${scintilla_SOURCE_DIR}/include")
 
-add_executable(FEditor WIN32 src/editor.cpp src/text_io.cpp src/syntax.cpp src/editor.rc
-    src/editor.manifest)
-target_include_directories(FEditor PRIVATE "${lexilla_SOURCE_DIR}/lexlib")
+add_executable(FEditor WIN32 src/editor.cpp src/text_io.cpp src/syntax.cpp src/document_format.cpp
+    src/editor.rc src/editor.manifest assets/feditor.ico)
+set_source_files_properties(src/editor.rc PROPERTIES OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/assets/feditor.ico")
+target_include_directories(FEditor PRIVATE "${lexilla_SOURCE_DIR}/lexlib" assets)
 target_compile_options(FEditor PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/W4>)
 target_link_libraries(FEditor PRIVATE scintilla_win editor_lexers comdlg32 comctl32 shell32)
 
@@ -59,6 +60,12 @@ if(BUILD_TESTING)
     target_compile_options(text_io_test PRIVATE /W4)
     target_link_libraries(text_io_test PRIVATE scintilla_win)
     add_test(NAME text_io_round_trip COMMAND text_io_test)
+
+    add_executable(document_format_test tests/document_format_test.cpp src/document_format.cpp)
+    target_include_directories(document_format_test PRIVATE src)
+    target_compile_options(document_format_test PRIVATE /W4)
+    target_link_libraries(document_format_test PRIVATE ole32)
+    add_test(NAME document_format COMMAND document_format_test)
 endif()
 
 install(TARGETS FEditor RUNTIME DESTINATION .)

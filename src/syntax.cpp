@@ -12,10 +12,7 @@
 
 extern const Lexilla::LexerModule lmCPP, lmPython, lmBash, lmJSON, lmXML;
 
-namespace {
-enum class Language { plain, c, cpp, javascript, python, bash, json, xml };
-
-Language Detect(const std::filesystem::path& path) {
+Language DetectLanguage(const std::filesystem::path& path) {
     auto ext = path.extension().wstring();
     std::ranges::transform(ext, ext.begin(), [](wchar_t c) { return static_cast<wchar_t>(std::towlower(c)); });
     if (ext == L".c") return Language::c;
@@ -30,6 +27,7 @@ Language Detect(const std::filesystem::path& path) {
     return Language::plain;
 }
 
+namespace {
 constexpr COLORREF keyword = RGB(86, 48, 150);
 constexpr COLORREF comment = RGB(85, 110, 92);
 constexpr COLORREF string = RGB(151, 58, 38);
@@ -45,10 +43,10 @@ void Keywords(HWND editor, const char* words) {
 }
 }
 
-bool HasSyntax(const std::filesystem::path& path) { return Detect(path) != Language::plain; }
+bool HasSyntax(const std::filesystem::path& path) { return DetectLanguage(path) != Language::plain; }
 
 void ApplySyntax(HWND editor, const std::filesystem::path& path, bool enabled) {
-    const auto language = enabled ? Detect(path) : Language::plain;
+    const auto language = enabled ? DetectLanguage(path) : Language::plain;
     const Lexilla::LexerModule* module = nullptr;
     switch (language) {
     case Language::c:

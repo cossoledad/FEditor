@@ -1,5 +1,7 @@
 # FEditor
 
+<img src="assets/feditor.png" alt="FEditor 像素图标" width="72">
+
 FEditor 是一个 Windows x64 单文档便携文本编辑器。普通源码和日志可编辑，文件读取和解码在后台分块进行。
 
 | 操作 | 快捷键 |
@@ -7,6 +9,7 @@ FEditor 是一个 Windows x64 单文档便携文本编辑器。普通源码和�
 | 新建、打开 | `Ctrl+N`、`Ctrl+O`，也可拖放文件 |
 | 保存、另存为 | `Ctrl+S`、`Ctrl+Shift+S` |
 | 撤销、重做 | `Ctrl+Z`、`Ctrl+Y` |
+| 格式化文档 | `Shift+Alt+F` |
 | 查找、下一处、上一处 | `Ctrl+F`、`F3`、`Shift+F3` |
 | 跳转到行、文件首尾 | `Ctrl+G`、`Ctrl+Home`、`Ctrl+End` |
 | 长行分段浏览 | `Ctrl+Page Up`、`Ctrl+Page Down` |
@@ -15,6 +18,19 @@ FEditor 是一个 Windows x64 单文档便携文本编辑器。普通源码和�
 - 语法着色支持 C、C++、Python、Bash、JavaScript、JSON 和 XML。文档达到 16 MiB 或有一行达到 256 KiB 时默认关闭语法着色，可从 View 菜单手动启用。
 - 查找支持字面匹配、区分大小写、可见区高亮和可取消的全文件计数。关键词或文档改动后，之前的计数结果会清除。
 - 文件中有一行达到 1 MiB 时，自动进入 32 KiB 分段的只读视图。查找和计数仍覆盖整个文件。
+
+## 格式化
+
+在 **Edit → Format Document** 中格式化当前可编辑文档。格式化在后台执行，结果保留文档编码，并使用状态栏显示的换行格式。可一次撤销整个操作。若格式化期间继续编辑或切换文件，旧结果会被丢弃。
+
+| 文件类型 | 格式器 |
+| --- | --- |
+| JSON、未保存的 JSON 文档 | 内置，保留键顺序、重复键和数字原文 |
+| C、C++、JavaScript | `clang-format.exe`，读取项目的 `.clang-format` |
+| Python | `ruff.exe` |
+| Shell | `shfmt.exe` |
+
+外部格式器可放在 `FEditor.exe` 同目录，或加入 `PATH` 后重启 FEditor。也可以使用 VS Code C/C++ 扩展附带的 clang-format。XML 支持语法高亮。[clang-format](https://clang.llvm.org/docs/ClangFormat.html) · [Ruff](https://docs.astral.sh/ruff/formatter/) · [shfmt](https://github.com/mvdan/sh)
 
 ## 构建与打包
 
@@ -29,11 +45,15 @@ cpack --config build/vs/CPackConfig.cmake -C Release -B build/dist
 
 首次配置时，CMake 下载固定版本的源码包并校验 SHA-256。离线构建时，可将 `scintilla569.zip` 与 `lexilla555.zip` 放入同一目录，并在配置命令中加上 `-DFEDITOR_DEPENDENCY_ARCHIVES=C:/path/to/archives`。[Scintilla 下载页](https://www.scintilla.org/ScintillaDownload.html) · [Lexilla 下载页](https://www.scintilla.org/LexillaDownload.html)
 
-Release 静态链接 Scintilla、使用到的 Lexilla 词法器和 MSVC 运行库。解压 `build/dist/FEditor-0.1.0-win-x64.zip` 后运行 `FEditor.exe`，包内附上游许可证。
+Release 静态链接 Scintilla、使用到的 Lexilla 词法器和 MSVC 运行库。解压 `build/dist/FEditor-0.2.0-win-x64.zip` 后运行 `FEditor.exe`，包内附上游许可证。
+
+## VS Code 调试
+
+用 VS Code 打开仓库目录，安装推荐的 Microsoft C/C++ 扩展，在 **运行和调试** 中选 **FEditor (Debug x64)** 并按 `F5`。启动任务会在 `build/vscode` 配置和编译 x64 Debug 版本，并加载对应的 PDB。可在 `src/editor.cpp` 的 `wWinMain` 或 `BeginFormat` 中设断点。[Microsoft C++ 调试配置](https://code.visualstudio.com/docs/cpp/config-msvc)
 
 ## 本机性能基线
 
-Windows x64 Release 对每个约 97–98 MiB 的合成样本启动新进程测试五次。表内是本机观测范围，未控制系统磁盘缓存。
+0.1.0 的 Windows x64 Release 对每个约 97–98 MiB 的合成样本启动新进程测试五次。表内是本机观测范围，未控制系统磁盘缓存。
 
 | 样本 | 打开至首屏 | 可见区高亮 | 查找到文件尾 | 峰值工作集 |
 | --- | ---: | ---: | ---: | ---: |

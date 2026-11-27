@@ -15,6 +15,8 @@
 
 #include "ILoader.h"
 #include "Scintilla.h"
+#include "document_format.h"
+#include "resource.h"
 #include "syntax.h"
 #include "text_io.h"
 
@@ -25,6 +27,7 @@ using Position = Sci_Position;
 using Path = std::filesystem::path;
 constexpr wchar_t windowClass[] = L"FEditor.Main";
 constexpr UINT_PTR loadTimer = 1, highlightTimer = 2, countTimer = 3, findTimer = 4;
+constexpr UINT_PTR formatTimer = 5;
 constexpr int matchIndicator = 8;
 constexpr std::size_t automaticHighlightLimit = 16 * 1024 * 1024;
 constexpr std::size_t longLineHighlightLimit = 256 * 1024;
@@ -36,7 +39,7 @@ enum Command : WORD {
     newFile = 1001, openFile, reopenGb, saveFile, saveFileAs, exitApp, undo, redo,
     cut, copy, paste, selectAll, showFind, findNext, findPrevious, goToLine,
     toggleSyntax, toggleCount, hideFind, matchCase, findInput,
-    previousSection, nextSection, documentStart, documentEnd
+    previousSection, nextSection, documentStart, documentEnd, formatDocument
 };
 
 struct LineDialog {
@@ -106,6 +109,8 @@ private:
     HWND closeButton_ = nullptr;
     std::future<LoadResult> loading_;
     std::stop_source stopLoading_;
+    std::future<FormatResult> formatting_;
+    std::stop_source stopFormatting_;
     Path path_, pendingPath_, failedPath_;
     Encoding encoding_ = Encoding::utf8;
     bool findVisible_ = false;
@@ -117,6 +122,7 @@ private:
     std::uint64_t matchCount_ = 0;
     std::string query_;
     std::wstring searchStatus_;
+    std::wstring formatStatus_;
     std::optional<FindProgress> finding_;
     Position sectionIndex_ = 0;
     Position segmentStart_ = 0;
@@ -142,6 +148,10 @@ private:
     void CommandReceived(WORD command);
     void New();
     void FinishOpen();
+    void BeginFormat();
+    void FinishFormat();
+    void InvalidateFormat();
+    Language FormatLanguage() const;
     bool Save(bool as);
     bool ConfirmDiscard();
     void Close();
@@ -181,7 +191,8 @@ HMENU EditorMenu() {
     const auto edit = CreatePopupMenu();
     AddMenuItems(edit, {{undo, L"&Undo\tCtrl+Z"}, {redo, L"&Redo\tCtrl+Y"}, {0, nullptr},
                         {cut, L"Cu&t\tCtrl+X"}, {copy, L"&Copy\tCtrl+C"},
-                        {paste, L"&Paste\tCtrl+V"}, {selectAll, L"Select &All\tCtrl+A"}});
+                        {paste, L"&Paste\tCtrl+V"}, {selectAll, L"Select &All\tCtrl+A"},
+                        {0, nullptr}, {formatDocument, L"&Format Document\tShift+Alt+F"}});
     AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(edit), L"&Edit");
     const auto search = CreatePopupMenu();
     AddMenuItems(search, {{showFind, L"&Find…\tCtrl+F"}, {findNext, L"Find &Next\tF3"},
@@ -319,8 +330,12 @@ void Editor::UpdateStatus() {
     }
     if (loading_.valid())
         text += L"    |    Opening " + pendingPath_.filename().wstring() + L"…";
-    else if (!searchStatus_.empty())
-        text += L"    |    " + searchStatus_;
+    else {
+        if (!searchStatus_.empty())
+            text += L"    |    " + searchStatus_;
+        if (!formatStatus_.empty())
+            text += L"    |    " + formatStatus_;
+    }
     SendMessageW(status_, SB_SETTEXTW, 0, reinterpret_cast<LPARAM>(text.c_str()));
 }
 
@@ -348,6 +363,7 @@ void Editor::UpdateMenu() {
         enable(command, ready);
     enable(saveFile, ready && !storage_);
     enable(saveFileAs, ready && !storage_);
+    enable(formatDocument, ready && !storage_ && !formatting_.valid() && CanFormat(FormatLanguage()));
     enable(toggleSyntax, !storage_ && HasSyntax(path_));
     enable(previousSection, storage_ && sectionIndex_ > 0);
     enable(nextSection, storage_ && (sectionIndex_ + 1) * sectionSize < Doc(SCI_GETLENGTH));
@@ -409,6 +425,7 @@ bool Editor::ConfirmDiscard() {
 void Editor::New() {
     if (loading_.valid() || !ConfirmDiscard())
         return;
+    InvalidateFormat();
     StopCount();
     StopFind();
     path_.clear();
@@ -446,6 +463,7 @@ void Editor::Open(Path file, bool gb) {
         Error(L"Could not start the file loading thread.");
         return;
     }
+    InvalidateFormat();
     Sci(SCI_SETREADONLY, 1);
     UpdateMenu();
     UpdateStatus();
@@ -506,6 +524,114 @@ void Editor::FinishOpen() {
         ShowSection(0);
 }
 
+Language Editor::FormatLanguage() const {
+    return path_.empty() ? Language::json : DetectLanguage(path_);
+}
+
+void Editor::InvalidateFormat() {
+    if (formatting_.valid())
+        stopFormatting_.request_stop();
+    formatStatus_.clear();
+}
+
+void Editor::BeginFormat() {
+    if (loading_.valid() || formatting_.valid() || storage_)
+        return;
+    const auto language = FormatLanguage();
+    if (!CanFormat(language))
+        return;
+    const auto length = Sci(SCI_GETLENGTH);
+    if (!length)
+        return;
+    const auto pointer = reinterpret_cast<const char*>(Sci(SCI_GETCHARACTERPOINTER));
+    if (!pointer) {
+        Error(L"Could not read the document to format it.");
+        return;
+    }
+    const auto mode = Sci(SCI_GETEOLMODE);
+    const std::string_view eol = mode == SC_EOL_LF ? "\n" : mode == SC_EOL_CR ? "\r" : "\r\n";
+    try {
+        stopFormatting_ = std::stop_source{};
+        formatting_ = std::async(std::launch::async, ::FormatDocument, language, path_,
+                                std::string(pointer, length), eol, stopFormatting_.get_token());
+    } catch (const std::exception&) {
+        Error(L"Could not start formatting.");
+        return;
+    }
+    formatStatus_ = L"Formatting…";
+    UpdateMenu();
+    UpdateStatus();
+    SetTimer(window, formatTimer, 10, nullptr);
+}
+
+void Editor::FinishFormat() {
+    if (!IsWindowEnabled(window) || formatting_.wait_for(0ms) != std::future_status::ready)
+        return;
+    KillTimer(window, formatTimer);
+    FormatResult result;
+    try {
+        result = formatting_.get();
+    } catch (const std::exception&) {
+        result.error = L"Could not finish formatting the document.";
+    }
+    UpdateMenu();
+    if (stopFormatting_.stop_requested() || loading_.valid() || storage_)
+        return;
+    if (!result.error.empty()) {
+        formatStatus_.clear();
+        UpdateStatus();
+        Error(result.error);
+        return;
+    }
+
+    const auto length = Sci(SCI_GETLENGTH);
+    const auto original = reinterpret_cast<const char*>(Sci(SCI_GETCHARACTERPOINTER));
+    const std::string_view before(original ? original : "", original ? length : 0);
+    if (!original || (result.text.empty() && before.find_first_not_of(" \t\r\n") != std::string_view::npos)) {
+        formatStatus_.clear();
+        UpdateStatus();
+        Error(L"The formatter returned no text for this document.");
+        return;
+    }
+    if (result.text.size() >= std::numeric_limits<int>::max()) {
+        formatStatus_.clear();
+        UpdateStatus();
+        Error(L"The formatted document is too large.");
+        return;
+    }
+    if (before == result.text) {
+        formatStatus_ = L"Already formatted";
+        UpdateStatus();
+        return;
+    }
+    const auto location = [&](LRESULT position) {
+        return std::pair{Sci(SCI_LINEFROMPOSITION, position), Sci(SCI_GETCOLUMN, position)};
+    };
+    const auto caret = location(Sci(SCI_GETCURRENTPOS));
+    const auto anchor = location(Sci(SCI_GETANCHOR));
+    const auto firstVisible = Sci(SCI_GETFIRSTVISIBLELINE);
+    Sci(SCI_SETSTATUS, SC_STATUS_OK);
+    Sci(SCI_BEGINUNDOACTION);
+    Sci(SCI_SETTARGETRANGE, 0, length);
+    Sci(SCI_REPLACETARGETMINIMAL, result.text.size(), reinterpret_cast<LPARAM>(result.text.data()));
+    Sci(SCI_ENDUNDOACTION);
+    const auto lastLine = Sci(SCI_GETLINECOUNT) - 1;
+    const auto position = [&](std::pair<LRESULT, LRESULT> location) {
+        return Sci(SCI_FINDCOLUMN, std::min(location.first, lastLine), location.second);
+    };
+    Sci(SCI_SETSEL, position(anchor), position(caret));
+    Sci(SCI_SETFIRSTVISIBLELINE, std::min(firstVisible, lastLine));
+    Sci(SCI_SCROLLCARET);
+    if (Sci(SCI_GETSTATUS) != SC_STATUS_OK) {
+        formatStatus_.clear();
+        UpdateStatus();
+        Error(L"Scintilla could not apply the formatting result.");
+        return;
+    }
+    formatStatus_ = L"Formatted";
+    UpdateStatus();
+}
+
 bool Editor::Save(bool as) {
     if (loading_.valid() || storage_)
         return false;
@@ -524,6 +650,8 @@ bool Editor::Save(bool as) {
         return false;
     }
     const bool changedType = path_.extension() != destination.extension() || !HasSyntax(path_);
+    if (path_ != destination)
+        InvalidateFormat();
     path_ = std::move(destination);
     failedPath_.clear();
     if (changedType) {
@@ -544,8 +672,10 @@ void Editor::Close() {
         stopLoading_.request_stop();
         return;
     }
-    if (ConfirmDiscard())
+    if (ConfirmDiscard()) {
+        InvalidateFormat();
         DestroyWindow(window);
+    }
 }
 
 void Editor::Drop(HDROP data) {
@@ -823,6 +953,7 @@ void Editor::CommandReceived(WORD command) {
         break;
     case saveFile: Save(false); break;
     case saveFileAs: Save(true); break;
+    case formatDocument: BeginFormat(); break;
     case exitApp: Close(); break;
     case undo: Sci(SCI_UNDO); break;
     case redo: Sci(SCI_REDO); break;
@@ -905,6 +1036,7 @@ LRESULT Editor::Dispatch(UINT message, WPARAM wParam, LPARAM lParam) {
             break;
         case SCN_MODIFIED:
             if (notification.modificationType & (SC_MOD_INSERTTEXT | SC_MOD_DELETETEXT)) {
+                InvalidateFormat();
                 StopCount();
                 StopFind();
                 searchStatus_.clear();
@@ -923,6 +1055,8 @@ LRESULT Editor::Dispatch(UINT message, WPARAM wParam, LPARAM lParam) {
     case WM_TIMER:
         if (wParam == loadTimer && loading_.valid())
             FinishOpen();
+        else if (wParam == formatTimer && formatting_.valid())
+            FinishFormat();
         else if (wParam == highlightTimer) {
             KillTimer(window, highlightTimer);
             Highlight();
@@ -958,10 +1092,13 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     InitCommonControlsEx(&controls);
     if (!Scintilla_RegisterClasses(instance))
         return 1;
-    const WNDCLASSW klass{CS_HREDRAW | CS_VREDRAW, WindowProc, 0, 0, instance,
-                          LoadIconW(nullptr, IDI_APPLICATION), LoadCursorW(nullptr, IDC_ARROW),
-                          reinterpret_cast<HBRUSH>(COLOR_BTNFACE + 1), nullptr, windowClass};
-    if (!RegisterClassW(&klass))
+    const auto smallIcon = static_cast<HICON>(LoadImageW(
+        instance, MAKEINTRESOURCEW(IDI_EDITOR), IMAGE_ICON,
+        GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_SHARED));
+    const WNDCLASSEXW klass{sizeof(klass), CS_HREDRAW | CS_VREDRAW, WindowProc, 0, 0, instance,
+                            LoadIconW(instance, MAKEINTRESOURCEW(IDI_EDITOR)), LoadCursorW(nullptr, IDC_ARROW),
+                            reinterpret_cast<HBRUSH>(COLOR_BTNFACE + 1), nullptr, windowClass, smallIcon};
+    if (!RegisterClassExW(&klass))
         return 1;
     Editor app;
     app.instance = instance;
@@ -985,6 +1122,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
         {FVIRTKEY | FCONTROL, 'N', newFile}, {FVIRTKEY | FCONTROL, 'O', openFile},
         {FVIRTKEY | FCONTROL, 'S', saveFile}, {FVIRTKEY | FCONTROL | FSHIFT, 'S', saveFileAs},
         {FVIRTKEY | FCONTROL, 'F', showFind}, {FVIRTKEY | FCONTROL, 'G', goToLine},
+        {FVIRTKEY | FALT | FSHIFT, 'F', formatDocument},
         {FVIRTKEY | FCONTROL, VK_PRIOR, previousSection}, {FVIRTKEY | FCONTROL, VK_NEXT, nextSection},
         {FVIRTKEY | FCONTROL, VK_HOME, documentStart}, {FVIRTKEY | FCONTROL, VK_END, documentEnd},
         {FVIRTKEY, VK_F3, findNext}, {FVIRTKEY | FSHIFT, VK_F3, findPrevious},
