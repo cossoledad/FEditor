@@ -1,0 +1,70 @@
+cmake_minimum_required(VERSION 3.24)
+project(FEditor VERSION 0.1.0 LANGUAGES CXX RC)
+
+if(NOT CMAKE_SYSTEM_NAME STREQUAL "Windows" OR NOT MSVC OR
+   NOT CMAKE_CXX_COMPILER_ARCHITECTURE_ID STREQUAL "x64")
+    message(FATAL_ERROR "FEditor requires the MSVC Windows x64 toolchain.")
+endif()
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+add_compile_options(/utf-8 /MP)
+add_compile_definitions(UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN WINVER=0x0A00 _WIN32_WINNT=0x0A00)
+set(CMAKE_VS_GLOBALS "UseMultiToolTask=true")
+
+include(FetchContent)
+set(FEDITOR_DEPENDENCY_ARCHIVES "" CACHE PATH "Directory with the official dependency ZIPs for offline builds")
+if(FEDITOR_DEPENDENCY_ARCHIVES)
+    set(dependency_url "${FEDITOR_DEPENDENCY_ARCHIVES}")
+else()
+    set(dependency_url "https://www.scintilla.org")
+endif()
+FetchContent_Declare(scintilla
+    URL "${dependency_url}/scintilla569.zip"
+    URL_HASH SHA256=FDDC637AFA6E3A9205A5AD67C777D711A921ED2797D792F3034010C1BE1539D6)
+FetchContent_Declare(lexilla
+    URL "${dependency_url}/lexilla555.zip"
+    URL_HASH SHA256=713ADA097B7DA0594638E2C5723D8DEA486653C23EC2E0C12631DF7E5B7F0991)
+FetchContent_MakeAvailable(scintilla lexilla)
+
+file(GLOB scintilla_core CONFIGURE_DEPENDS "${scintilla_SOURCE_DIR}/src/*.cxx")
+set(scintilla_win32 HanjaDic ListBox PlatWin ScintillaWin SurfaceD2D SurfaceGDI)
+list(TRANSFORM scintilla_win32 PREPEND "${scintilla_SOURCE_DIR}/win32/")
+list(TRANSFORM scintilla_win32 APPEND ".cxx")
+add_library(scintilla_win STATIC ${scintilla_core} ${scintilla_win32})
+target_include_directories(scintilla_win PUBLIC "${scintilla_SOURCE_DIR}/include"
+    PRIVATE "${scintilla_SOURCE_DIR}/src")
+target_link_libraries(scintilla_win PUBLIC gdi32 imm32 ole32 oleaut32 advapi32)
+
+file(GLOB lexilla_support CONFIGURE_DEPENDS "${lexilla_SOURCE_DIR}/lexlib/*.cxx")
+set(lexers LexCPP LexPython LexBash LexJSON LexHTML)
+list(TRANSFORM lexers PREPEND "${lexilla_SOURCE_DIR}/lexers/")
+list(TRANSFORM lexers APPEND ".cxx")
+add_library(editor_lexers STATIC ${lexilla_support} ${lexers})
+target_include_directories(editor_lexers PUBLIC "${lexilla_SOURCE_DIR}/include"
+    PRIVATE "${lexilla_SOURCE_DIR}/lexlib" "${scintilla_SOURCE_DIR}/include")
+
+add_executable(FEditor WIN32 src/editor.cpp src/text_io.cpp src/syntax.cpp src/editor.rc
+    src/editor.manifest)
+target_include_directories(FEditor PRIVATE "${lexilla_SOURCE_DIR}/lexlib")
+target_compile_options(FEditor PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/W4>)
+target_link_libraries(FEditor PRIVATE scintilla_win editor_lexers comdlg32 comctl32 shell32)
+
+include(CTest)
+if(BUILD_TESTING)
+    add_executable(text_io_test tests/text_io_test.cpp src/text_io.cpp)
+    target_include_directories(text_io_test PRIVATE src)
+    target_compile_options(text_io_test PRIVATE /W4)
+    target_link_libraries(text_io_test PRIVATE scintilla_win)
+    add_test(NAME text_io_round_trip COMMAND text_io_test)
+endif()
+
+install(TARGETS FEditor RUNTIME DESTINATION .)
+install(FILES "${scintilla_SOURCE_DIR}/License.txt" DESTINATION licenses RENAME Scintilla.txt)
+install(FILES "${lexilla_SOURCE_DIR}/License.txt" DESTINATION licenses RENAME Lexilla.txt)
+
+set(CPACK_GENERATOR ZIP)
+set(CPACK_PACKAGE_FILE_NAME "${PROJECT_NAME}-${PROJECT_VERSION}-win-x64")
+include(CPack)

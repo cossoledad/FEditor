@@ -1,0 +1,294 @@
+#include "text_io.h"
+
+#include <windows.h>
+#include <objbase.h>
+
+#include <algorithm>
+#include <fstream>
+#include <stdexcept>
+
+#include "ILoader.h"
+#include "Scintilla.h"
+
+namespace {
+constexpr std::size_t chunkSize = 256 * 1024;
+constexpr UINT gb18030 = 54936;
+
+struct TextError { const wchar_t* message; };
+
+std::wstring Decode(std::string_view text, UINT codePage) {
+    if (text.empty())
+        return {};
+    const auto length = static_cast<int>(text.size());
+    const int count = MultiByteToWideChar(codePage, MB_ERR_INVALID_CHARS, text.data(), length, nullptr, 0);
+    if (!count)
+        throw TextError{L"The file contains invalid bytes for the selected encoding. Try File > Reopen as GB18030 for legacy Chinese text."};
+    std::wstring wide(count, L'\0');
+    MultiByteToWideChar(codePage, MB_ERR_INVALID_CHARS, text.data(), length, wide.data(), count);
+    return wide;
+}
+
+std::string Encode(std::wstring_view text, UINT codePage) {
+    if (text.empty())
+        return {};
+    const auto length = static_cast<int>(text.size());
+    const int count = WideCharToMultiByte(codePage, WC_ERR_INVALID_CHARS, text.data(), length,
+                                          nullptr, 0, nullptr, nullptr);
+    if (!count)
+        throw TextError{L"The document contains invalid Unicode text."};
+    std::string bytes(count, '\0');
+    WideCharToMultiByte(codePage, WC_ERR_INVALID_CHARS, text.data(), length, bytes.data(), count,
+                        nullptr, nullptr);
+    return bytes;
+}
+
+std::string_view Bom(Encoding encoding) {
+    switch (encoding) {
+    case Encoding::utf8Bom: return "\xEF\xBB\xBF";
+    case Encoding::utf16LE: return "\xFF\xFE";
+    case Encoding::utf16BE: return "\xFE\xFF";
+    default: return {};
+    }
+}
+
+bool IsContinuation(char byte) {
+    return (static_cast<unsigned char>(byte) & 0xC0) == 0x80;
+}
+
+std::size_t CompleteBytes(std::string_view text, Encoding encoding, bool final) {
+    if (final || text.empty())
+        return text.size();
+    if (encoding == Encoding::utf16LE || encoding == Encoding::utf16BE) {
+        auto size = text.size() & ~std::size_t{1};
+        if (size >= 2) {
+            const auto highByte = static_cast<unsigned char>(text[size - (encoding == Encoding::utf16LE ? 1 : 2)]);
+            if (highByte >= 0xD8 && highByte <= 0xDB)
+                size -= 2;
+        }
+        return size;
+    }
+    if (encoding == Encoding::gb18030) {
+        std::size_t pos = 0;
+        while (pos < text.size()) {
+            std::size_t width = 1;
+            const auto first = static_cast<unsigned char>(text[pos]);
+            if (first >= 0x81 && first <= 0xFE) {
+                if (pos + 1 == text.size())
+                    break;
+                const char second = text[pos + 1];
+                width = second >= '0' && second <= '9' ? 4 : 2;
+            }
+            if (width > text.size() - pos)
+                break;
+            pos += width;
+        }
+        return pos;
+    }
+    auto start = text.size() - 1;
+    while (start > 0 && text.size() - start < 4 && IsContinuation(text[start]))
+        --start;
+    const auto first = static_cast<unsigned char>(text[start]);
+    const unsigned width = first >= 0xF0 ? 4 : first >= 0xE0 ? 3 : first >= 0xC0 ? 2 : 1;
+    return text.size() - start < width ? start : text.size();
+}
+
+std::string DecodeChunk(std::string_view bytes, Encoding encoding) {
+    if (encoding == Encoding::gb18030)
+        return ToUtf8(Decode(bytes, gb18030));
+    if (encoding == Encoding::utf8 || encoding == Encoding::utf8Bom) {
+        if (!bytes.empty() && !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
+                                                  bytes.data(), static_cast<int>(bytes.size()), nullptr, 0))
+            throw TextError{L"This file is not valid UTF-8. Use File > Reopen as GB18030 for legacy Chinese text."};
+        return std::string(bytes);
+    }
+    if (bytes.size() % 2)
+        throw TextError{L"The UTF-16 file ends in an incomplete code unit."};
+    std::wstring text(bytes.size() / 2, L'\0');
+    const bool bigEndian = encoding == Encoding::utf16BE;
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        const auto low = static_cast<unsigned char>(bytes[2 * i + bigEndian]);
+        const auto high = static_cast<unsigned char>(bytes[2 * i + !bigEndian]);
+        text[i] = static_cast<wchar_t>((high << 8) | low);
+    }
+    return ToUtf8(text);
+}
+
+struct LineInfo {
+    bool pendingCR = false;
+    bool foundEol = false;
+    std::size_t lineLength = 0;
+
+    void Scan(std::string_view bytes, LoadResult& result) {
+        for (const char byte : bytes) {
+            if (!foundEol && pendingCR) {
+                result.eolMode = byte == '\n' ? SC_EOL_CRLF : SC_EOL_CR;
+                foundEol = true;
+            }
+            pendingCR = byte == '\r';
+            if (byte == '\r' || byte == '\n') {
+                result.longestLine = std::max(result.longestLine, lineLength);
+                lineLength = 0;
+                if (byte == '\n' && !foundEol) {
+                    result.eolMode = SC_EOL_LF;
+                    foundEol = true;
+                }
+            } else {
+                ++lineLength;
+            }
+        }
+    }
+};
+
+struct TemporaryFile {
+    std::filesystem::path path;
+    HANDLE handle = INVALID_HANDLE_VALUE;
+
+    ~TemporaryFile() {
+        Close();
+        if (!path.empty())
+            DeleteFileW(path.c_str());
+    }
+
+    bool Close() noexcept {
+        if (handle == INVALID_HANDLE_VALUE)
+            return true;
+        const bool ok = CloseHandle(handle);
+        handle = INVALID_HANDLE_VALUE;
+        return ok;
+    }
+
+    void Write(std::string_view text) const {
+        if (text.empty())
+            return;
+        DWORD written = 0;
+        if (!WriteFile(handle, text.data(), static_cast<DWORD>(text.size()), &written, nullptr) ||
+            written != text.size())
+            throw TextError{L"Could not write the temporary file. Check the available disk space."};
+    }
+};
+}
+
+void ReleaseLoader::operator()(Scintilla::ILoader* loader) const noexcept { loader->Release(); }
+
+std::string ToUtf8(std::wstring_view text) { return Encode(text, CP_UTF8); }
+std::wstring ToWide(std::string_view text) { return Decode(text, CP_UTF8); }
+
+const wchar_t* EncodingName(Encoding encoding) {
+    switch (encoding) {
+    case Encoding::utf8: return L"UTF-8";
+    case Encoding::utf8Bom: return L"UTF-8 BOM";
+    case Encoding::utf16LE: return L"UTF-16 LE";
+    case Encoding::utf16BE: return L"UTF-16 BE";
+    case Encoding::gb18030: return L"GB18030";
+    }
+    return L"";
+}
+
+LoadResult LoadText(const std::filesystem::path& path, Loader loader,
+                    bool useGb18030, std::stop_token stop) {
+    LoadResult result;
+    try {
+        std::ifstream input(path, std::ios::binary);
+        if (!input)
+            throw TextError{L"Could not open the file."};
+
+        LineInfo lines;
+        std::string buffer(chunkSize + 4, '\0');
+        std::size_t carry = 0;
+        bool first = true;
+        do {
+            if (stop.stop_requested())
+                return result;
+            input.read(buffer.data() + carry, chunkSize);
+            if (input.bad() || (input.fail() && !input.eof()))
+                throw TextError{L"Could not read the file completely."};
+            std::string_view bytes(buffer.data(), carry + static_cast<std::size_t>(input.gcount()));
+            if (first) {
+                result.encoding = useGb18030 ? Encoding::gb18030 : Encoding::utf8;
+                if (!useGb18030) {
+                    for (const auto encoding : {Encoding::utf8Bom, Encoding::utf16LE, Encoding::utf16BE}) {
+                        if (bytes.starts_with(Bom(encoding))) {
+                            result.encoding = encoding;
+                            bytes.remove_prefix(Bom(encoding).size());
+                            break;
+                        }
+                    }
+                }
+                first = false;
+            }
+            const auto complete = CompleteBytes(bytes, result.encoding, input.eof());
+            const auto text = DecodeChunk(bytes.substr(0, complete), result.encoding);
+            lines.Scan(text, result);
+            if (!text.empty() && loader->AddData(text.data(), text.size()) != SC_STATUS_OK)
+                throw TextError{L"Scintilla could not allocate memory for the file."};
+            result.length += text.size();
+            const auto tail = bytes.substr(complete);
+            carry = tail.size();
+            if (carry)
+                std::char_traits<char>::move(buffer.data(), tail.data(), carry);
+        } while (!input.eof());
+        if (!lines.foundEol && lines.pendingCR)
+            result.eolMode = SC_EOL_CR;
+        result.longestLine = std::max(result.longestLine, lines.lineLength);
+        result.loader = std::move(loader);
+    } catch (const TextError& failure) {
+        result.error = failure.message;
+    } catch (const std::exception&) {
+        result.error = L"Could not finish loading the file.";
+    }
+    return result;
+}
+
+std::wstring SaveText(const std::filesystem::path& path, std::string_view text, Encoding encoding) {
+    try {
+        TemporaryFile file;
+        GUID id{};
+        wchar_t name[40]{};
+        if (FAILED(CoCreateGuid(&id)) || !StringFromGUID2(id, name, 40))
+            throw TextError{L"Could not create a temporary file name."};
+        auto temporary = path.parent_path() / (std::wstring(L".feditor-") + name + L".tmp");
+        file.handle = CreateFileW(temporary.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+                                  FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file.handle == INVALID_HANDLE_VALUE)
+            throw TextError{L"Could not create a temporary file in the destination folder."};
+        file.path.swap(temporary);
+        file.Write(Bom(encoding));
+
+        while (!text.empty()) {
+            auto length = std::min(chunkSize, text.size());
+            while (length < text.size() && length > 0 && IsContinuation(text[length]))
+                --length;
+            if (!length)
+                throw TextError{L"The document contains invalid Unicode text."};
+            const auto bytes = text.substr(0, length);
+            if (encoding == Encoding::utf8 || encoding == Encoding::utf8Bom) {
+                file.Write(bytes);
+            } else {
+                const auto wide = ToWide(bytes);
+                if (encoding == Encoding::gb18030) {
+                    file.Write(Encode(wide, gb18030));
+                } else {
+                    std::string utf16(wide.size() * 2, '\0');
+                    const bool bigEndian = encoding == Encoding::utf16BE;
+                    for (std::size_t i = 0; i < wide.size(); ++i) {
+                        const auto unit = static_cast<unsigned>(wide[i]);
+                        utf16[2 * i + bigEndian] = static_cast<char>(unit & 0xFF);
+                        utf16[2 * i + !bigEndian] = static_cast<char>(unit >> 8);
+                    }
+                    file.Write(utf16);
+                }
+            }
+            text.remove_prefix(length);
+        }
+        if (!FlushFileBuffers(file.handle) || !file.Close())
+            throw TextError{L"Could not finish writing the temporary file."};
+        if (!MoveFileExW(file.path.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+            throw TextError{L"Could not replace the destination file. Check permissions and whether it is in use."};
+        file.path.clear();
+        return {};
+    } catch (const TextError& failure) {
+        return failure.message;
+    } catch (const std::exception&) {
+        return L"Could not save the document.";
+    }
+}

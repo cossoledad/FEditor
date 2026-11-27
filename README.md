@@ -1,1 +1,42 @@
 # FEditor
+
+FEditor 是一个 Windows x64 单文档便携文本编辑器。普通源码和日志可编辑，文件读取和解码在后台分块进行。
+
+| 操作 | 快捷键 |
+| --- | --- |
+| 新建、打开 | `Ctrl+N`、`Ctrl+O`，也可拖放文件 |
+| 保存、另存为 | `Ctrl+S`、`Ctrl+Shift+S` |
+| 撤销、重做 | `Ctrl+Z`、`Ctrl+Y` |
+| 查找、下一处、上一处 | `Ctrl+F`、`F3`、`Shift+F3` |
+| 跳转到行、文件首尾 | `Ctrl+G`、`Ctrl+Home`、`Ctrl+End` |
+| 长行分段浏览 | `Ctrl+Page Up`、`Ctrl+Page Down` |
+
+- 自动识别 UTF-8、UTF-8 BOM 和带 BOM 的 UTF-16 LE/BE。可在 File 菜单中选择 **Reopen as GB18030**。保存时保留原编码、BOM 和文本中现有的换行字节。新插入的换行采用文件第一个换行的格式。
+- 语法着色支持 C、C++、Python、Bash、JavaScript、JSON 和 XML。文档达到 16 MiB 或有一行达到 256 KiB 时默认关闭语法着色，可从 View 菜单手动启用。
+- 查找支持字面匹配、区分大小写、可见区高亮和可取消的全文件计数。关键词或文档改动后，之前的计数结果会清除。
+- 文件中有一行达到 1 MiB 时，自动进入 32 KiB 分段的只读视图。查找和计数仍覆盖整个文件。
+
+## 构建与打包
+
+需要支持 C++20 的 Visual Studio Build Tools、Windows SDK 和 CMake 3.24 或更新版本。使用 Visual Studio 2026 时，CMake 需要支持对应的生成器。
+
+```powershell
+cmake -S . -B build/vs -A x64
+cmake --build build/vs --config Release --parallel
+ctest --test-dir build/vs -C Release --output-on-failure
+cpack --config build/vs/CPackConfig.cmake -C Release -B build/dist
+```
+
+首次配置时，CMake 下载固定版本的源码包并校验 SHA-256。离线构建时，可将 `scintilla569.zip` 与 `lexilla555.zip` 放入同一目录，并在配置命令中加上 `-DFEDITOR_DEPENDENCY_ARCHIVES=C:/path/to/archives`。[Scintilla 下载页](https://www.scintilla.org/ScintillaDownload.html) · [Lexilla 下载页](https://www.scintilla.org/LexillaDownload.html)
+
+Release 静态链接 Scintilla、使用到的 Lexilla 词法器和 MSVC 运行库。解压 `build/dist/FEditor-0.1.0-win-x64.zip` 后运行 `FEditor.exe`，包内附上游许可证。
+
+## 本机性能基线
+
+Windows x64 Release 对每个约 97–98 MiB 的合成样本启动新进程测试五次。表内是本机观测范围，未控制系统磁盘缓存。
+
+| 样本 | 打开至首屏 | 可见区高亮 | 查找到文件尾 | 峰值工作集 |
+| --- | ---: | ---: | ---: | ---: |
+| 约 102 万行日志 | 196–238 ms | 50–64 ms | 290–357 ms | 248–255 MiB |
+| 约 312 万行 C++ 源码 | 218–256 ms | 42–74 ms | 350–425 ms | 约 265 MiB |
+| 单行 JSON，分段只读 | 162–204 ms | 61–79 ms | 237–285 ms | 248–252 MiB |
