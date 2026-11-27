@@ -29,7 +29,6 @@ public:
         SkipSpace();
         if (pos_ != input_.size())
             Invalid();
-        output_ += eol_;
         return std::move(output_);
     }
 
@@ -60,7 +59,7 @@ private:
 
     void Line(std::size_t depth) {
         output_ += eol_;
-        output_.append(depth * 2, ' ');
+        output_.append(depth * jsonIndentWidth, ' ');
     }
 
     void String() {
@@ -190,6 +189,29 @@ std::wstring Environment(const wchar_t* name) {
 bool IsFile(const Path& path) {
     std::error_code error;
     return std::filesystem::is_regular_file(path, error);
+}
+
+bool HasClangStyle(const Path& filename) {
+    for (auto directory = filename.parent_path(); !directory.empty();) {
+        if (IsFile(directory / L".clang-format") || IsFile(directory / L"_clang-format"))
+            return true;
+        auto parent = directory.parent_path();
+        if (parent == directory)
+            break;
+        directory = std::move(parent);
+    }
+    return false;
+}
+
+std::wstring ClangStyle(const Path& filename, Language language) {
+    if (HasClangStyle(filename))
+        return L"--style=file";
+    if (language == Language::javascript)
+        return L"--style={BasedOnStyle: LLVM, IndentWidth: 4, ContinuationIndentWidth: 4, UseTab: Never, "
+               L"ColumnLimit: 0, JavaScriptQuotes: Leave, JavaScriptWrapImports: false}";
+    return L"--style={BasedOnStyle: LLVM, IndentWidth: 4, UseTab: Never, BreakBeforeBraces: Allman, "
+           L"AllowShortFunctionsOnASingleLine: None, AllowShortIfStatementsOnASingleLine: Never, "
+           L"IndentCaseLabels: false, ColumnLimit: 0, SortIncludes: Never}";
 }
 
 Path FormatterExecutable(std::wstring_view name) {
@@ -410,7 +432,10 @@ FormatResult FormatDocument(Language language, const Path& path, std::string tex
             return {JsonFormatter(text, eol, stop).Run(), {}};
         }
         std::wstring_view tool;
-        auto filename = path;
+        std::error_code pathError;
+        auto filename = std::filesystem::absolute(path, pathError);
+        if (pathError)
+            filename = path;
         std::vector<std::wstring> arguments;
         switch (language) {
         case Language::c:
@@ -419,7 +444,7 @@ FormatResult FormatDocument(Language language, const Path& path, std::string tex
             tool = L"clang-format.exe";
             if (language == Language::javascript)
                 filename.replace_extension(L".js");
-            arguments = {L"--style=file", L"--fallback-style=LLVM", L"--fail-on-incomplete-format",
+            arguments = {ClangStyle(filename, language), L"--fail-on-incomplete-format",
                          L"--assume-filename=" + filename.wstring()};
             break;
         case Language::python:

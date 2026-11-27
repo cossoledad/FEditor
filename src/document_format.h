@@ -7,6 +7,8 @@
 
 #include "syntax.h"
 
+inline constexpr int jsonIndentWidth = 4;
+
 struct FormatResult {
     std::string text;
     std::wstring error;

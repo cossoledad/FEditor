@@ -24,38 +24,46 @@ int main(int argc, char**) {
     try {
         const auto input = R"({"z":1E+999,"z":-0.0,"unicode":"中\u6587","items":[true,false,null,{},[]]})";
         const auto expected = "{\r\n"
-                              "  \"z\": 1E+999,\r\n"
-                              "  \"z\": -0.0,\r\n"
-                              "  \"unicode\": \"中\\u6587\",\r\n"
-                              "  \"items\": [\r\n"
-                              "    true,\r\n"
-                              "    false,\r\n"
-                              "    null,\r\n"
-                              "    {},\r\n"
-                              "    []\r\n"
-                              "  ]\r\n"
-                              "}\r\n";
+                              "    \"z\": 1E+999,\r\n"
+                              "    \"z\": -0.0,\r\n"
+                              "    \"unicode\": \"中\\u6587\",\r\n"
+                              "    \"items\": [\r\n"
+                              "        true,\r\n"
+                              "        false,\r\n"
+                              "        null,\r\n"
+                              "        {},\r\n"
+                              "        []\r\n"
+                              "    ]\r\n"
+                              "}";
         const auto formatted = FormatDocument(Language::json, {}, input, "\r\n", {});
         Check(formatted.error.empty() && formatted.text == expected, "JSON changed a token or line ending.");
         const auto again = FormatDocument(Language::json, {}, formatted.text, "\r\n", {});
         Check(again.error.empty() && again.text == formatted.text, "Formatting the same JSON is not idempotent.");
 
+        const auto irregular = FormatDocument(Language::json, {},
+            "\n  {\n\t\"x\" :   [  1, {\"y\": true} ],\n    \"empty\": [\n ]}\n\n", "\n", {});
+        Check(irregular.error.empty() && irregular.text ==
+              "{\n    \"x\": [\n        1,\n        {\n            \"y\": true\n        }\n"
+              "    ],\n    \"empty\": []\n}", "Inconsistent indentation was not normalized.");
+        const auto blank = FormatDocument(Language::json, {}, "  \t\n", "\n", {});
+        Check(blank.error.empty() && blank.text == "  \t\n", "Formatting changed a blank document.");
         for (const auto invalid : {"[1,]", "{\"x\":}", "01", "null extra", "1e+",
                                    R"("\u000G")", R"("\x")", "\"bad\nstring\""}) {
             const auto result = FormatDocument(Language::json, {}, invalid, "\n", {});
             Check(!result.error.empty() && result.text.empty(), "Invalid JSON produced editable output.");
         }
         const auto scalar = FormatDocument(Language::json, {}, " false ", "\r", {});
-        Check(scalar.error.empty() && scalar.text == "false\r", "A top-level JSON value failed.");
+        Check(scalar.error.empty() && scalar.text == "false", "A top-level JSON value failed.");
         std::stop_source stop;
         stop.request_stop();
         const auto cancelled = FormatDocument(Language::json, {}, input, "\n", stop.get_token());
         Check(cancelled.text.empty(), "Cancelled formatting returned output.");
 
         if (argc > 1) {
-            CheckExternal(Language::c, L"file.c", "int f( ){return 1;}\n", "int f() { return 1; }\r\n");
-            CheckExternal(Language::cpp, L"file.cpp", "int f( ){return 1;}\n", "int f() { return 1; }\r\n");
-            CheckExternal(Language::javascript, L"file.js", "const n=1;\n", "const n = 1;\r\n");
+            CheckExternal(Language::c, L"file.c", "int f( ){return 1;}\n", "int f()\r\n{\r\n    return 1;\r\n}\r\n");
+            CheckExternal(Language::cpp, L"file.cpp", "int f( ){return 1;}\n", "int f()\r\n{\r\n    return 1;\r\n}\r\n");
+            CheckExternal(Language::javascript, L"file.js", "function f(){\nconst n=1;\nreturn n;\n}\n",
+                          "function f() {\r\n    const n = 1;\r\n    return n;\r\n}\r\n");
             CheckExternal(Language::python, L"file.py", "x=1\n", "x = 1\r\n");
             CheckExternal(Language::bash, L"file.sh", "echo    'ok'\n", "echo 'ok'\r\n");
         }

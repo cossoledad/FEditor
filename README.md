@@ -4,6 +4,8 @@
 
 FEditor 是一个 Windows x64 单文档便携文本编辑器。普通源码和日志可编辑，文件读取和解码在后台分块进行。
 
+顶部使用 Windows 原生菜单，底部状态栏显示文件类型、光标位置、编码和换行格式。查找栏按需打开，可用 `F6` 在编辑区和查找栏之间切换焦点。
+
 | 操作 | 快捷键 |
 | --- | --- |
 | 新建、打开 | `Ctrl+N`、`Ctrl+O`，也可拖放文件 |
@@ -17,18 +19,22 @@ FEditor 是一个 Windows x64 单文档便携文本编辑器。普通源码和�
 - 自动识别 UTF-8、UTF-8 BOM 和带 BOM 的 UTF-16 LE/BE。可在 File 菜单中选择 **Reopen as GB18030**。保存时保留原编码、BOM 和文本中现有的换行字节。新插入的换行采用文件第一个换行的格式。
 - 语法着色支持 C、C++、Python、Bash、JavaScript、JSON 和 XML。文档达到 16 MiB 或有一行达到 256 KiB 时默认关闭语法着色，可从 View 菜单手动启用。
 - 查找支持字面匹配、区分大小写、可见区高亮和可取消的全文件计数。关键词或文档改动后，之前的计数结果会清除。
+- 在编辑区选中单行文字后按 `Ctrl+F`，会将选区带入查找框。没有可用选区时沿用已有关键词。
 - 文件中有一行达到 1 MiB 时，自动进入 32 KiB 分段的只读视图。查找和计数仍覆盖整个文件。
 
 ## 格式化
 
-在 **Edit → Format Document** 中格式化当前可编辑文档。格式化在后台执行，结果保留文档编码，并使用状态栏显示的换行格式。可一次撤销整个操作。若格式化期间继续编辑或切换文件，旧结果会被丢弃。
+选择 **Edit → Format Document** 或按 `Shift+Alt+F`。格式化在后台执行，结果保留文档编码，并使用状态栏显示的换行格式。可一次撤销普通文档的格式化。若格式化期间继续编辑或切换文件，旧结果会被丢弃。
 
 | 文件类型 | 格式器 |
 | --- | --- |
-| JSON、未保存的 JSON 文档 | 内置，保留键顺序、重复键和数字原文 |
-| C、C++、JavaScript | `clang-format.exe`，读取项目的 `.clang-format` |
+| JSON、未保存的 JSON 文档 | 内置，四空格缩进，展开对象和数组，保留空容器、键顺序、重复键和数字原文 |
+| C、C++ | `clang-format.exe`，优先读取项目的 `.clang-format`，默认四空格和独立行大括号 |
+| JavaScript | `clang-format.exe`，优先读取项目的 `.clang-format`，默认四空格 |
 | Python | `ruff.exe` |
 | Shell | `shfmt.exe` |
+
+JSON 的布局与 VS Code 内置格式器在四空格配置下的输出一致。空容器写成 `{}` 或 `[]`，文末的空白会移除。分段只读模式下，可用 **Edit → Format to Copy…** 生成格式化副本并打开查看。[VS Code JSON 格式化](https://code.visualstudio.com/docs/languages/json)
 
 外部格式器可放在 `FEditor.exe` 同目录，或加入 `PATH` 后重启 FEditor。也可以使用 VS Code C/C++ 扩展附带的 clang-format。XML 支持语法高亮。[clang-format](https://clang.llvm.org/docs/ClangFormat.html) · [Ruff](https://docs.astral.sh/ruff/formatter/) · [shfmt](https://github.com/mvdan/sh)
 
@@ -45,7 +51,11 @@ cpack --config build/vs/CPackConfig.cmake -C Release -B build/dist
 
 首次配置时，CMake 下载固定版本的源码包并校验 SHA-256。离线构建时，可将 `scintilla569.zip` 与 `lexilla555.zip` 放入同一目录，并在配置命令中加上 `-DFEDITOR_DEPENDENCY_ARCHIVES=C:/path/to/archives`。[Scintilla 下载页](https://www.scintilla.org/ScintillaDownload.html) · [Lexilla 下载页](https://www.scintilla.org/LexillaDownload.html)
 
-Release 静态链接 Scintilla、使用到的 Lexilla 词法器和 MSVC 运行库。解压 `build/dist/FEditor-0.2.0-win-x64.zip` 后运行 `FEditor.exe`，包内附上游许可证。
+Release 静态链接 Scintilla、使用到的 Lexilla 词法器和 MSVC 运行库。解压 `build/dist/FEditor-0.3.0-win-x64.zip` 后运行 `FEditor.exe`，包内附上游许可证。
+
+## CI 与发布
+
+GitHub Actions 会为拉取请求和推送到 `main` 的提交构建 Windows x64 Release、运行 CTest，并上传便携 ZIP 和 SHA-256 校验文件。推送与 `CMakeLists.txt` 版本一致的 `v主版本.次版本.修订版本` 标签后，测试通过的产物会自动发布到 GitHub Releases。[GitHub Actions](https://github.com/cossoledad/FEditor/actions) · [GitHub Releases](https://github.com/cossoledad/FEditor/releases)
 
 ## VS Code 调试
 

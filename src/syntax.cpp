@@ -45,6 +45,20 @@ void Keywords(HWND editor, const char* words) {
 
 bool HasSyntax(const std::filesystem::path& path) { return DetectLanguage(path) != Language::plain; }
 
+const wchar_t* LanguageName(Language language) {
+    switch (language) {
+    case Language::c: return L"C";
+    case Language::cpp: return L"C++";
+    case Language::javascript: return L"JavaScript";
+    case Language::python: return L"Python";
+    case Language::bash: return L"Shell";
+    case Language::json: return L"JSON";
+    case Language::xml: return L"XML";
+    case Language::plain: return L"Plain text";
+    }
+    return L"Plain text";
+}
+
 void ApplySyntax(HWND editor, const std::filesystem::path& path, bool enabled) {
     const auto language = enabled ? DetectLanguage(path) : Language::plain;
     const Lexilla::LexerModule* module = nullptr;
@@ -60,9 +74,15 @@ void ApplySyntax(HWND editor, const std::filesystem::path& path, bool enabled) {
     }
     SendMessageW(editor, SCI_SETILEXER, 0, module ? reinterpret_cast<LPARAM>(module->Create()) : 0);
     SendMessageW(editor, SCI_CLEARDOCUMENTSTYLE, 0, 0);
+    SendMessageW(editor, SCI_STYLESETFORE, STYLE_DEFAULT, GetSysColor(COLOR_WINDOWTEXT));
+    SendMessageW(editor, SCI_STYLESETBACK, STYLE_DEFAULT, GetSysColor(COLOR_WINDOW));
     SendMessageW(editor, SCI_STYLECLEARALL, 0, 0);
-    SendMessageW(editor, SCI_STYLESETFORE, STYLE_LINENUMBER, RGB(98, 106, 118));
-    SendMessageW(editor, SCI_STYLESETBACK, STYLE_LINENUMBER, RGB(241, 243, 246));
+    SendMessageW(editor, SCI_STYLESETFORE, STYLE_LINENUMBER, GetSysColor(COLOR_BTNTEXT));
+    SendMessageW(editor, SCI_STYLESETBACK, STYLE_LINENUMBER, GetSysColor(COLOR_BTNFACE));
+    HIGHCONTRASTW settings{sizeof(settings)};
+    if (SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(settings), &settings, 0) &&
+        (settings.dwFlags & HCF_HIGHCONTRASTON))
+        return;
     if (module == &lmCPP) {
         Paint(editor, keyword, {SCE_C_WORD, SCE_C_PREPROCESSOR});
         Paint(editor, comment, {SCE_C_COMMENT, SCE_C_COMMENTLINE, SCE_C_COMMENTDOC,
