@@ -55,7 +55,7 @@ Release 静态链接 Scintilla、使用到的 Lexilla 词法器和 MSVC 运行�
 
 ## CI 与发布
 
-GitHub Actions 会为拉取请求和推送到 `main` 的提交构建 Windows x64 Release、运行 CTest，并上传便携 ZIP 和 SHA-256 校验文件。推送与 `CMakeLists.txt` 版本一致的 `v主版本.次版本.修订版本` 标签后，测试通过的产物会自动发布到 GitHub Releases。[GitHub Actions](https://github.com/cossoledad/FEditor/actions) · [GitHub Releases](https://github.com/cossoledad/FEditor/releases)
+GitHub Actions 会为拉取请求和推送到 `main` 的提交构建 Windows x64 Release、运行 CTest，并上传便携 ZIP 和 SHA-256 校验文件。发布时先推送分支，再推送与 `CMakeLists.txt` 版本一致的 `v主版本.次版本.修订版本` 标签，测试通过后自动发布到 GitHub Releases。需要重试已存在的标签时，在 Actions 中从 `main` 手动运行 **Windows build and release** 并输入标签。[GitHub Actions](https://github.com/cossoledad/FEditor/actions) · [GitHub Releases](https://github.com/cossoledad/FEditor/releases)
 
 ## VS Code 调试
 
