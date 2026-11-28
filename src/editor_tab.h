@@ -10,7 +10,7 @@ enum Command : WORD {
     cut, copy, paste, selectAll, showFind, findNext, findPrevious, goToLine,
     toggleSyntax, toggleCount, hideFind, matchCase, findInput,
     previousSection, nextSection, documentStart, documentEnd, formatDocument,
-    closeTab, nextTab, previousTab, moveTabLeft, moveTabRight, tabsTop, tabsBottom, hideSingleTab,
+    closeTab, nextTab, previousTab, moveTabLeft, moveTabRight, tabsTop, tabsBottom,
     toggleWrap, toggleLineNumbers, toggleEol, toggleWhitespace, openHex,
     showReplace, replaceOne, replaceAll, replacementInput, closeTabButton,
     firstOpenEncoding = 1100, firstReopenEncoding = 1120

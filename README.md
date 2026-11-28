@@ -18,7 +18,7 @@ FEditor 是一个 Windows x64 多标签便携文本编辑器。普通源码和�
 | 跳转到行、文件首尾 | `Ctrl+G`、`Ctrl+Home`、`Ctrl+End` |
 | 长行分段浏览 | `Ctrl+Page Up`、`Ctrl+Page Down` |
 
-- 标签栏默认显示。点击 `+` 新建，点击对应标签上的 `×` 关闭。**Tabs** 菜单可调整位置、移动当前标签或设置单标签时隐藏。
+- 单个文档也显示标签栏。点击末尾的 `+` 新建，点击对应标签上的 `×` 关闭。标签溢出时，`+` 保留在滚动按钮旁。**Tabs** 菜单可调整标签栏位置或移动当前标签。
 - **View** 菜单控制窗口内软折行、行号、行结束符、空格和制表符。默认启用窗口宽度软折行和不可见标记。CRLF 显示为 ↵，CR 显示为 ←，LF 显示为 ↓。软折行只改变显示。标签栏和视图选项按 Windows 用户保存。
 - 自动识别 UTF-8、UTF-8 BOM 和带 BOM 的 UTF-16 LE/BE。**File → Open with Encoding** 和 **Reopen with Encoding** 可指定 UTF-8、UTF-16 LE/BE、GB18030、Big5、Shift-JIS、CP949、Windows-1252 或 Windows-1251。保存保留原编码和 BOM，对旧编码无法表示的字符会报错。
 - 以 **File → Open as Hexadecimal** 打开任意文件。自动模式下，若首个读取块含 NUL 且无 Unicode BOM，也会进入十六进制视图。视图按页显示偏移、字节和 ASCII，可用 `Ctrl+Page Up` / `Ctrl+Page Down` 翻页及复制当前页。视图为只读，查找范围为当前页。

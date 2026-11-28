@@ -6,7 +6,6 @@ struct EditorSettings {
     bool showEol = true;
     bool showWhitespace = true;
     bool tabsAtBottom = false;
-    bool hideSingleTab = false;
 };
 
 EditorSettings ReadEditorSettings();

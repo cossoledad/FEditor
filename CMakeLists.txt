@@ -52,7 +52,7 @@ add_executable(FEditor WIN32 src/workspace.cpp src/editor.cpp src/editor_setting
 set_source_files_properties(src/editor.rc PROPERTIES OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/assets/feditor.ico")
 target_include_directories(FEditor PRIVATE "${lexilla_SOURCE_DIR}/lexlib" assets)
 target_compile_options(FEditor PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/W4>)
-target_link_libraries(FEditor PRIVATE scintilla_win editor_lexers comdlg32 comctl32 shell32)
+target_link_libraries(FEditor PRIVATE scintilla_win editor_lexers comdlg32 comctl32 shell32 uxtheme)
 include(cmake/BundleClangFormat.cmake)
 
 include(CTest)

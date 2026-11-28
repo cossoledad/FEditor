@@ -3,6 +3,7 @@
 #include <commctrl.h>
 #include <commdlg.h>
 #include <shellapi.h>
+#include <uxtheme.h>
 
 #include <algorithm>
 #include <array>
@@ -72,8 +73,7 @@ HMENU WorkspaceMenu() {
     AddItems(tabs, {{newFile, L"&New Tab\tCtrl+N"}, {closeTab, L"&Close Tab\tCtrl+W"},
                     {nextTab, L"Next Tab\tCtrl+Tab"}, {previousTab, L"Previous Tab\tCtrl+Shift+Tab"},
                     {moveTabLeft, L"Move Tab Left"}, {moveTabRight, L"Move Tab Right"}, {0, nullptr},
-                    {tabsTop, L"Tabs at Top"}, {tabsBottom, L"Tabs at Bottom"},
-                    {hideSingleTab, L"Hide Tab Bar for One Document"}});
+                    {tabsTop, L"Tabs at Top"}, {tabsBottom, L"Tabs at Bottom"}});
     AddPopup(menu, tabs, L"&Tabs");
     return menu;
 }
@@ -106,7 +106,7 @@ std::vector<Path> ChooseFiles(HWND owner) {
 
 LRESULT CALLBACK TabBarProc(HWND tabs, UINT message, WPARAM wParam, LPARAM lParam,
                             UINT_PTR id, DWORD_PTR) {
-    if (message == WM_COMMAND && LOWORD(wParam) == closeTabButton)
+    if ((message == WM_COMMAND && LOWORD(wParam) == closeTabButton) || message == WM_DRAWITEM)
         return SendMessageW(GetParent(tabs), message, wParam, lParam);
     if (message == WM_NCDESTROY)
         RemoveWindowSubclass(tabs, TabBarProc, id);
@@ -114,6 +114,83 @@ LRESULT CALLBACK TabBarProc(HWND tabs, UINT message, WPARAM wParam, LPARAM lPara
     if (message == WM_HSCROLL)
         PostMessageW(GetParent(tabs), updateTabButtons, 0, 0);
     return result;
+}
+
+LRESULT CALLBACK TabButtonProc(HWND button, UINT message, WPARAM wParam, LPARAM lParam,
+                               UINT_PTR id, DWORD_PTR) {
+    if (message == WM_MOUSEMOVE) {
+        TRACKMOUSEEVENT events{sizeof(events), TME_LEAVE, button, 0};
+        if (TrackMouseEvent(&events))
+            InvalidateRect(button, nullptr, FALSE);
+    } else if (message == WM_MOUSELEAVE) {
+        InvalidateRect(button, nullptr, FALSE);
+    } else if (message == WM_NCDESTROY) {
+        RemoveWindowSubclass(button, TabButtonProc, id);
+    }
+    return DefSubclassProc(button, message, wParam, lParam);
+}
+
+HWND CreateTabButton(HWND parent, HINSTANCE instance, WORD command, const wchar_t* label) {
+    const auto button = CreateWindowW(L"BUTTON", label, WS_CHILD | WS_CLIPSIBLINGS | BS_OWNERDRAW,
+                                      0, 0, 0, 0, parent,
+                                      reinterpret_cast<HMENU>(static_cast<INT_PTR>(command)), instance, nullptr);
+    if (button && !SetWindowSubclass(button, TabButtonProc, 1, 0)) {
+        DestroyWindow(button);
+        return nullptr;
+    }
+    return button;
+}
+
+void DrawTabButton(const DRAWITEMSTRUCT& item) {
+    const bool add = item.CtlID == newFile;
+    const auto dpi = GetDpiForWindow(item.hwndItem);
+    const auto& rect = item.rcItem;
+    POINT cursor{};
+    const bool hot = GetCursorPos(&cursor) && WindowFromPoint(cursor) == item.hwndItem;
+    const bool pressed = (item.itemState & ODS_SELECTED) != 0;
+    HIGHCONTRASTW settings{sizeof(settings)};
+    const bool highContrast = SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(settings), &settings, 0) &&
+                              (settings.dwFlags & HCF_HIGHCONTRASTON);
+    if (add || FAILED(DrawThemeParentBackground(item.hwndItem, item.hDC, &rect)))
+        FillRect(item.hDC, &rect, GetSysColorBrush(COLOR_BTNFACE));
+    if (hot || pressed) {
+        const auto highlight = GetSysColor(COLOR_HIGHLIGHT);
+        const auto background = GetSysColor(COLOR_WINDOW);
+        const int weight = pressed ? 3 : 1;
+        const auto mix = [weight](int base, int accent) { return (base * (8 - weight) + accent * weight) / 8; };
+        const auto fill = highContrast ? highlight :
+            RGB(mix(GetRValue(background), GetRValue(highlight)),
+                mix(GetGValue(background), GetGValue(highlight)),
+                mix(GetBValue(background), GetBValue(highlight)));
+        const auto brush = CreateSolidBrush(fill);
+        if (brush) {
+            RECT hover = rect;
+            InflateRect(&hover, -1, -1);
+            FillRect(item.hDC, &hover, brush);
+            DeleteObject(brush);
+        }
+    }
+    const auto foreground = GetSysColor(highContrast && (hot || pressed) ? COLOR_HIGHLIGHTTEXT : COLOR_BTNTEXT);
+    const auto pen = CreatePen(PS_SOLID, std::max(1, MulDiv(1, dpi, 96)), foreground);
+    if (pen) {
+        const auto previous = SelectObject(item.hDC, pen);
+        const LONG x = (rect.left + rect.right) / 2;
+        const LONG y = (rect.top + rect.bottom) / 2;
+        const LONG radius = MulDiv(add ? 5 : 4, dpi, 96);
+        const POINT first[]{add ? POINT{x - radius, y} : POINT{x - radius, y - radius},
+                            add ? POINT{x + radius + 1, y} : POINT{x + radius + 1, y + radius + 1}};
+        const POINT second[]{add ? POINT{x, y - radius} : POINT{x - radius, y + radius},
+                             add ? POINT{x, y + radius + 1} : POINT{x + radius + 1, y - radius - 1}};
+        Polyline(item.hDC, first, 2);
+        Polyline(item.hDC, second, 2);
+        SelectObject(item.hDC, previous);
+        DeleteObject(pen);
+    }
+    if (item.itemState & ODS_FOCUS && !(item.itemState & ODS_NOFOCUSRECT)) {
+        RECT focus = rect;
+        InflateRect(&focus, -2, -2);
+        DrawFocusRect(item.hDC, &focus);
+    }
 }
 
 class Workspace {
@@ -152,11 +229,10 @@ private:
 };
 
 bool Workspace::Create() {
-    tabBar_ = CreateWindowW(WC_TABCONTROLW, L"Documents", WS_CHILD | WS_CLIPCHILDREN |
+    tabBar_ = CreateWindowW(WC_TABCONTROLW, L"Documents", WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN |
                             WS_CLIPSIBLINGS | TCS_HOTTRACK,
                             0, 0, 0, 0, window, nullptr, instance, nullptr);
-    addButton_ = CreateWindowW(L"BUTTON", L"+", WS_CHILD,
-                               0, 0, 0, 0, window, reinterpret_cast<HMENU>(newFile), instance, nullptr);
+    addButton_ = CreateTabButton(window, instance, newFile, L"New Tab (+)");
     if (!tabBar_ || !addButton_ || !SetWindowSubclass(tabBar_, TabBarProc, 1, 0))
         return false;
     DragAcceptFiles(window, TRUE);
@@ -168,14 +244,11 @@ HWND Workspace::AddTab() {
     const auto tab = CreateEditorTab(window, instance, settings_);
     if (!tab)
         return nullptr;
-    const auto close = CreateWindowW(L"BUTTON", L"×", WS_CHILD | WS_CLIPSIBLINGS | BS_FLAT,
-                                     0, 0, 0, 0, tabBar_, reinterpret_cast<HMENU>(closeTabButton),
-                                     instance, nullptr);
+    const auto close = CreateTabButton(tabBar_, instance, closeTabButton, L"Close Tab");
     if (!close) {
         DestroyWindow(tab);
         return nullptr;
     }
-    SendMessageW(close, WM_SETFONT, reinterpret_cast<WPARAM>(font_), FALSE);
     TCITEMW item{};
     item.mask = TCIF_TEXT;
     wchar_t untitled[] = L"Untitled";
@@ -242,18 +315,12 @@ void Workspace::Layout() {
     GetClientRect(window, &area);
     const auto dpi = GetDpiForWindow(window);
     const auto scale = [dpi](int px) { return MulDiv(px, dpi, 96); };
-    const bool showTabs = !settings_.hideSingleTab || tabs_.size() > 1;
-    const int strip = showTabs ? scale(28) : 0;
-    const int plus = scale(28);
+    const int strip = scale(28);
+    const int plusSpace = scale(28);
     const int height = static_cast<int>(area.bottom);
     const int y = settings_.tabsAtBottom ? std::max(0, height - strip) : 0;
-    ShowWindow(tabBar_, showTabs ? SW_SHOWNA : SW_HIDE);
-    ShowWindow(addButton_, showTabs ? SW_SHOWNA : SW_HIDE);
-    if (showTabs) {
-        MoveWindow(tabBar_, 0, y, std::max(0, static_cast<int>(area.right) - plus), strip, TRUE);
-        MoveWindow(addButton_, area.right - plus, y + scale(2), plus - scale(2), strip - scale(4), TRUE);
-        LayoutTabButtons();
-    }
+    MoveWindow(tabBar_, 0, y, std::max(0, static_cast<int>(area.right) - plusSpace), strip, TRUE);
+    LayoutTabButtons();
     if (active_)
         MoveWindow(active_, 0, settings_.tabsAtBottom ? 0 : strip, area.right, std::max(0, height - strip), TRUE);
 }
@@ -261,8 +328,9 @@ void Workspace::Layout() {
 void Workspace::LayoutTabButtons() {
     RECT area{};
     GetClientRect(tabBar_, &area);
+    const auto stripWidth = area.right;
     if (const auto scroll = FindWindowExW(tabBar_, nullptr, UPDOWN_CLASSW, nullptr);
-        scroll && IsWindowVisible(scroll)) {
+        scroll && (GetWindowLongPtrW(scroll, GWL_STYLE) & WS_VISIBLE)) {
         RECT bounds{};
         GetWindowRect(scroll, &bounds);
         MapWindowPoints(HWND_DESKTOP, tabBar_, reinterpret_cast<POINT*>(&bounds), 2);
@@ -271,6 +339,9 @@ void Workspace::LayoutTabButtons() {
     const auto dpi = GetDpiForWindow(window);
     const int side = MulDiv(18, dpi, 96);
     const int gap = MulDiv(4, dpi, 96);
+    const int addSide = MulDiv(24, dpi, 96);
+    int addX = stripWidth + gap / 2;
+    int addY = (area.bottom - addSide) / 2;
     for (std::size_t i = 0; i < tabs_.size(); ++i) {
         RECT item{};
         const auto button = closeButtons_.at(tabs_[i]);
@@ -283,7 +354,18 @@ void Workspace::LayoutTabButtons() {
         const int x = item.right - gap - side;
         const int y = (item.top + item.bottom - side) / 2;
         SetWindowPos(button, nullptr, x, y, side, side, SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        InvalidateRect(button, nullptr, FALSE);
+        if (i + 1 == tabs_.size()) {
+            const auto available = area.right == stripWidth ? stripWidth + addSide : area.right;
+            if (item.right + gap + addSide <= available) {
+                addX = item.right + gap;
+                addY = (item.top + item.bottom - addSide) / 2;
+            }
+        }
     }
+    POINT addPosition{addX, addY};
+    MapWindowPoints(tabBar_, window, &addPosition, 1);
+    SetWindowPos(addButton_, HWND_TOP, addPosition.x, addPosition.y, addSide, addSide, SWP_NOACTIVATE | SWP_SHOWWINDOW);
 }
 
 void Workspace::UpdateDpi() {
@@ -292,14 +374,11 @@ void Workspace::UpdateDpi() {
                                   FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, 0, 0, L"Segoe UI");
     if (font) {
         SendMessageW(tabBar_, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
-        SendMessageW(addButton_, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
-        for (const auto& entry : closeButtons_)
-            SendMessageW(entry.second, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
         if (font_)
             DeleteObject(font_);
         font_ = font;
     }
-    TabCtrl_SetPadding(tabBar_, MulDiv(23, dpi, 96), MulDiv(4, dpi, 96));
+    TabCtrl_SetPadding(tabBar_, MulDiv(24, dpi, 96), MulDiv(4, dpi, 96));
     Layout();
 }
 
@@ -315,6 +394,7 @@ void Workspace::UpdateTab(HWND tab) {
     item.mask = TCIF_TEXT;
     item.pszText = caption.data();
     TabCtrl_SetItem(tabBar_, static_cast<int>(it - tabs_.begin()), &item);
+    SetWindowTextW(closeButtons_.at(tab), (L"Close " + caption).c_str());
     if (IsWindowVisible(tabBar_))
         LayoutTabButtons();
     if (tab == active_)
@@ -328,7 +408,6 @@ void Workspace::UpdateMenu() {
     };
     check(tabsTop, !settings_.tabsAtBottom);
     check(tabsBottom, settings_.tabsAtBottom);
-    check(hideSingleTab, settings_.hideSingleTab);
     check(toggleWrap, settings_.wrap);
     check(toggleLineNumbers, settings_.lineNumbers);
     check(toggleEol, settings_.showEol);
@@ -369,7 +448,6 @@ void Workspace::CommandReceived(WORD command) {
     case exitApp: Close(); return;
     case tabsTop: settings_.tabsAtBottom = false; preferences = true; break;
     case tabsBottom: settings_.tabsAtBottom = true; preferences = true; break;
-    case hideSingleTab: settings_.hideSingleTab = !settings_.hideSingleTab; preferences = true; break;
     case toggleWrap: settings_.wrap = !settings_.wrap; preferences = true; break;
     case toggleLineNumbers: settings_.lineNumbers = !settings_.lineNumbers; preferences = true; break;
     case toggleEol: settings_.showEol = !settings_.showEol; preferences = true; break;
@@ -471,6 +549,12 @@ LRESULT Workspace::Dispatch(UINT message, WPARAM wParam, LPARAM lParam) {
             CommandReceived(LOWORD(wParam));
         }
         return 0;
+    case WM_DRAWITEM:
+        if (wParam == newFile || wParam == closeTabButton) {
+            DrawTabButton(*reinterpret_cast<const DRAWITEMSTRUCT*>(lParam));
+            return TRUE;
+        }
+        break;
     case WM_NOTIFY: {
         const auto& notification = *reinterpret_cast<const NMHDR*>(lParam);
         if (notification.hwndFrom == tabBar_) {
