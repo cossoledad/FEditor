@@ -48,7 +48,7 @@ target_include_directories(editor_lexers PUBLIC "${lexilla_SOURCE_DIR}/include"
 
 add_executable(FEditor WIN32 src/workspace.cpp src/editor.cpp src/editor_settings.cpp
     src/document_file.cpp src/file_version.cpp src/text_io.cpp src/binary_view.cpp src/session_store.cpp
-    src/language_detection.cpp src/syntax.cpp src/document_format.cpp
+    src/language_detection.cpp src/syntax.cpp src/document_format.cpp src/search_pattern.cpp
     src/editor.rc src/editor.manifest assets/feditor.ico)
 set_source_files_properties(src/editor.rc PROPERTIES OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/assets/feditor.ico")
 target_include_directories(FEditor PRIVATE "${lexilla_SOURCE_DIR}/lexlib" assets)
@@ -68,6 +68,11 @@ if(BUILD_TESTING)
     add_test(NAME encoding_conversion COMMAND text_io_test --encoding-conversion)
     add_test(NAME binary_search_navigation COMMAND text_io_test --binary-navigation)
     add_test(NAME workspace_session_recovery COMMAND text_io_test --session-recovery)
+
+    add_executable(search_editing_test tests/search_editing_test.cpp src/search_pattern.cpp)
+    target_include_directories(search_editing_test PRIVATE src)
+    target_compile_options(search_editing_test PRIVATE /W4)
+    add_test(NAME search_patterns_and_undo_grouping COMMAND search_editing_test)
 
     add_executable(document_format_test tests/document_format_test.cpp src/document_format.cpp src/language_detection.cpp)
     target_include_directories(document_format_test PRIVATE src)

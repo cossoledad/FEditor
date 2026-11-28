@@ -14,7 +14,7 @@ enum Command : WORD {
     closeTab, nextTab, previousTab, moveTabLeft, moveTabRight, tabsTop, tabsBottom,
     toggleWrap, toggleLineNumbers, toggleEol, toggleWhitespace, openHex,
     showReplace, replaceOne, replaceAll, replacementInput, closeTabButton,
-    wholeWord, regexSearch, inSelection, hexQuery, restoreSession,
+    wholeWord, searchPatternMode, inSelection, hexQuery, restoreSession,
     firstOpenEncoding = 1100, firstReopenEncoding = 1120, firstSaveEncoding = 1140,
     eolCrLf = 1160, eolLf, eolCr, languageAuto = 1170, firstLanguage,
     firstRecentFile = 1200
@@ -48,6 +48,7 @@ bool RestoreEditorDraft(HWND tab, RecoveryDraft draft);
 void SetEditorTabLanguage(HWND tab, std::optional<Language> language);
 void ApplyEditorTabSettings(HWND tab, const EditorSettings& settings);
 void ActivateEditorTab(HWND tab);
+void UpdateEditorHistoryMenu(HWND tab);
 bool EditorTabIsEmpty(HWND tab);
 bool ConfirmEditorTabClose(HWND tab);
 bool NavigateEditorTab(HWND tab, const MSG& message);

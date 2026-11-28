@@ -56,7 +56,7 @@ HMENU WorkspaceMenu(HMENU& recent) {
     AddPopup(menu, file, L"&File");
 
     const auto edit = CreatePopupMenu();
-    AddItems(edit, {{undo, L"&Undo\tCtrl+Z"}, {redo, L"&Redo\tCtrl+Y"}, {0, nullptr},
+    AddItems(edit, {{undo, L"&Undo\tCtrl+Z"}, {redo, L"&Redo\tCtrl+Y / Ctrl+Shift+Z"}, {0, nullptr},
                     {cut, L"Cu&t\tCtrl+X"}, {copy, L"&Copy\tCtrl+C"},
                     {paste, L"&Paste\tCtrl+V"}, {selectAll, L"Select &All\tCtrl+A"},
                     {0, nullptr}, {formatDocument, L"&Format Document\tShift+Alt+F"}});
@@ -735,6 +735,10 @@ LRESULT Workspace::Dispatch(UINT message, WPARAM wParam, LPARAM lParam) {
         reinterpret_cast<MINMAXINFO*>(lParam)->ptMinTrackSize = {
             MulDiv(550, GetDpiForWindow(window), 96), MulDiv(295, GetDpiForWindow(window), 96)};
         return 0;
+    case WM_INITMENUPOPUP:
+        if (reinterpret_cast<HMENU>(wParam) == GetSubMenu(GetMenu(window), 1))
+            UpdateEditorHistoryMenu(active_);
+        break;
     case WM_COMMAND:
         if (LOWORD(wParam) == closeTabButton) {
             const auto button = reinterpret_cast<HWND>(lParam);

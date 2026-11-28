@@ -1,0 +1,132 @@
+#include "search_pattern.h"
+
+#include <regex>
+
+namespace {
+constexpr std::wstring_view regexSpecial = LR"(\.^$|()[]{}*+?)";
+constexpr std::wstring_view wildcardSpecial = LR"(\*?[])";
+
+void AppendLiteral(std::wstring& regex, wchar_t ch) {
+    if (regexSpecial.find(ch) != regexSpecial.npos)
+        regex += L'\\';
+    regex += ch;
+}
+
+bool AppendClass(std::wstring& regex, std::wstring_view& remaining) {
+    regex += L'[';
+    if (!remaining.empty() && (remaining.front() == L'!' || remaining.front() == L'^')) {
+        regex += L'^';
+        remaining.remove_prefix(1);
+    }
+    bool hasMember = false;
+    while (!remaining.empty()) {
+        auto ch = remaining.front();
+        remaining.remove_prefix(1);
+        if (ch == L']') {
+            regex += ch;
+            return hasMember;
+        }
+        if (ch == L'\\' && !remaining.empty() &&
+            (wildcardSpecial.find(remaining.front()) != wildcardSpecial.npos || remaining.front() == L'-')) {
+            regex += L'\\';
+            ch = remaining.front();
+            remaining.remove_prefix(1);
+        } else if (ch == L'[' || ch == L'\\' || ch == L'^') {
+            regex += L'\\';
+        }
+        regex += ch;
+        hasMember = true;
+    }
+    return false;
+}
+
+std::optional<std::wstring> WildcardExpression(std::wstring_view input) {
+    if (input.find_first_not_of(L'*') == input.npos)
+        return input.empty() ? L"" : L".+";
+    std::wstring regex;
+    while (!input.empty()) {
+        const auto ch = input.front();
+        input.remove_prefix(1);
+        switch (ch) {
+        case L'*':
+            while (input.starts_with(L'*'))
+                input.remove_prefix(1);
+            regex += L".*";
+            break;
+        case L'?':
+            // Scintilla's Windows regex iterator yields UTF-16 code units.
+            regex += LR"((?:[\uD800-\uDBFF][\uDC00-\uDFFF]|[^\uD800-\uDFFF\r\n]))";
+            break;
+        case L'[':
+            if (!AppendClass(regex, input))
+                return std::nullopt;
+            break;
+        case L'\\':
+            if (!input.empty() && wildcardSpecial.find(input.front()) != wildcardSpecial.npos) {
+                AppendLiteral(regex, input.front());
+                input.remove_prefix(1);
+                break;
+            }
+            [[fallthrough]];
+        default:
+            AppendLiteral(regex, ch);
+            break;
+        }
+    }
+    return regex;
+}
+}
+
+std::optional<std::wstring> PrepareSearchPattern(SearchMode mode, std::wstring_view input) {
+    auto pattern = mode == SearchMode::wildcards ? WildcardExpression(input) : std::optional(std::wstring(input));
+    if (pattern && mode != SearchMode::literal && !pattern->empty()) {
+        try {
+            const std::wregex validated(*pattern);
+        } catch (const std::regex_error&) {
+            return std::nullopt;
+        }
+    }
+    return pattern;
+}
+
+std::wstring QuoteSearchSelection(SearchMode mode, std::wstring_view input) {
+    const auto special = mode == SearchMode::wildcards ? wildcardSpecial :
+                         mode == SearchMode::regex ? regexSpecial : std::wstring_view{};
+    std::wstring quoted;
+    for (const auto ch : input) {
+        if (special.find(ch) != special.npos)
+            quoted += L'\\';
+        quoted += ch;
+    }
+    return quoted;
+}
+
+std::string ExpandRegexReplacement(std::string_view input,
+                                   const std::function<void(unsigned, std::string&)>& appendCapture) {
+    std::string output;
+    while (!input.empty()) {
+        const auto ch = input.front();
+        input.remove_prefix(1);
+        if ((ch == '\\' || ch == '$') && !input.empty()) {
+            const auto next = input.front();
+            if (next >= '0' && next <= '9') {
+                appendCapture(static_cast<unsigned>(next - '0'), output);
+                input.remove_prefix(1);
+                continue;
+            }
+            if (ch == '$' && next == '&') {
+                appendCapture(0, output);
+                input.remove_prefix(1);
+                continue;
+            }
+            if ((ch == '$' && next == '$') || (ch == '\\' && (next == '\\' || next == '$' ||
+                                                            next == 'n' || next == 'r' || next == 't'))) {
+                output += next == 'n' ? '\n' : next == 'r' ? '\r' : next == 't' ? '\t' : next;
+                input.remove_prefix(1);
+                continue;
+            }
+        }
+        output += ch;
+    }
+    return output;
+}
