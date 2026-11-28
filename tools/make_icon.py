@@ -7,32 +7,33 @@ import zlib
 
 PALETTE = {
     ".": (0, 0, 0, 0),
-    "a": (16, 24, 40, 255),
-    "b": (34, 48, 69, 255),
-    "c": (233, 244, 252, 255),
-    "d": (161, 191, 209, 255),
-    "e": (93, 119, 141, 255),
-    "f": (79, 226, 186, 255),
-    "g": (22, 93, 87, 255),
+    "a": (33, 24, 87, 255),
+    "p": (249, 243, 255, 255),
+    "l": (199, 175, 255, 255),
+    "v": (113, 70, 214, 255),
+    "t": (0, 223, 183, 255),
+    "g": (255, 193, 57, 255),
+    "h": (255, 235, 153, 255),
+    "r": (254, 92, 128, 255),
 }
 
-# The small icon simplifies the document fold and text lines.
+# The 16px version gives each stroke its own pixel.
 SMALL = (
     "................",
-    "...aaaaaaaaaa...",
-    "..abbbbbbbbbba..",
-    ".abbbbbbbbbbbba.",
-    ".abccccccdbbbba.",
-    ".abccccccddbbba.",
-    ".abccccccdddbba.",
-    ".abceeeeccccbba.",
-    ".abcccccccccbba.",
-    ".abceeecccgggba.",
-    ".abcccccccgffga.",
-    ".abdddddddgffga.",
-    ".abbbbbbbbgffga.",
-    "..abbbbbbbggga..",
-    "...aaaaaaaaaa...",
+    "..aaaaaa....t...",
+    "..appppaa..ttt..",
+    "..appppla...t...",
+    "..apppplaa...aa.",
+    "..appppppa..arra",
+    "..apvvvppa.arhga",
+    "..appppppaarhga.",
+    "..apvvppaaghga..",
+    "..appppaaghga...",
+    "..apppaaghga....",
+    "..apppaghaa....t",
+    "..apllaaa.pa....",
+    "..aallapppa.....",
+    "...aaaaaaaa.....",
     "................",
 )
 
@@ -44,27 +45,43 @@ def large_grid():
         for row in grid[y:y + height]:
             row[x:x + width] = [color] * width
 
-    # Stepped tile and one-pixel bevel.
-    for x, y, w, h in [(5, 1, 22, 30), (3, 3, 26, 26), (1, 5, 30, 22)]:
-        fill(x, y, w, h, "a")
-    for x, y, w, h in [(6, 3, 20, 26), (4, 5, 24, 22), (3, 7, 26, 18)]:
-        fill(x, y, w, h, "b")
-    fill(9, 6, 10, 19, "a")
-    fill(18, 11, 7, 15, "a")
-    # Document and fold.
-    fill(8, 5, 10, 19, "c")
-    fill(18, 10, 6, 14, "c")
-    for step in range(5):
-        fill(18, 5 + step, step + 1, 1, "d")
-    fill(18, 10, 6, 1, "d")
-    fill(8, 23, 16, 1, "d")
-    fill(11, 12, 9, 2, "e")
-    fill(11, 16, 6, 2, "e")
-    fill(11, 20, 4, 1, "d")
-    # Block caret projects over the page edge.
-    fill(19, 18, 8, 10, "a")
-    fill(20, 17, 6, 10, "g")
-    fill(21, 18, 4, 8, "f")
+    def spark(x, y, radius, color):
+        fill(x - radius, y, radius * 2 + 1, 1, color)
+        fill(x, y - radius, 1, radius * 2 + 1, color)
+        fill(x - 1, y - 1, 3, 3, color)
+
+    # Cropped corners, folded paper, and a lavender lower edge.
+    fill(5, 3, 11, 25, "a")
+    fill(4, 4, 12, 23, "a")
+    fill(6, 5, 10, 21, "p")
+    for step in range(6):
+        fill(16, 3 + step, step + 1, 1, "a")
+        if step > 0:
+            fill(16, 3 + step, step, 1, "l")
+    fill(16, 9, 7, 19, "a")
+    fill(16, 11, 6, 15, "p")
+    fill(6, 25, 16, 2, "l")
+    fill(8, 11, 5, 2, "v")
+    fill(8, 15, 9, 2, "v")
+    fill(8, 19, 6, 2, "v")
+
+    # The pencil crosses the page edge. Hue shifts make its shape legible against white.
+    for step in range(16):
+        x, y = 11 + step, 24 - step
+        fill(x, y, 6, 2, "a")
+        if step == 0:
+            continue
+        fill(x + 1, y, 4, 1, "r" if step >= 12 else "g")
+        if 3 <= step < 12:
+            fill(x + 1, y, 1, 1, "h")
+        if step == 11:
+            fill(x + 1, y, 4, 1, "l")
+        if step == 14:
+            fill(x + 1, y, 2, 1, "h")
+    spark(25, 5, 3, "t")
+    spark(27, 24, 2, "t")
+    fill(30, 20, 1, 1, "r")
+    fill(2, 24, 1, 1, "g")
     return grid
 
 

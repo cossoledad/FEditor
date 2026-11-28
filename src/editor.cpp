@@ -44,7 +44,10 @@ constexpr int eolHistoryToken = 0x100;
 constexpr std::size_t automaticHighlightLimit = 16 * 1024 * 1024;
 constexpr std::size_t longLineHighlightLimit = 256 * 1024;
 constexpr std::size_t sectionedLineThreshold = 1024 * 1024;
+constexpr std::size_t sectionedDocumentThreshold = 8 * 1024 * 1024;
+constexpr std::size_t sectionedLineCount = 100'000;
 constexpr Position sectionSize = 32 * 1024;
+constexpr Position sectionLineLookback = 2048;
 constexpr Position searchBlock = 64 * 1024;
 constexpr int maxFindTextLength = 1024;
 constexpr Position languageSampleSize = 8192;
@@ -281,6 +284,7 @@ private:
     void CountStep();
     void GoToLine();
     void ShowRange(Position start, Position end);
+    Position SectionBoundary(Position boundary) const;
     void ShowSection(Position index, Position through = 0);
     void LeaveSectionedView();
     void PutReadOnlyPage(std::string_view bytes);
@@ -320,6 +324,25 @@ LRESULT Editor::EditorInput(HWND control, UINT message, WPARAM wParam, LPARAM lP
     }
     if (imeComposing_ || !editor_ || loading_.valid())
         return next();
+
+    if (storage_ && message == WM_MOUSEWHEEL && !(GET_KEYSTATE_WPARAM(wParam) & (MK_CONTROL | MK_SHIFT))) {
+        const auto delta = GET_WHEEL_DELTA_WPARAM(wParam);
+        const auto first = Sci(SCI_GETFIRSTVISIBLELINE);
+        const auto rows = Sci(SCI_VISIBLEFROMDOCLINE, Sci(SCI_GETLINECOUNT));
+        const auto screen = Sci(SCI_LINESONSCREEN);
+        if (delta >= WHEEL_DELTA && first == 0 && sectionIndex_ > 0) {
+            ShowSection(sectionIndex_ - 1);
+            Sci(SCI_SETSEL, Sci(SCI_GETLENGTH), Sci(SCI_GETLENGTH));
+            Sci(SCI_SETFIRSTVISIBLELINE, std::max<Position>(0,
+                Sci(SCI_VISIBLEFROMDOCLINE, Sci(SCI_GETLINECOUNT)) - screen));
+            return 0;
+        }
+        if (delta <= -WHEEL_DELTA && first + screen >= rows &&
+            static_cast<std::uint64_t>(sectionIndex_ + 1) < PageCount()) {
+            ShowSection(sectionIndex_ + 1);
+            return 0;
+        }
+    }
 
     bool atomic = message == SCI_CUT || message == SCI_PASTE || message == SCI_CLEAR ||
                   message == WM_CUT || message == WM_PASTE || message == WM_CLEAR;
@@ -638,6 +661,7 @@ void Editor::UpdateMenu() {
     };
     const bool ready = !loading_.valid();
     enable(printDocument, ready);
+    enable(printPreview, ready);
     for (std::size_t i = 0; i < std::size(openEncodings); ++i)
         enable(static_cast<UINT>(firstReopenEncoding + i),
                ready && (!FilePath().empty() || !document_.FailedPath().empty()));
@@ -855,7 +879,8 @@ void Editor::Open(DocumentPath file, OpenOptions options, bool discardConfirmed)
     const auto size = file.snapshot.status == FileStatus::present ?
         file.snapshot.version.size : std::filesystem::file_size(file.path, error);
     const bool largePositions = !error && size >= std::numeric_limits<int>::max() / 2u;
-    const auto reserve = error || options.binary ? 0 : std::min<std::uintmax_t>(size, 128 * 1024 * 1024);
+    // For large inputs, let AddData allocate on the loader thread.
+    const auto reserve = error || options.binary || size >= sectionedDocumentThreshold ? 0 : size;
     Loader loader(reinterpret_cast<Scintilla::ILoader*>(Sci(
         SCI_CREATELOADER, static_cast<WPARAM>(reserve),
         largePositions ? SC_DOCUMENTOPTION_TEXT_LARGE : SC_DOCUMENTOPTION_DEFAULT)));
@@ -917,7 +942,8 @@ void Editor::FinishOpen() {
     SendMessageW(selectionBox_, BM_SETCHECK, BST_UNCHECKED, 0);
     emptyMatch_.reset();
     binaryMatch_.reset();
-    const bool sectioned = result.longestLine >= sectionedLineThreshold;
+    const bool sectioned = result.longestLine >= sectionedLineThreshold ||
+                           result.length >= sectionedDocumentThreshold || result.lineCount >= sectionedLineCount;
     if (sectioned && !storage_) {
         storage_ = CreateWindowW(L"Scintilla", L"", WS_CHILD, 0, 0, 0, 0,
                                  window, nullptr, instance, nullptr);
@@ -925,7 +951,7 @@ void Editor::FinishOpen() {
             document_.OpenFailed();
             UpdateMenu();
             UpdateStatus();
-            Error(Tr(L"Could not create the long-line view."));
+            Error(Tr(L"Could not create the large file view."));
             return;
         }
     } else if (!sectioned) {
@@ -1977,10 +2003,25 @@ void Editor::FinishBinarySearch() {
 void Editor::ShowRange(Position start, Position end) {
     if (storage_ && (start < segmentStart_ || end > segmentEnd_)) {
         const auto last = (Doc(SCI_GETLENGTH) - 1) / sectionSize;
-        ShowSection(std::min(start / sectionSize, last), end);
+        auto index = std::min(start / sectionSize, last);
+        if (index < last && start >= SectionBoundary((index + 1) * sectionSize))
+            ++index;
+        ShowSection(index, end);
     }
     Sci(SCI_SETSEL, start - segmentStart_, end - segmentStart_);
     Sci(SCI_SCROLLCARET);
+}
+
+Position Editor::SectionBoundary(Position boundary) const {
+    const auto length = Doc(SCI_GETLENGTH);
+    if (boundary <= 0 || boundary >= length)
+        return std::clamp<Position>(boundary, 0, length);
+    const auto lineStart = Doc(SCI_POSITIONFROMLINE, Doc(SCI_LINEFROMPOSITION, boundary));
+    if (boundary - lineStart <= sectionLineLookback)
+        return lineStart;
+    if (Doc(SCI_GETCHARAT, boundary) == '\n' && Doc(SCI_GETCHARAT, boundary - 1) == '\r')
+        return boundary + 1;
+    return Doc(SCI_POSITIONAFTER, boundary - 1);
 }
 
 void Editor::ShowSection(Position index, Position through) {
@@ -2006,13 +2047,9 @@ void Editor::ShowSection(Position index, Position through) {
         PutReadOnlyPage(text);
         return;
     }
-    const auto length = Doc(SCI_GETLENGTH);
-    const auto align = [&](Position boundary) {
-        return boundary > 0 && boundary < length ? Doc(SCI_POSITIONAFTER, boundary - 1) : boundary;
-    };
     sectionIndex_ = index;
-    segmentStart_ = align(index * sectionSize);
-    segmentEnd_ = std::max(through, align(std::min(length, (index + 1) * sectionSize)));
+    segmentStart_ = SectionBoundary(index * sectionSize);
+    segmentEnd_ = std::max(through, SectionBoundary((index + 1) * sectionSize));
     const auto span = segmentEnd_ - segmentStart_;
     const auto bytes = reinterpret_cast<const char*>(Doc(SCI_GETRANGEPOINTER, segmentStart_, span));
     PutReadOnlyPage(bytes ? std::string_view(bytes, span) : std::string_view{});
@@ -2087,10 +2124,13 @@ void Editor::CommandReceived(WORD command) {
     case saveFile: Save(false); break;
     case saveFileAs: Save(true); break;
     case printDocument:
+    case printPreview:
         if (!loading_.valid()) {
             const auto title = FilePath().empty() ? std::wstring(Tr(L"Untitled")) : FilePath().filename().wstring();
             ClearSearchHighlight();
-            PrintEditorDocument(Owner(), storage_ ? storage_ : editor_, title.c_str(), !storage_);
+            const auto target = storage_ ? storage_ : editor_;
+            if (command == printDocument || PreviewEditorDocument(Owner(), target))
+                PrintEditorDocument(Owner(), target, title.c_str(), !storage_);
             QueueHighlight();
         }
         break;

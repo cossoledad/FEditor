@@ -33,6 +33,7 @@ struct LoadResult {
     int eolMode = 0;
     std::size_t length = 0;
     std::size_t longestLine = 0;
+    std::size_t lineCount = 1;
     std::wstring error;
 };
 

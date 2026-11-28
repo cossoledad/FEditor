@@ -3,11 +3,13 @@
 #include <commctrl.h>
 #include <commdlg.h>
 #include <shellapi.h>
+#include <shlobj.h>
 #include <uxtheme.h>
 
 #include <algorithm>
 #include <array>
 #include <cwchar>
+#include <future>
 #include <iterator>
 #include <span>
 #include <unordered_map>
@@ -18,6 +20,7 @@
 #include "resource.h"
 #include "syntax.h"
 #include "localization.h"
+#include "modern_explorer.h"
 #include "portable.h"
 #include "shell_integration.h"
 
@@ -26,6 +29,19 @@ using Path = std::filesystem::path;
 constexpr wchar_t workspaceClass[] = L"FEditor.Workspace";
 constexpr UINT updateTabButtons = WM_APP + 3;
 constexpr UINT_PTR draftTimer = 1;
+constexpr UINT_PTR shellTimer = 2;
+
+HRESULT CALLBACK AboutLink(HWND dialog, UINT event, WPARAM, LPARAM detail, LONG_PTR folder) {
+    if (event != TDN_HYPERLINK_CLICKED)
+        return S_OK;
+    const std::wstring_view link = reinterpret_cast<const wchar_t*>(detail);
+    const auto target = link == L"project" ? L"https://github.com/cossoledad/FEditor" :
+                        reinterpret_cast<const wchar_t*>(folder);
+    if (!target || !*target ||
+        reinterpret_cast<INT_PTR>(ShellExecuteW(dialog, L"open", target, nullptr, nullptr, SW_SHOWNORMAL)) <= 32)
+        MessageBoxW(dialog, Tr(L"Windows could not open the link."), L"FEditor", MB_OK | MB_ICONERROR);
+    return S_OK;
+}
 
 void AddItems(HMENU menu, std::initializer_list<std::pair<UINT, const wchar_t*>> items) {
     for (const auto& [id, name] : items)
@@ -55,7 +71,7 @@ HMENU WorkspaceMenu(HMENU& recent) {
     AddItems(file, {{openHex, Tr(L"Open as &Hexadecimal…")}, {0, nullptr},
                     {saveFile, Tr(L"&Save\tCtrl+S")}, {saveFileAs, Tr(L"Save &As…\tCtrl+Shift+S")}});
     AddPopup(file, EncodingMenu(firstSaveEncoding, saveEncodings), Tr(L"Save with Encoding"));
-    AddItems(file, {{printDocument, Tr(L"&Print…\tCtrl+P")}, {0, nullptr}});
+    AddItems(file, {{printDocument, Tr(L"&Print…\tCtrl+P")}, {printPreview, Tr(L"Print Pre&view…")}, {0, nullptr}});
     AddItems(file, {{closeTab, Tr(L"&Close Tab\tCtrl+W")}, {0, nullptr}, {exitApp, Tr(L"E&xit")}});
     AddPopup(menu, file, Tr(L"&File"));
 
@@ -250,6 +266,8 @@ private:
     HMENU recentMenu_ = nullptr;
     bool draftsDirty_ = false;
     bool shuttingDown_ = false;
+    bool addingShellMenu_ = false;
+    std::future<ModernExplorerResult> shellUpdate_;
 
     bool Create();
     HWND AddTab();
@@ -505,6 +523,8 @@ void Workspace::UpdateMenu() {
     check(toggleEol, settings_.showEol);
     check(toggleWhitespace, settings_.showWhitespace);
     check(shellRegister, ExplorerMenuInstalled());
+    for (const auto command : {shellRegister, shellUnregister})
+        EnableMenuItem(GetMenu(window), command, MF_BYCOMMAND | (shellUpdate_.valid() ? MF_GRAYED : MF_ENABLED));
     CheckMenuRadioItem(menu, uiSystem, uiChinese, uiSystem + static_cast<UINT>(settings_.uiLanguage), MF_BYCOMMAND);
     const auto current = std::ranges::find(tabs_, active_);
     EnableMenuItem(menu, moveTabLeft, MF_BYCOMMAND | (current != tabs_.begin() ? MF_ENABLED : MF_GRAYED));
@@ -544,11 +564,20 @@ void Workspace::CommandReceived(WORD command) {
     case uiChinese: SetLanguagePreference(static_cast<UiLanguage>(command - uiSystem)); return;
     case shellRegister:
     case shellUnregister: {
+        if (shellUpdate_.valid())
+            return;
         const auto status = SetExplorerMenu(command == shellRegister, ExecutablePath(), Tr(L"Open with FEditor"));
         if (status == ERROR_SUCCESS) {
+            addingShellMenu_ = command == shellRegister;
+            try {
+                shellUpdate_ = std::async(std::launch::async, SetModernExplorerMenu, addingShellMenu_,
+                                          ExecutablePath().parent_path());
+                SetTimer(window, shellTimer, 50, nullptr);
+            } catch (const std::exception&) {
+                MessageBoxW(window, Tr(L"Could not start the Windows 11 menu update."), L"FEditor",
+                            MB_OK | MB_ICONWARNING);
+            }
             UpdateMenu();
-            MessageBoxW(window, command == shellRegister ? Tr(L"Explorer context menu is registered.") :
-                Tr(L"Explorer context menu is removed."), L"FEditor", MB_OK | MB_ICONINFORMATION);
         } else {
             const auto message = TrFormat(L"Could not update the Explorer context menu (Windows error {}).", status);
             MessageBoxW(window, message.c_str(), L"FEditor", MB_OK | MB_ICONERROR);
@@ -556,10 +585,24 @@ void Workspace::CommandReceived(WORD command) {
         return;
     }
     case aboutApp: {
-        const auto text = TrFormat(L"FEditor {}\n\nA portable Windows text editor for source code and logs.\n"
-                                  L"Supports tabs, search and replace, syntax highlighting, formatting and printing.\n\n"
-                                  L"Project: github.com/cossoledad/FEditor", ToWide(FEDITOR_VERSION));
-        MessageBoxW(window, text.c_str(), Tr(L"About FEditor"), MB_OK | MB_ICONINFORMATION);
+        const auto version = L"FEditor " + ToWide(FEDITOR_VERSION);
+        const auto text = std::wstring(Tr(L"A portable Windows text editor for source code and logs.\n"
+                                          L"Supports tabs, search and replace, syntax highlighting, formatting and printing.")) +
+            L"\n\n<a href=\"project\">" + Tr(L"Open-source project on GitHub") +
+            L"</a>\n<a href=\"folder\">" + Tr(L"Open the portable application folder") + L"</a>";
+        const auto folder = ExecutablePath().parent_path();
+        TASKDIALOGCONFIG dialog{sizeof(dialog)};
+        dialog.hwndParent = window;
+        dialog.hInstance = instance;
+        dialog.dwFlags = TDF_ENABLE_HYPERLINKS | TDF_POSITION_RELATIVE_TO_WINDOW | TDF_ALLOW_DIALOG_CANCELLATION;
+        dialog.dwCommonButtons = TDCBF_CLOSE_BUTTON;
+        dialog.pszWindowTitle = Tr(L"About FEditor");
+        dialog.pszMainIcon = MAKEINTRESOURCEW(IDI_EDITOR);
+        dialog.pszMainInstruction = version.c_str();
+        dialog.pszContent = text.c_str();
+        dialog.pfCallback = AboutLink;
+        dialog.lpCallbackData = reinterpret_cast<LONG_PTR>(folder.c_str());
+        TaskDialogIndirect(&dialog, nullptr, nullptr, nullptr);
         return;
     }
     case newFile: AddTab(); return;
@@ -934,6 +977,25 @@ LRESULT Workspace::Dispatch(UINT message, WPARAM wParam, LPARAM lParam) {
     case WM_TIMER:
         if (wParam == draftTimer && draftsDirty_)
             WriteDrafts();
+        if (wParam == shellTimer && shellUpdate_.valid() && IsWindowEnabled(window) &&
+            shellUpdate_.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready) {
+            KillTimer(window, shellTimer);
+            const auto result = shellUpdate_.get();
+            if (result.supported && SUCCEEDED(result.status))
+                SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
+            UpdateMenu();
+            const auto text = result.status == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) && addingShellMenu_ ?
+                std::wstring(Tr(L"The classic menu is registered. The Windows 11 menu requires a signed FEditor.ContextMenu.msix package.")) :
+                FAILED(result.status) ?
+                TrFormat(L"The classic menu was updated. The Windows 11 menu update failed (0x{:08X}).",
+                         static_cast<unsigned>(result.status)) :
+                addingShellMenu_ ? std::wstring(Tr(result.supported ? L"The classic and Windows 11 menus are registered." :
+                                                                     L"Explorer context menu is registered.")) :
+                                   std::wstring(Tr(result.supported ? L"The classic and Windows 11 menus are removed." :
+                                                                     L"Explorer context menu is removed."));
+            MessageBoxW(window, text.c_str(), L"FEditor", MB_OK |
+                        (FAILED(result.status) ? MB_ICONWARNING : MB_ICONINFORMATION));
+        }
         return 0;
     case WM_ENDSESSION:
         if (wParam) {

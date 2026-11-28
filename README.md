@@ -17,16 +17,16 @@ FEditor 是一个 Windows x64 多标签便携文本编辑器。普通源码和�
 | 查找、下一处、上一处 | `Ctrl+F`、`F3`、`Shift+F3` |
 | 替换 | `Ctrl+H` |
 | 跳转到行、文件首尾 | `Ctrl+G`、`Ctrl+Home`、`Ctrl+End` |
-| 长行分段浏览 | `Ctrl+Page Up`、`Ctrl+Page Down` |
+| 大文件分段浏览 | `Ctrl+Page Up`、`Ctrl+Page Down`，也可用滚轮跨过分段边界 |
 
 - 单个文档也显示标签栏。点击末尾的 `+` 新建，点击对应标签上的 `×` 关闭。过长的标题会省略，完整文件名显示在窗口标题中。标签溢出时，`+` 保留在滚动按钮旁。**Tabs** 菜单可调整标签栏位置或移动当前标签。
 - 再次打开同一文件会切回已有标签。通过 **Open with Encoding** 或 **Open as Hexadecimal** 指定模式时，会在已有标签中重新打开，并先确认未保存的修改。
 - 保存时会核对磁盘上的文件版本。检测到外部修改或删除时，默认可取消并继续编辑，也可重新加载、另存为或明确覆盖。如果确认覆盖后磁盘版本又有变化，编辑器会再次提示。另存为时，请选择未在其他标签中打开的文件。
-- **View** 菜单控制窗口内软折行、行号、行结束符、空格和制表符。默认启用窗口宽度软折行和不可见标记。CRLF 显示为 ↵，CR 显示为 ←，LF 显示为 ↓。软折行只改变显示。标签栏和视图选项按 Windows 用户保存。
+- **View** 菜单控制窗口内软折行、行号、行结束符、空格和制表符。默认启用窗口宽度软折行和不可见标记。CRLF 显示为 ↵，CR 显示为 ←，LF 显示为 ↓。软折行只改变显示。标签栏和视图选项随便携目录保存。
 - 自动识别 UTF-8、UTF-8 BOM 和带 BOM 的 UTF-16 LE/BE。**File → Open with Encoding** 和 **Reopen with Encoding** 可指定 UTF-8、UTF-16 LE/BE、GB18030、Big5、Shift-JIS、CP949、Windows-1252 或 Windows-1251。普通保存保留原编码和 BOM，**Save with Encoding** 可直接转换编码。若目标编码无法表示某个字符，原文件会保留。
 - **Edit → Convert Line Endings** 可将文档统一为 CRLF、LF 或 CR，同时更新新插入行采用的换行格式。可一次撤销。
 - 以 **File → Open as Hexadecimal** 打开任意文件。自动模式下，若首个读取块含 NUL 且无 Unicode BOM，也会进入十六进制只读视图。用 `Ctrl+G` 按十进制或 `0x` 十六进制偏移跳转，或用 `Ctrl+Page Up` / `Ctrl+Page Down` 翻页。查找按 UTF-8 字节匹配，勾选 **Hex bytes** 可输入 `00 FF` 这类字节对。查找和计数覆盖整个文件。
-- 新文档首次保存默认使用 `Untitled.txt`。没有已知扩展名时，编辑器根据文档开头最多 8 KiB 的内容推测 C、C++、Python、Bash、JavaScript、JSON 或 XML，自动选择语法着色和可用的格式器。状态栏会标记推测出的语言。文档达到 16 MiB 或打开的文件有一行达到 256 KiB 时默认关闭语法着色，可从 View 菜单手动启用。
+- 新文档首次保存默认使用 `Untitled.txt`。没有已知扩展名时，编辑器根据文档开头最多 8 KiB 的内容推测 C、C++、Python、Bash、JavaScript、JSON 或 XML，自动选择语法着色和可用的格式器。状态栏会标记推测出的语言。打开的可编辑文件有一行达到 256 KiB 时默认关闭语法着色，可从 View 菜单手动启用。
 - **View → Language** 可为当前标签手动选择语言，或恢复自动判断。语法高亮和格式化共用这个语言选项。
 - 查找和替换的 **Mode** 菜单可选择字面、通配符或正则。三种模式均可限定大小写和选区。字面模式还支持全词。
 - 通配符 `*` 匹配当前行内任意长度的文本，`?` 匹配一个字符，`[a-z]` 匹配范围内的一个字符，`[!0-9]` 匹配非数字字符。反斜杠可转义通配符。只有星号的查询匹配非空行。通配符模式的替换内容按字面插入。
@@ -35,10 +35,11 @@ FEditor 是一个 Windows x64 多标签便携文本编辑器。普通源码和�
 - 选中文本后按 `Ctrl+F` 或 `Ctrl+H`，会带入选区内容。包含多种换行的选区会保留各行原有的换行类型。查找栏中的 **替换…** 会保留当前查询并展开替换框。**历史** 在所有标签共享，恢复查找文本和模式。关闭查找栏会清除查找高亮。全部替换分批准备，应用前可取消，应用后可一次撤销。
 - 连续输入按词和停顿分组，移动光标会结束当前分组。换行、选区编辑、剪切粘贴、格式化和批量替换各自占一个撤销步骤。撤销和重做会恢复相应的选区和视图位置。
 - **文件 → 最近文件** 可打开最近用过的文件，**恢复上次会话** 会恢复上次正常退出时的文件标签和活动标签。编辑中的草稿约每 5 秒保存在本机，每个窗口合计最多 64 MiB。异常退出后，下次启动可将草稿恢复到独立标签。
-- **文件 → 打印** 使用 Windows 打印对话框，支持打印文本、选区，或十六进制视图的当前页。也可选择 Microsoft Print to PDF。
+- **文件 → 打印预览** 按默认打印机设置显示纸张、页边距和分页，可逐页浏览，再打开 Windows 打印对话框。更改打印机、纸张或打印范围会影响实际输出。无默认打印机时使用 Letter 纸张预览。**文件 → 打印** 可直接打印全文、选区，或十六进制视图的当前页，也可选择 Microsoft Print to PDF。
+- **帮助 → 关于 FEditor** 中可以打开 GitHub 项目页和当前便携版可执行程序所在目录。
 - 字体、界面语言、显示偏好、查找历史、最近文件、会话和草稿都保存在 `FEditor.exe` 同目录的 `FEditorData` 中。请将便携版解压到可写目录。
-- **设置** 提供添加和移除资源管理器右键菜单命令。它只修改当前用户的右键菜单，重复操作安全。Windows 11 中可从 **显示更多选项** 找到 **用 FEditor 打开**。移动便携版后，再执行一次添加可更新路径。
-- 文件中有一行达到 1 MiB 时，自动进入 32 KiB 分段的只读视图。查找和计数仍覆盖整个文件。
+- **设置** 提供添加和移除当前用户的资源管理器右键菜单，重复操作结果一致。经典菜单入口在 Windows 11 的 **显示更多选项** 中。带有可信签名的 `FEditor.ContextMenu.msix` 随包分发时，同一个命令还会注册 Windows 11 新菜单。移动便携版后重新添加可更新路径。资源管理器可能需要重新加载菜单注册。
+- 解码后达到 8 MiB、达到 10 万行或含至少 1 MiB 的单行时，自动使用只读分段视图。后台线程读取和解码，编辑区每次只排版约 32 KiB。段边界尽量落在完整换行处，超长行按完整字符分段。字面查找、计数和跳转仍覆盖全文。
 
 ## 格式化
 
@@ -69,7 +70,9 @@ cpack --config build/vs/CPackConfig.cmake -C Release -B build/dist
 
 首次配置时，CMake 下载固定版本的依赖并校验 SHA-256。离线构建时，将 `scintilla569.zip`、`lexilla555.zip`、`pcre2-10.49.zip` 和 `clang_format-23.1.5-py2.py3-none-win_amd64.whl` 放入同一目录，并传入 `-DFEDITOR_DEPENDENCY_ARCHIVES=C:/path/to/archives`。[Scintilla 下载页](https://www.scintilla.org/ScintillaDownload.html) · [Lexilla 下载页](https://www.scintilla.org/LexillaDownload.html) · [PCRE2 10.49](https://github.com/PCRE2Project/pcre2/releases/tag/pcre2-10.49) · [clang-format 分发包](https://pypi.org/project/clang-format/23.1.5/#files)
 
-FEditor 主程序静态链接 Scintilla、使用到的 Lexilla 词法器和 MSVC 运行库。解压 `build/dist/FEditor-0.5.0-win-x64.zip` 后运行 `FEditor.exe`，包内另附 clang-format、它使用的应用本地 CRT 文件及上游许可证。[Microsoft VC++ 分发说明](https://learn.microsoft.com/cpp/windows/redistributing-visual-cpp-files)
+FEditor 主程序静态链接 Scintilla、使用到的 Lexilla 词法器和 MSVC 运行库。解压 `build/dist/FEditor-0.6.0-win-x64.zip` 后运行 `FEditor.exe`，包内另附 clang-format、它使用的应用本地 CRT 文件及上游许可证。[Microsoft VC++ 分发说明](https://learn.microsoft.com/cpp/windows/redistributing-visual-cpp-files)
+
+Windows 11 新右键菜单使用独立的稀疏 MSIX，便携程序仍从解压目录运行。Windows SDK 的 `explorer_package` 构建目标生成未签名的身份包以供检查。正式分发时，在 CMake 配置中将 `FEDITOR_MSIX_PUBLISHER` 设为代码签名证书的完整 Subject，将 `FEDITOR_MSIX_SIGNER` 设为当前构建账户证书存储中的证书指纹。Release 构建会签名并将 `FEditor.ContextMenu.msix` 纳入 ZIP。目标电脑需要信任签名证书。[Microsoft 稀疏打包说明](https://learn.microsoft.com/en-us/windows/apps/desktop/modernize/grant-identity-to-nonpackaged-apps)
 
 ## 代码分层
 

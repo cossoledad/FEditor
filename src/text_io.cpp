@@ -140,8 +140,9 @@ struct LineInfo {
                 result.eolMode = byte == '\n' ? SC_EOL_CRLF : SC_EOL_CR;
                 foundEol = true;
             }
-            pendingCR = byte == '\r';
             if (byte == '\r' || byte == '\n') {
+                if (byte != '\n' || !pendingCR)
+                    ++result.lineCount;
                 result.longestLine = std::max(result.longestLine, lineLength);
                 lineLength = 0;
                 if (byte == '\n' && !foundEol) {
@@ -151,6 +152,7 @@ struct LineInfo {
             } else {
                 ++lineLength;
             }
+            pendingCR = byte == '\r';
         }
     }
 };

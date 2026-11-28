@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(FEditor VERSION 0.5.0 LANGUAGES C CXX RC)
+project(FEditor VERSION 0.6.0 LANGUAGES C CXX RC)
 
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "Windows" OR NOT MSVC OR
    NOT CMAKE_CXX_COMPILER_ARCHITECTURE_ID STREQUAL "x64")
@@ -60,18 +60,28 @@ target_include_directories(editor_lexers PUBLIC "${lexilla_SOURCE_DIR}/include"
     PRIVATE "${lexilla_SOURCE_DIR}/lexlib" "${scintilla_SOURCE_DIR}/include")
 
 add_library(editor_localization STATIC src/localization.cpp)
+set(FEDITOR_MSIX_PUBLISHER "CN=FEditor" CACHE STRING "Subject of the Windows 11 context menu signing certificate")
+set(FEDITOR_MSIX_SIGNER "" CACHE STRING "Optional SHA-1 thumbprint of a trusted MSIX signing certificate")
+set(FEDITOR_MSIX_PUBLISHER_XML "${FEDITOR_MSIX_PUBLISHER}")
+string(REPLACE "&" "&amp;" FEDITOR_MSIX_PUBLISHER_XML "${FEDITOR_MSIX_PUBLISHER_XML}")
+string(REPLACE "\"" "&quot;" FEDITOR_MSIX_PUBLISHER_XML "${FEDITOR_MSIX_PUBLISHER_XML}")
+string(REPLACE "<" "&lt;" FEDITOR_MSIX_PUBLISHER_XML "${FEDITOR_MSIX_PUBLISHER_XML}")
+configure_file(src/editor.manifest "${CMAKE_CURRENT_BINARY_DIR}/editor.manifest" @ONLY)
 add_executable(FEditor WIN32 src/workspace.cpp src/editor.cpp src/editor_settings.cpp
     src/document_file.cpp src/file_version.cpp src/text_io.cpp src/binary_view.cpp src/session_store.cpp
     src/language_detection.cpp src/syntax.cpp src/document_format.cpp src/search_pattern.cpp src/multiline_regex.cpp
-    src/portable.cpp src/print_document.cpp src/shell_integration.cpp
-    src/editor.rc src/editor.manifest assets/feditor.ico)
+    src/portable.cpp src/print_document.cpp src/shell_integration.cpp src/modern_explorer.cpp
+    src/editor.rc "${CMAKE_CURRENT_BINARY_DIR}/editor.manifest" assets/feditor.ico)
 set_source_files_properties(src/editor.rc PROPERTIES OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/assets/feditor.ico")
 target_include_directories(FEditor PRIVATE "${lexilla_SOURCE_DIR}/lexlib" assets)
 target_compile_options(FEditor PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/W4>)
 target_compile_definitions(FEditor PRIVATE FEDITOR_VERSION="${PROJECT_VERSION}"
+    FEDITOR_MSIX_PUBLISHER=L"${FEDITOR_MSIX_PUBLISHER}"
     FEDITOR_VERSION_MAJOR=${PROJECT_VERSION_MAJOR} FEDITOR_VERSION_MINOR=${PROJECT_VERSION_MINOR}
     FEDITOR_VERSION_PATCH=${PROJECT_VERSION_PATCH})
-target_link_libraries(FEditor PRIVATE scintilla_win editor_lexers editor_localization pcre2-8-static comdlg32 comctl32 shell32 uxtheme)
+target_link_libraries(FEditor PRIVATE scintilla_win editor_lexers editor_localization pcre2-8-static
+    comdlg32 comctl32 shell32 shlwapi uxtheme windowsapp wintrust)
+include(cmake/ExplorerPackage.cmake)
 include(cmake/BundleClangFormat.cmake)
 
 include(CTest)
@@ -87,6 +97,10 @@ if(BUILD_TESTING)
     add_test(NAME binary_search_navigation COMMAND text_io_test --binary-navigation)
     add_test(NAME workspace_session_recovery COMMAND text_io_test --session-recovery)
     add_test(NAME portable_preferences_and_shell_integration COMMAND text_io_test --portable-preferences)
+
+    add_executable(explorer_command_test tests/explorer_command_test.cpp)
+    target_link_libraries(explorer_command_test PRIVATE ole32)
+    add_test(NAME explorer_command_com_activation COMMAND explorer_command_test "$<TARGET_FILE:FEditorShell>")
 
     add_executable(search_editing_test tests/search_editing_test.cpp src/search_pattern.cpp src/multiline_regex.cpp)
     target_include_directories(search_editing_test PRIVATE src)

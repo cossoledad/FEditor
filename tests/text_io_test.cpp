@@ -65,6 +65,12 @@ void RoundTrip(const char* name, std::string text, Encoding encoding,
     Check(result.hasBom == (bomEncoding && writeBom), "The BOM presence changed.");
     Check(result.eolMode == eolMode, "The first line ending was detected incorrectly.");
     Check(result.longestLine == longestLine, "The longest line did not survive chunk boundaries.");
+    std::size_t expectedLines = 1;
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        if (text[i] == '\r' || (text[i] == '\n' && (i == 0 || text[i - 1] != '\r')))
+            ++expectedLines;
+    }
+    Check(result.lineCount == expectedLines, "The decoded line count is incorrect.");
     std::filesystem::remove(path);
 }
 

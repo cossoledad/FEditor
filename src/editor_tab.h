@@ -16,7 +16,7 @@ enum Command : WORD {
     showReplace, replaceOne, replaceAll, replacementInput, closeTabButton,
     wholeWord, searchPatternMode, inSelection, hexQuery, restoreSession, searchEscapes,
     printDocument, aboutApp, chooseEditorFont, shellRegister, shellUnregister,
-    uiSystem, uiEnglish, uiChinese, showSearchHistory, toggleReplacePane,
+    uiSystem, uiEnglish, uiChinese, showSearchHistory, toggleReplacePane, printPreview,
     firstOpenEncoding = 1100, firstReopenEncoding = 1120, firstSaveEncoding = 1140,
     eolCrLf = 1160, eolLf, eolCr, languageAuto = 1170, firstLanguage,
     firstRecentFile = 1200
