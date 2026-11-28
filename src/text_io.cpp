@@ -4,7 +4,6 @@
 #include <objbase.h>
 
 #include <algorithm>
-#include <fstream>
 #include <stdexcept>
 
 #include "ILoader.h"
@@ -209,21 +208,31 @@ LoadResult LoadText(const std::filesystem::path& path, Loader loader,
                     OpenOptions options, std::stop_token stop) {
     LoadResult result;
     try {
-        std::ifstream input(path, std::ios::binary);
-        if (!input)
+        const FileHandle input(CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE |
+                                           FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr));
+        if (input.get() == INVALID_HANDLE_VALUE)
             throw TextError{L"Could not open the file."};
+        result.source = SnapshotFile(input.get());
+        if (result.source.status != FileStatus::present)
+            throw TextError{L"Could not read the file's version."};
+        const auto verifySource = [&] {
+            if (!result.source.Matches(SnapshotFile(path)))
+                throw TextError{L"The file changed on disk while it was being opened. Try reopening it."};
+        };
 
         LineInfo lines;
         std::string buffer(chunkSize + 4, '\0');
         std::size_t carry = 0;
         bool first = true;
+        bool eof = false;
         do {
             if (stop.stop_requested())
                 return result;
-            input.read(buffer.data() + carry, chunkSize);
-            if (input.bad() || (input.fail() && !input.eof()))
+            DWORD read = 0;
+            if (!ReadFile(input.get(), buffer.data() + carry, static_cast<DWORD>(chunkSize), &read, nullptr))
                 throw TextError{L"Could not read the file completely."};
-            std::string_view bytes(buffer.data(), carry + static_cast<std::size_t>(input.gcount()));
+            eof = read < chunkSize;
+            std::string_view bytes(buffer.data(), carry + read);
             if (first) {
                 result.encoding = options.encoding.value_or(Encoding::utf8);
                 if (!options.binary) {
@@ -240,16 +249,13 @@ LoadResult LoadText(const std::filesystem::path& path, Loader loader,
                 }
                 if (options.binary || (!options.encoding && !result.hasBom &&
                                        bytes.find('\0') != std::string_view::npos)) {
-                    std::error_code error;
-                    const auto size = std::filesystem::file_size(path, error);
-                    if (error)
-                        throw TextError{L"Could not determine the binary file size."};
-                    result.binarySize = size;
+                    verifySource();
+                    result.binarySize = result.source.version.size;
                     return result;
                 }
                 first = false;
             }
-            const auto complete = CompleteBytes(bytes, result.encoding, input.eof());
+            const auto complete = CompleteBytes(bytes, result.encoding, eof);
             const auto text = DecodeChunk(bytes.substr(0, complete), result.encoding);
             lines.Scan(text, result);
             if (!text.empty() && loader->AddData(text.data(), text.size()) != SC_STATUS_OK)
@@ -259,7 +265,8 @@ LoadResult LoadText(const std::filesystem::path& path, Loader loader,
             carry = tail.size();
             if (carry)
                 std::char_traits<char>::move(buffer.data(), tail.data(), carry);
-        } while (!input.eof());
+        } while (!eof);
+        verifySource();
         if (!lines.foundEol && lines.pendingCR)
             result.eolMode = SC_EOL_CR;
         result.longestLine = std::max(result.longestLine, lines.lineLength);
@@ -272,8 +279,14 @@ LoadResult LoadText(const std::filesystem::path& path, Loader loader,
     return result;
 }
 
-std::wstring SaveText(const std::filesystem::path& path, std::string_view text, Encoding encoding, bool writeBom) {
+SaveResult SaveText(const std::filesystem::path& path, std::string_view text, Encoding encoding,
+                    bool writeBom, const FileSnapshot* expected) {
     try {
+        if (expected) {
+            const auto current = SnapshotFile(path);
+            if (!expected->Matches(current))
+                return {SaveStatus::conflict, current, {}};
+        }
         TemporaryFile file;
         GUID id{};
         wchar_t name[40]{};
@@ -316,13 +329,34 @@ std::wstring SaveText(const std::filesystem::path& path, std::string_view text, 
         }
         if (!FlushFileBuffers(file.handle) || !file.Close())
             throw TextError{L"Could not finish writing the temporary file."};
-        if (!MoveFileExW(file.path.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+        const FileHandle saved(CreateFileW(file.path.c_str(), FILE_READ_ATTRIBUTES,
+                                          FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                          nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+        if (saved.get() == INVALID_HANDLE_VALUE)
+            throw TextError{L"Could not verify the temporary file before replacing the destination."};
+        DWORD flags = MOVEFILE_WRITE_THROUGH;
+        if (expected) {
+            const auto current = SnapshotFile(path);
+            if (!expected->Matches(current))
+                return {SaveStatus::conflict, current, {}};
+            if (current.status == FileStatus::present)
+                flags |= MOVEFILE_REPLACE_EXISTING;
+        } else {
+            flags |= MOVEFILE_REPLACE_EXISTING;
+        }
+        if (!MoveFileExW(file.path.c_str(), path.c_str(), flags)) {
+            if (expected) {
+                const auto current = SnapshotFile(path);
+                if (!expected->Matches(current))
+                    return {SaveStatus::conflict, current, {}};
+            }
             throw TextError{L"Could not replace the destination file. Check permissions and whether it is in use."};
+        }
         file.path.clear();
-        return {};
+        return {SaveStatus::saved, SnapshotFile(saved.get()), {}};
     } catch (const TextError& failure) {
-        return failure.message;
+        return {SaveStatus::failed, {}, failure.message};
     } catch (const std::exception&) {
-        return L"Could not save the document.";
+        return {SaveStatus::failed, {}, L"Could not save the document."};
     }
 }

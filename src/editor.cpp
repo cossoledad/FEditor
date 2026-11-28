@@ -93,7 +93,8 @@ public:
     HINSTANCE instance = nullptr;
 
     LRESULT Dispatch(UINT message, WPARAM wParam, LPARAM lParam);
-    void Open(Path file, OpenOptions options = {});
+    void Open(DocumentPath file, OpenOptions options = {}, bool discardConfirmed = false);
+    bool MatchesFile(const DocumentPath& file) const { return document_.Matches(file); }
     void ApplySettings(const EditorSettings& settings);
     void Activate();
     bool IsEmpty() const;
@@ -121,8 +122,7 @@ private:
     std::stop_source stopLoading_;
     std::future<FormatResult> formatting_;
     std::stop_source stopFormatting_;
-    Path path_, pendingPath_, failedPath_;
-    Encoding encoding_ = Encoding::utf8;
+    DocumentFile document_;
     bool findVisible_ = false;
     bool replaceVisible_ = false;
     bool highlighted_ = false;
@@ -131,7 +131,6 @@ private:
     std::optional<bool> syntaxOverride_;
     Language extensionLanguage_ = Language::plain;
     Language language_ = Language::plain;
-    bool hasBom_ = false;
     std::optional<std::uint64_t> binarySize_;
     std::wstring loadError_;
     EditorSettings settings_;
@@ -172,6 +171,7 @@ private:
     void RefreshLanguage(bool force = false);
     bool FormatAvailable() const;
     bool Save(bool as);
+    bool FileInOtherTab(const DocumentPath& file) const;
     bool ConfirmDiscard();
     void Close();
     Path ChoosePath(bool save, const Path& suggestion = {});
@@ -195,6 +195,7 @@ private:
     void PutReadOnlyPage(std::string_view bytes);
     std::uint64_t PageCount() const;
     HWND Owner() const { return GetParent(window); }
+    const Path& FilePath() const { return document_.Current().path; }
     void JumpDocument(bool end);
 };
 
@@ -319,7 +320,8 @@ void Editor::Layout() {
 }
 
 void Editor::UpdateTitle() {
-    const auto& label = !path_.empty() ? path_ : loading_.valid() ? pendingPath_ : failedPath_;
+    const auto& label = !FilePath().empty() ? FilePath() :
+                        loading_.valid() ? document_.PendingPath() : document_.FailedPath();
     const auto caption = (label.empty() ? std::wstring(L"Untitled") : label.filename().wstring()) +
                          (Dirty() ? L" *" : L"");
     SetWindowTextW(window, caption.c_str());
@@ -349,7 +351,7 @@ void Editor::UpdateStatus() {
             detail += L" · Syntax off";
     }
     if (loading_.valid())
-        detail += L"    ·    Opening " + pendingPath_.filename().wstring() + L"…";
+        detail += L"    ·    Opening " + document_.PendingPath().filename().wstring() + L"…";
     else {
         if (!searchStatus_.empty())
             detail += L"    ·    " + searchStatus_;
@@ -357,7 +359,7 @@ void Editor::UpdateStatus() {
             detail += L"    ·    " + formatStatus_;
     }
     std::array<std::wstring, 4> labels{std::move(detail), std::move(location),
-                                      binarySize_ ? L"Binary" : EncodingName(encoding_),
+                                      binarySize_ ? L"Binary" : EncodingName(document_.TextEncoding()),
                                       binarySize_ ? L"" : eol == SC_EOL_LF ? L"LF" : eol == SC_EOL_CR ? L"CR" : L"CRLF"};
     for (std::size_t i = 0; i < labels.size(); ++i) {
         if (labels[i] != statusText_[i]) {
@@ -387,7 +389,8 @@ void Editor::UpdateMenu() {
     };
     const bool ready = !loading_.valid();
     for (std::size_t i = 0; i < std::size(openEncodings); ++i)
-        enable(static_cast<UINT>(firstReopenEncoding + i), ready && (!path_.empty() || !failedPath_.empty()));
+        enable(static_cast<UINT>(firstReopenEncoding + i),
+               ready && (!FilePath().empty() || !document_.FailedPath().empty()));
     const bool editable = ready && !storage_ && !binarySize_;
     for (const auto command : {saveFile, saveFileAs, undo, redo, cut, paste, showReplace})
         enable(command, editable);
@@ -419,7 +422,7 @@ void Editor::Activate() {
 }
 
 bool Editor::IsEmpty() const {
-    return path_.empty() && failedPath_.empty() && !loading_.valid() && !Dirty();
+    return FilePath().empty() && document_.FailedPath().empty() && !loading_.valid() && !Dirty();
 }
 
 bool Editor::ConfirmClose() {
@@ -474,16 +477,23 @@ void Editor::Error(const std::wstring& text) const {
 bool Editor::ConfirmDiscard() {
     if (!Dirty())
         return true;
-    const auto choice = MessageBoxW(Owner(), (L"Save changes to " + (path_.empty() ? std::wstring(L"Untitled") : path_.filename().wstring()) + L"?").c_str(),
+    const auto choice = MessageBoxW(Owner(), (L"Save changes to " + (FilePath().empty() ? std::wstring(L"Untitled") : FilePath().filename().wstring()) + L"?").c_str(),
                                     L"FEditor", MB_YESNOCANCEL | MB_ICONQUESTION);
     return choice == IDNO || (choice == IDYES && Save(false));
 }
 
-void Editor::Open(Path file, OpenOptions options) {
-    if (file.empty() || loading_.valid() || !ConfirmDiscard())
+void Editor::Open(DocumentPath file, OpenOptions options, bool discardConfirmed) {
+    if (file.path.empty() || loading_.valid())
+        return;
+    if (FileInOtherTab(file)) {
+        Error(L"The file is already open in another tab.");
+        return;
+    }
+    if (!discardConfirmed && !ConfirmDiscard())
         return;
     std::error_code error;
-    const auto size = std::filesystem::file_size(file, error);
+    const auto size = file.snapshot.status == FileStatus::present ?
+        file.snapshot.version.size : std::filesystem::file_size(file.path, error);
     const bool largePositions = !error && size >= std::numeric_limits<int>::max() / 2u;
     const auto reserve = error || options.binary ? 0 : std::min<std::uintmax_t>(size, 128 * 1024 * 1024);
     Loader loader(reinterpret_cast<Scintilla::ILoader*>(Sci(
@@ -494,14 +504,14 @@ void Editor::Open(Path file, OpenOptions options) {
         return;
     }
     stopLoading_ = std::stop_source{};
-    pendingPath_ = std::move(file);
     try {
-        loading_ = std::async(std::launch::async, LoadText, pendingPath_, std::move(loader),
+        loading_ = std::async(std::launch::async, LoadText, file.path, std::move(loader),
                               options, stopLoading_.get_token());
     } catch (const std::exception&) {
         Error(L"Could not start the file loading thread.");
         return;
     }
+    document_.BeginOpen(std::move(file), options);
     InvalidateFormat();
     Sci(SCI_SETREADONLY, 1);
     UpdateTitle();
@@ -520,8 +530,13 @@ void Editor::FinishOpen() {
         return;
     }
     Sci(SCI_SETREADONLY, storage_ || binarySize_);
+    if ((result.loader || result.binarySize) && FileInOtherTab({document_.PendingPath(), result.source})) {
+        result.loader.reset();
+        result.binarySize.reset();
+        result.error = L"The file is already open in another tab.";
+    }
     if (!result.loader && !result.binarySize) {
-        failedPath_ = std::move(pendingPath_);
+        document_.OpenFailed();
         UpdateTitle();
         UpdateMenu();
         UpdateStatus();
@@ -538,6 +553,7 @@ void Editor::FinishOpen() {
         storage_ = CreateWindowW(L"Scintilla", L"", WS_CHILD, 0, 0, 0, 0,
                                  window, nullptr, instance, nullptr);
         if (!storage_) {
+            document_.OpenFailed();
             UpdateMenu();
             UpdateStatus();
             Error(L"Could not create the long-line view.");
@@ -546,16 +562,13 @@ void Editor::FinishOpen() {
     } else if (!sectioned) {
         LeaveSectionedView();
     }
-    path_ = std::move(pendingPath_);
-    failedPath_.clear();
+    document_.Opened(result);
     loadError_.clear();
-    encoding_ = result.encoding;
-    hasBom_ = result.hasBom;
     binarySize_ = result.binarySize;
     sectionIndex_ = segmentStart_ = segmentEnd_ = 0;
     automaticSyntax_ = result.longestLine < longLineHighlightLimit;
     syntaxOverride_.reset();
-    extensionLanguage_ = DetectLanguage(path_);
+    extensionLanguage_ = DetectLanguage(FilePath());
     if ((binarySize_ || sectioned) && replaceVisible_)
         ShowFind(true);
     highlighted_ = false;
@@ -639,7 +652,7 @@ void Editor::BeginFormat() {
     const std::string_view eol = mode == SC_EOL_LF ? "\n" : mode == SC_EOL_CR ? "\r" : "\r\n";
     try {
         stopFormatting_ = std::stop_source{};
-        formatting_ = std::async(std::launch::async, ::FormatDocument, language, path_,
+        formatting_ = std::async(std::launch::async, ::FormatDocument, language, FilePath(),
                                 std::string(pointer, length), eol, stopFormatting_.get_token());
     } catch (const std::exception&) {
         Error(L"Could not start formatting.");
@@ -694,21 +707,22 @@ void Editor::FinishFormat() {
     if (storage_) {
         formatStatus_.clear();
         UpdateStatus();
-        const auto suggested = path_.stem().wstring() + L".formatted" + path_.extension().wstring();
-        const auto destination = ChoosePath(true, suggested);
-        if (destination.empty())
+        const auto suggested = FilePath().stem().wstring() + L".formatted" + FilePath().extension().wstring();
+        auto destination = DocumentPath::Inspect(ChoosePath(true, suggested));
+        if (destination.path.empty())
             return;
-        std::error_code equivalentError;
-        if (std::filesystem::equivalent(path_, destination, equivalentError)) {
+        if (document_.Current().SameFile(destination) || FileInOtherTab(destination)) {
             Error(L"Choose a different file for the formatted copy.");
             return;
         }
-        const auto error = SaveText(destination, result.text, encoding_, hasBom_);
-        if (!error.empty()) {
-            Error(error);
+        const auto saved = SaveText(destination.path, result.text, document_.TextEncoding(),
+                                    document_.HasBom(), &destination.snapshot);
+        if (saved.status != SaveStatus::saved) {
+            Error(saved.status == SaveStatus::conflict ? L"The destination changed on disk. Choose the file again." :
+                                                        saved.error);
             return;
         }
-        Open(destination, OpenOptions{encoding_});
+        Open(std::move(destination), OpenOptions{document_.TextEncoding()});
         return;
     }
     const auto location = [&](LRESULT position) {
@@ -741,35 +755,103 @@ void Editor::FinishFormat() {
     UpdateStatus();
 }
 
+enum class ConflictChoice : int { reload = 100, saveAs, overwrite };
+
+int AskSaveConflict(HWND owner, const DocumentPath& destination, FileStatus status, bool canReload) {
+    const TASKDIALOG_BUTTON buttons[]{
+        {static_cast<int>(ConflictChoice::reload), L"Reload from Disk"},
+        {static_cast<int>(ConflictChoice::saveAs), L"Save As…"},
+        {static_cast<int>(ConflictChoice::overwrite), L"Overwrite"}
+    };
+    std::wstring details = destination.path.wstring() + L"\n\n";
+    if (status == FileStatus::missing)
+        details += L"The file is no longer at this location. Overwrite will recreate it.";
+    else if (status == FileStatus::unavailable)
+        details += L"The file's current version could not be verified. It may be locked or inaccessible.";
+    else
+        details += L"Another program or editor changed the file. Overwrite will replace the current disk contents.";
+    if (canReload)
+        details += L" Reloading replaces your edits if it succeeds.";
+    TASKDIALOGCONFIG dialog{};
+    dialog.cbSize = sizeof(dialog);
+    dialog.hwndParent = owner;
+    dialog.dwFlags = TDF_ALLOW_DIALOG_CANCELLATION | TDF_POSITION_RELATIVE_TO_WINDOW;
+    dialog.pszWindowTitle = L"FEditor — Save Conflict";
+    dialog.pszMainIcon = TD_WARNING_ICON;
+    dialog.pszMainInstruction = L"The document could not be saved safely.";
+    dialog.pszContent = details.c_str();
+    dialog.dwCommonButtons = TDCBF_CANCEL_BUTTON;
+    dialog.nDefaultButton = IDCANCEL;
+    dialog.pButtons = buttons + (canReload ? 0 : 1);
+    dialog.cButtons = static_cast<UINT>(std::size(buttons) - (canReload ? 0 : 1) -
+                                        (status == FileStatus::unavailable ? 1 : 0));
+    int choice = IDCANCEL;
+    if (FAILED(TaskDialogIndirect(&dialog, &choice, nullptr, nullptr))) {
+        MessageBoxW(owner, details.c_str(), dialog.pszWindowTitle, MB_OK | MB_ICONWARNING);
+        return IDCANCEL;
+    }
+    return choice;
+}
+
+bool Editor::FileInOtherTab(const DocumentPath& file) const {
+    return SendMessageW(Owner(), editorFileInUse, reinterpret_cast<WPARAM>(window),
+                        reinterpret_cast<LPARAM>(&file)) != 0;
+}
+
 bool Editor::Save(bool as) {
     if (loading_.valid() || storage_ || binarySize_)
         return false;
-    auto destination = as || path_.empty() ?
-        ChoosePath(true, path_.empty() ? Path(L"Untitled.txt") : path_.filename()) : path_;
-    if (destination.empty())
-        return false;
-    const auto length = static_cast<std::size_t>(Sci(SCI_GETLENGTH));
-    const auto pointer = reinterpret_cast<const char*>(Sci(SCI_GETCHARACTERPOINTER));
-    if (!pointer && length) {
-        Error(L"Could not read the document to save it.");
-        return false;
+    const auto suggestion = FilePath().empty() ? Path(L"Untitled.txt") : FilePath().filename();
+    const auto chooseDestination = [&] { return DocumentPath::Inspect(ChoosePath(true, suggestion)); };
+    auto destination = as || FilePath().empty() ? chooseDestination() : DocumentPath::Inspect(FilePath());
+    std::optional<FileSnapshot> confirmed;
+    while (!destination.path.empty()) {
+        if (FileInOtherTab(destination)) {
+            Error(L"The destination is already open in another tab. Choose a different file.");
+            return false;
+        }
+        const auto length = static_cast<std::size_t>(Sci(SCI_GETLENGTH));
+        const auto pointer = reinterpret_cast<const char*>(Sci(SCI_GETCHARACTERPOINTER));
+        if (!pointer && length) {
+            Error(L"Could not read the document to save it.");
+            return false;
+        }
+        const bool pathChanged = FilePath() != destination.path;
+        const auto saved = document_.Save(destination, {pointer ? pointer : "", length},
+                                          confirmed ? &*confirmed : nullptr);
+        if (saved.status == SaveStatus::saved) {
+            if (pathChanged)
+                InvalidateFormat();
+            extensionLanguage_ = DetectLanguage(FilePath());
+            RefreshLanguage();
+            Sci(SCI_SETSAVEPOINT);
+            UpdateTitle();
+            UpdateMenu();
+            UpdateStatus();
+            return true;
+        }
+        if (saved.status == SaveStatus::failed) {
+            Error(saved.error);
+            return false;
+        }
+        const bool canReload = document_.Current().SameFile(destination);
+        switch (static_cast<ConflictChoice>(AskSaveConflict(Owner(), destination, saved.snapshot.status, canReload))) {
+        case ConflictChoice::reload:
+            Open(DocumentPath::Inspect(FilePath()), document_.CurrentOptions(), true);
+            return false;
+        case ConflictChoice::saveAs:
+            destination = chooseDestination();
+            confirmed.reset();
+            break;
+        case ConflictChoice::overwrite:
+            destination.snapshot = saved.snapshot;
+            confirmed = saved.snapshot;
+            break;
+        default:
+            return false;
+        }
     }
-    const auto error = SaveText(destination, {pointer ? pointer : "", length}, encoding_, hasBom_);
-    if (!error.empty()) {
-        Error(error);
-        return false;
-    }
-    if (path_ != destination)
-        InvalidateFormat();
-    path_ = std::move(destination);
-    failedPath_.clear();
-    extensionLanguage_ = DetectLanguage(path_);
-    RefreshLanguage();
-    Sci(SCI_SETSAVEPOINT);
-    UpdateTitle();
-    UpdateMenu();
-    UpdateStatus();
-    return true;
+    return false;
 }
 
 void Editor::Close() {
@@ -1121,7 +1203,7 @@ void Editor::ShowSection(Position index, Position through) {
         return;
     if (binarySize_) {
         std::string text;
-        if (!ReadHexPage(path_, static_cast<std::uint64_t>(index) * binaryPageSize, text)) {
+        if (!ReadHexPage(FilePath(), static_cast<std::uint64_t>(index) * binaryPageSize, text)) {
             if (IsWindowVisible(window))
                 Error(L"Could not read this page of the binary file.");
             else
@@ -1197,7 +1279,8 @@ void Editor::JumpDocument(bool end) {
 
 void Editor::CommandReceived(WORD command) {
     if (command >= firstReopenEncoding && command < firstReopenEncoding + std::size(openEncodings)) {
-        Open(failedPath_.empty() ? path_ : failedPath_, OpenOptions{openEncodings[command - firstReopenEncoding]});
+        const auto& file = document_.FailedPath().empty() ? FilePath() : document_.FailedPath();
+        Open(DocumentPath::Inspect(file), OpenOptions{openEncodings[command - firstReopenEncoding]});
         return;
     }
     switch (command) {
@@ -1392,9 +1475,14 @@ HWND CreateEditorTab(HWND parent, HINSTANCE instance, const EditorSettings& sett
     return window;
 }
 
-void OpenInEditorTab(HWND tab, const std::filesystem::path& path, OpenOptions options) {
+void OpenInEditorTab(HWND tab, const DocumentPath& file, OpenOptions options) {
     if (const auto editor = TabController(tab))
-        editor->Open(path, options);
+        editor->Open(file, options);
+}
+
+bool EditorTabMatchesFile(HWND tab, const DocumentPath& file) {
+    const auto editor = TabController(tab);
+    return editor && editor->MatchesFile(file);
 }
 
 void ApplyEditorTabSettings(HWND tab, const EditorSettings& settings) {

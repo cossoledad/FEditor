@@ -8,6 +8,8 @@
 #include <string>
 #include <string_view>
 
+#include "file_version.h"
+
 namespace Scintilla { class ILoader; }
 
 enum class Encoding { utf8, utf8Bom, utf16LE, utf16BE, gb18030, big5, shiftJis, korean, windows1252, windows1251 };
@@ -24,6 +26,7 @@ using Loader = std::unique_ptr<Scintilla::ILoader, ReleaseLoader>;
 
 struct LoadResult {
     Loader loader;
+    FileSnapshot source;
     Encoding encoding = Encoding::utf8;
     bool hasBom = false;
     std::optional<std::uint64_t> binarySize;
@@ -33,10 +36,18 @@ struct LoadResult {
     std::wstring error;
 };
 
+enum class SaveStatus { saved, conflict, failed };
+
+struct SaveResult {
+    SaveStatus status;
+    FileSnapshot snapshot;
+    std::wstring error;
+};
+
 std::string ToUtf8(std::wstring_view text);
 std::wstring ToWide(std::string_view text);
 const wchar_t* EncodingName(Encoding encoding);
 LoadResult LoadText(const std::filesystem::path& path, Loader loader,
                     OpenOptions options, std::stop_token stop);
-std::wstring SaveText(const std::filesystem::path& path, std::string_view text, Encoding encoding,
-                      bool writeBom = true);
+SaveResult SaveText(const std::filesystem::path& path, std::string_view text, Encoding encoding,
+                    bool writeBom = true, const FileSnapshot* expected = nullptr);

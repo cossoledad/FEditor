@@ -265,11 +265,19 @@ HWND Workspace::AddTab() {
 }
 
 void Workspace::Open(const Path& path, OpenOptions options) {
+    const auto file = DocumentPath::Inspect(path);
+    const auto existing = std::ranges::find_if(tabs_, [&](HWND tab) { return EditorTabMatchesFile(tab, file); });
+    if (existing != tabs_.end()) {
+        Activate(*existing);
+        if (options.encoding || options.binary)
+            OpenInEditorTab(*existing, file, options);
+        return;
+    }
     auto tab = active_;
     if (!tab || !EditorTabIsEmpty(tab))
         tab = AddTab();
     if (tab)
-        OpenInEditorTab(tab, path, options);
+        OpenInEditorTab(tab, file, options);
 }
 
 void Workspace::Activate(HWND tab) {
@@ -576,6 +584,13 @@ LRESULT Workspace::Dispatch(UINT message, WPARAM wParam, LPARAM lParam) {
         if (!shuttingDown_)
             RemoveTab(reinterpret_cast<HWND>(wParam));
         return 0;
+    case editorFileInUse: {
+        const auto requestingTab = reinterpret_cast<HWND>(wParam);
+        const auto& file = *reinterpret_cast<const DocumentPath*>(lParam);
+        return std::ranges::any_of(tabs_, [&](HWND tab) {
+            return tab != requestingTab && EditorTabMatchesFile(tab, file);
+        });
+    }
     case WM_CLOSE: Close(); return 0;
     case WM_DESTROY:
         if (font_)

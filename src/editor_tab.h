@@ -3,7 +3,7 @@
 #include <windows.h>
 
 #include "editor_settings.h"
-#include "text_io.h"
+#include "document_file.h"
 
 enum Command : WORD {
     newFile = 1001, openFile, saveFile, saveFileAs, exitApp, undo, redo,
@@ -23,10 +23,12 @@ inline constexpr Encoding openEncodings[]{
 
 inline constexpr UINT editorTabChanged = WM_APP + 1;
 inline constexpr UINT editorTabClosed = WM_APP + 2;
+inline constexpr UINT editorFileInUse = WM_APP + 4;
 
 bool RegisterEditorTab(HINSTANCE instance);
 HWND CreateEditorTab(HWND parent, HINSTANCE instance, const EditorSettings& settings);
-void OpenInEditorTab(HWND tab, const std::filesystem::path& path, OpenOptions options = {});
+void OpenInEditorTab(HWND tab, const DocumentPath& file, OpenOptions options = {});
+bool EditorTabMatchesFile(HWND tab, const DocumentPath& file);
 void ApplyEditorTabSettings(HWND tab, const EditorSettings& settings);
 void ActivateEditorTab(HWND tab);
 bool EditorTabIsEmpty(HWND tab);
