@@ -2,6 +2,8 @@
 #include <commctrl.h>
 #include <commdlg.h>
 #include <shellapi.h>
+#include <format>
+#include <memory>
 
 #include <algorithm>
 #include <array>
@@ -17,7 +19,8 @@
 #include "ILoader.h"
 #include "Scintilla.h"
 #include "document_format.h"
-#include "resource.h"
+#include "binary_view.h"
+#include "editor_tab.h"
 #include "syntax.h"
 #include "text_io.h"
 
@@ -26,7 +29,7 @@ using namespace std::chrono_literals;
 using Clock = std::chrono::steady_clock;
 using Position = Sci_Position;
 using Path = std::filesystem::path;
-constexpr wchar_t windowClass[] = L"FEditor.Main";
+constexpr wchar_t windowClass[] = L"FEditor.EditorTab";
 constexpr UINT_PTR loadTimer = 1, highlightTimer = 2, countTimer = 3, findTimer = 4;
 constexpr UINT_PTR formatTimer = 5;
 constexpr int matchIndicator = 8;
@@ -36,13 +39,6 @@ constexpr std::size_t sectionedLineThreshold = 1024 * 1024;
 constexpr Position sectionSize = 32 * 1024;
 constexpr Position searchBlock = 64 * 1024;
 constexpr int maxFindTextLength = 1024;
-
-enum Command : WORD {
-    newFile = 1001, openFile, reopenGb, saveFile, saveFileAs, exitApp, undo, redo,
-    cut, copy, paste, selectAll, showFind, findNext, findPrevious, goToLine,
-    toggleSyntax, toggleCount, hideFind, matchCase, findInput,
-    previousSection, nextSection, documentStart, documentEnd, formatDocument
-};
 
 struct LineDialog {
     Position current;
@@ -96,7 +92,12 @@ public:
     HINSTANCE instance = nullptr;
 
     LRESULT Dispatch(UINT message, WPARAM wParam, LPARAM lParam);
-    void Open(Path file, bool gb = false);
+    void Open(Path file, OpenOptions options = {});
+    void ApplySettings(const EditorSettings& settings);
+    void Activate();
+    bool IsEmpty() const;
+    bool ConfirmClose();
+    bool owned = false;
     bool NavigateFindControls(const MSG& message);
 
 private:
@@ -120,7 +121,10 @@ private:
     bool findVisible_ = false;
     bool highlighted_ = false;
     bool syntaxEnabled_ = false;
-    bool formatCopyLabel_ = false;
+    bool hasBom_ = false;
+    std::optional<std::uint64_t> binarySize_;
+    std::wstring loadError_;
+    EditorSettings settings_;
     bool closing_ = false;
     bool counting_ = false;
     Position countPosition_ = 0;
@@ -151,7 +155,6 @@ private:
     void UpdateMenu();
     void ConfigureDocument();
     void CommandReceived(WORD command);
-    void New();
     void FinishOpen();
     void BeginFormat();
     void FinishFormat();
@@ -161,7 +164,6 @@ private:
     bool Save(bool as);
     bool ConfirmDiscard();
     void Close();
-    void Drop(HDROP data);
     Path ChoosePath(bool save, const Path& suggestion = {});
     void Error(const std::wstring& text) const;
     void ShowFind(bool show, bool useSelection = false);
@@ -179,39 +181,11 @@ private:
     void ShowRange(Position start, Position end);
     void ShowSection(Position index, Position through = 0);
     void LeaveSectionedView();
+    void PutReadOnlyPage(std::string_view bytes);
+    std::uint64_t PageCount() const;
+    HWND Owner() const { return GetParent(window); }
     void JumpDocument(bool end);
 };
-
-void AddMenuItems(HMENU menu, std::initializer_list<std::pair<UINT, const wchar_t*>> items) {
-    for (const auto& [id, label] : items)
-        AppendMenuW(menu, id ? MF_STRING : MF_SEPARATOR, id, label);
-}
-
-HMENU EditorMenu() {
-    const auto menu = CreateMenu();
-    const auto file = CreatePopupMenu();
-    AddMenuItems(file, {{newFile, L"&New\tCtrl+N"}, {openFile, L"&Open…\tCtrl+O"},
-                        {reopenGb, L"Reopen as &GB18030"}, {0, nullptr},
-                        {saveFile, L"&Save\tCtrl+S"}, {saveFileAs, L"Save &As…\tCtrl+Shift+S"},
-                        {0, nullptr}, {exitApp, L"E&xit"}});
-    AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(file), L"&File");
-    const auto edit = CreatePopupMenu();
-    AddMenuItems(edit, {{undo, L"&Undo\tCtrl+Z"}, {redo, L"&Redo\tCtrl+Y"}, {0, nullptr},
-                        {cut, L"Cu&t\tCtrl+X"}, {copy, L"&Copy\tCtrl+C"},
-                        {paste, L"&Paste\tCtrl+V"}, {selectAll, L"Select &All\tCtrl+A"},
-                        {0, nullptr}, {formatDocument, L"&Format Document\tShift+Alt+F"}});
-    AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(edit), L"&Edit");
-    const auto search = CreatePopupMenu();
-    AddMenuItems(search, {{showFind, L"&Find…\tCtrl+F"}, {findNext, L"Find &Next\tF3"},
-                          {findPrevious, L"Find &Previous\tShift+F3"}, {goToLine, L"&Go to Line…\tCtrl+G"}});
-    AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(search), L"&Search");
-    const auto view = CreatePopupMenu();
-    AddMenuItems(view, {{toggleSyntax, L"&Syntax Highlighting"}, {0, nullptr},
-                        {previousSection, L"Previous File Section\tCtrl+Page Up"},
-                        {nextSection, L"Next File Section\tCtrl+Page Down"}});
-    AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(view), L"&View");
-    return menu;
-}
 
 LRESULT CALLBACK FindSubclass(HWND control, UINT message, WPARAM wParam, LPARAM lParam,
                               UINT_PTR id, DWORD_PTR owner) {
@@ -318,9 +292,11 @@ void Editor::Layout() {
 }
 
 void Editor::UpdateTitle() {
-    const auto name = path_.empty() ? L"Untitled" : path_.filename().wstring();
-    const auto title = name + (Dirty() ? L" * — FEditor" : L" — FEditor");
-    SetWindowTextW(window, title.c_str());
+    const auto& label = !path_.empty() ? path_ : loading_.valid() ? pendingPath_ : failedPath_;
+    const auto caption = (label.empty() ? std::wstring(L"Untitled") : label.filename().wstring()) +
+                         (Dirty() ? L" *" : L"");
+    SetWindowTextW(window, caption.c_str());
+    SendMessageW(Owner(), editorTabChanged, reinterpret_cast<WPARAM>(window), 0);
 }
 
 void Editor::UpdateStatus() {
@@ -331,10 +307,13 @@ void Editor::UpdateStatus() {
     if (!storage_)
         location += L", Col " + std::to_wstring(Sci(SCI_GETCOLUMN, position) + 1);
     std::wstring detail;
-    if (storage_) {
-        const auto sections = (Doc(SCI_GETLENGTH) - 1) / sectionSize + 1;
+    if (binarySize_) {
+        location = std::format(L"Offset {:X}", sectionIndex_ * binaryPageSize);
+        detail = L"Hexadecimal · Read-only · Page " + std::to_wstring(sectionIndex_ + 1) +
+                 L"/" + std::to_wstring(PageCount());
+    } else if (storage_) {
         detail = L"Read-only · Section " + std::to_wstring(sectionIndex_ + 1) +
-                 L"/" + std::to_wstring(sections);
+                 L"/" + std::to_wstring(PageCount());
     } else {
         const auto language = DetectLanguage(path_);
         detail = LanguageName(language);
@@ -349,8 +328,9 @@ void Editor::UpdateStatus() {
         if (!formatStatus_.empty())
             detail += L"    ·    " + formatStatus_;
     }
-    std::array<std::wstring, 4> labels{std::move(detail), std::move(location), EncodingName(encoding_),
-                                      eol == SC_EOL_LF ? L"LF" : eol == SC_EOL_CR ? L"CR" : L"CRLF"};
+    std::array<std::wstring, 4> labels{std::move(detail), std::move(location),
+                                      binarySize_ ? L"Binary" : EncodingName(encoding_),
+                                      binarySize_ ? L"" : eol == SC_EOL_LF ? L"LF" : eol == SC_EOL_CR ? L"CR" : L"CRLF"};
     for (std::size_t i = 0; i < labels.size(); ++i) {
         if (labels[i] != statusText_[i]) {
             statusText_[i] = std::move(labels[i]);
@@ -360,41 +340,62 @@ void Editor::UpdateStatus() {
 }
 
 void Editor::UpdateMargin() {
-    if (storage_) {
-        Sci(SCI_SETMARGINWIDTHN, 0, 0);
-        return;
-    }
-    const auto digits = static_cast<int>(std::to_string(Sci(SCI_GETLINECOUNT)).size());
+    const auto digits = !settings_.lineNumbers || storage_ || binarySize_ ? 0 :
+                        static_cast<int>(std::to_string(Sci(SCI_GETLINECOUNT)).size());
     if (digits == marginDigits_)
         return;
     marginDigits_ = digits;
     const auto sample = std::string(std::max(3, digits) + 1, '9');
-    Sci(SCI_SETMARGINWIDTHN, 0, Sci(SCI_TEXTWIDTH, STYLE_LINENUMBER,
-                                    reinterpret_cast<LPARAM>(sample.c_str())));
+    Sci(SCI_SETMARGINWIDTHN, 0, digits ? Sci(SCI_TEXTWIDTH, STYLE_LINENUMBER,
+                                             reinterpret_cast<LPARAM>(sample.c_str())) : 0);
 }
 
 void Editor::UpdateMenu() {
-    const auto menu = GetMenu(window);
+    if (!IsWindowVisible(window))
+        return;
+    const auto menu = GetMenu(Owner());
     const auto enable = [&](UINT command, bool enabled) {
         EnableMenuItem(menu, command, MF_BYCOMMAND | (enabled ? MF_ENABLED : MF_GRAYED));
     };
     const bool ready = !loading_.valid();
-    for (const auto command : {newFile, openFile, reopenGb})
-        enable(command, ready);
-    enable(saveFile, ready && !storage_);
-    enable(saveFileAs, ready && !storage_);
+    for (std::size_t i = 0; i < std::size(openEncodings); ++i)
+        enable(static_cast<UINT>(firstReopenEncoding + i), ready && (!path_.empty() || !failedPath_.empty()));
+    const bool editable = ready && !storage_ && !binarySize_;
+    for (const auto command : {saveFile, saveFileAs, undo, redo, cut, paste})
+        enable(command, editable);
     const auto formatCopy = storage_ && FormatLanguage() == Language::json;
-    if (formatCopy != formatCopyLabel_) {
-        formatCopyLabel_ = formatCopy;
-        ModifyMenuW(menu, formatDocument, MF_BYCOMMAND | MF_STRING, formatDocument,
-                    formatCopy ? L"&Format to Copy…\tShift+Alt+F" : L"&Format Document\tShift+Alt+F");
-    }
+    ModifyMenuW(menu, formatDocument, MF_BYCOMMAND | MF_STRING, formatDocument,
+                formatCopy ? L"&Format to Copy…\tShift+Alt+F" : L"&Format Document\tShift+Alt+F");
     const auto formatReady = FormatAvailable();
     enable(formatDocument, formatReady);
-    enable(toggleSyntax, !storage_ && HasSyntax(path_));
-    enable(previousSection, storage_ && sectionIndex_ > 0);
-    enable(nextSection, storage_ && (sectionIndex_ + 1) * sectionSize < Doc(SCI_GETLENGTH));
+    enable(toggleSyntax, !storage_ && !binarySize_ && HasSyntax(path_));
+    enable(previousSection, sectionIndex_ > 0);
+    enable(nextSection, static_cast<std::uint64_t>(sectionIndex_ + 1) < PageCount());
     CheckMenuItem(menu, toggleSyntax, MF_BYCOMMAND | (syntaxEnabled_ ? MF_CHECKED : MF_UNCHECKED));
+}
+
+void Editor::ApplySettings(const EditorSettings& settings) {
+    settings_ = settings;
+    Sci(SCI_SETWRAPMODE, settings_.wrap && !binarySize_ ? SC_WRAP_WORD : SC_WRAP_NONE);
+    Sci(SCI_SETVIEWEOL, settings_.showEol && !binarySize_);
+    Sci(SCI_SETVIEWWS, settings_.showWhitespace && !binarySize_ ? SCWS_VISIBLEALWAYS : SCWS_INVISIBLE);
+    UpdateMargin();
+    QueueHighlight();
+}
+
+void Editor::Activate() {
+    SetFocus(editor_);
+    UpdateMenu();
+    if (!loadError_.empty())
+        Error(std::exchange(loadError_, {}));
+}
+
+bool Editor::IsEmpty() const {
+    return path_.empty() && failedPath_.empty() && !loading_.valid() && !Dirty();
+}
+
+bool Editor::ConfirmClose() {
+    return loading_.valid() || ConfirmDiscard();
 }
 
 void Editor::ConfigureDocument() {
@@ -407,8 +408,8 @@ void Editor::ConfigureDocument() {
     Sci(SCI_SETSCROLLWIDTH, 1);
     Sci(SCI_SETUSETABS, FormatLanguage() != Language::json);
     ApplySyntax(editor_, path_, syntaxEnabled_);
-    marginDigits_ = 0;
-    UpdateMargin();
+    marginDigits_ = -1;
+    ApplySettings(settings_);
     UpdateTitle();
     UpdateMenu();
     UpdateStatus();
@@ -422,7 +423,7 @@ Path Editor::ChoosePath(bool save, const Path& suggestion) {
         std::copy(name.begin(), name.end(), buffer.begin());
     OPENFILENAMEW dialog{};
     dialog.lStructSize = sizeof(dialog);
-    dialog.hwndOwner = window;
+    dialog.hwndOwner = Owner();
     dialog.lpstrFilter = L"Text and source files\0*.txt;*.log;*.c;*.cpp;*.h;*.hpp;*.py;*.sh;*.js;*.json;*.xml\0All files\0*.*\0";
     dialog.nFilterIndex = 2;
     dialog.lpstrFile = buffer.data();
@@ -439,42 +440,24 @@ Path Editor::ChoosePath(bool save, const Path& suggestion) {
 }
 
 void Editor::Error(const std::wstring& text) const {
-    MessageBoxW(window, text.c_str(), L"FEditor", MB_OK | MB_ICONERROR);
+    MessageBoxW(Owner(), text.c_str(), L"FEditor", MB_OK | MB_ICONERROR);
 }
 
 bool Editor::ConfirmDiscard() {
     if (!Dirty())
         return true;
-    const auto choice = MessageBoxW(window, L"Save changes to the current document?",
+    const auto choice = MessageBoxW(Owner(), (L"Save changes to " + (path_.empty() ? std::wstring(L"Untitled") : path_.filename().wstring()) + L"?").c_str(),
                                     L"FEditor", MB_YESNOCANCEL | MB_ICONQUESTION);
     return choice == IDNO || (choice == IDYES && Save(false));
 }
 
-void Editor::New() {
-    if (loading_.valid() || !ConfirmDiscard())
-        return;
-    InvalidateFormat();
-    StopCount();
-    StopFind();
-    path_.clear();
-    failedPath_.clear();
-    encoding_ = Encoding::utf8;
-    syntaxEnabled_ = false;
-    highlighted_ = false;
-    searchStatus_.clear();
-    LeaveSectionedView();
-    Sci(SCI_SETDOCPOINTER, 0, 0);
-    Sci(SCI_SETEOLMODE, SC_EOL_CRLF);
-    ConfigureDocument();
-}
-
-void Editor::Open(Path file, bool gb) {
+void Editor::Open(Path file, OpenOptions options) {
     if (file.empty() || loading_.valid() || !ConfirmDiscard())
         return;
     std::error_code error;
     const auto size = std::filesystem::file_size(file, error);
     const bool largePositions = !error && size >= std::numeric_limits<int>::max() / 2u;
-    const auto reserve = error ? 0 : std::min<std::uintmax_t>(size, 128 * 1024 * 1024);
+    const auto reserve = error || options.binary ? 0 : std::min<std::uintmax_t>(size, 128 * 1024 * 1024);
     Loader loader(reinterpret_cast<Scintilla::ILoader*>(Sci(
         SCI_CREATELOADER, static_cast<WPARAM>(reserve),
         largePositions ? SC_DOCUMENTOPTION_TEXT_LARGE : SC_DOCUMENTOPTION_DEFAULT)));
@@ -486,20 +469,21 @@ void Editor::Open(Path file, bool gb) {
     pendingPath_ = std::move(file);
     try {
         loading_ = std::async(std::launch::async, LoadText, pendingPath_, std::move(loader),
-                              gb, stopLoading_.get_token());
+                              options, stopLoading_.get_token());
     } catch (const std::exception&) {
         Error(L"Could not start the file loading thread.");
         return;
     }
     InvalidateFormat();
     Sci(SCI_SETREADONLY, 1);
+    UpdateTitle();
     UpdateMenu();
     UpdateStatus();
     SetTimer(window, loadTimer, 10, nullptr);
 }
 
 void Editor::FinishOpen() {
-    if (loading_.wait_for(0ms) != std::future_status::ready)
+    if (!IsWindowEnabled(Owner()) || loading_.wait_for(0ms) != std::future_status::ready)
         return;
     KillTimer(window, loadTimer);
     auto result = loading_.get();
@@ -507,12 +491,16 @@ void Editor::FinishOpen() {
         DestroyWindow(window);
         return;
     }
-    Sci(SCI_SETREADONLY, storage_ != nullptr);
-    if (!result.loader) {
+    Sci(SCI_SETREADONLY, storage_ || binarySize_);
+    if (!result.loader && !result.binarySize) {
         failedPath_ = std::move(pendingPath_);
+        UpdateTitle();
         UpdateMenu();
         UpdateStatus();
-        Error(result.error);
+        if (IsWindowVisible(window))
+            Error(result.error);
+        else
+            loadError_ = std::move(result.error);
         return;
     }
     StopCount();
@@ -532,11 +520,22 @@ void Editor::FinishOpen() {
     }
     path_ = std::move(pendingPath_);
     failedPath_.clear();
+    loadError_.clear();
     encoding_ = result.encoding;
-    syntaxEnabled_ = !sectioned && HasSyntax(path_) && result.length < automaticHighlightLimit &&
+    hasBom_ = result.hasBom;
+    binarySize_ = result.binarySize;
+    sectionIndex_ = segmentStart_ = segmentEnd_ = 0;
+    syntaxEnabled_ = !binarySize_ && !sectioned && HasSyntax(path_) && result.length < automaticHighlightLimit &&
                      result.longestLine < longLineHighlightLimit;
     highlighted_ = false;
     searchStatus_.clear();
+    if (binarySize_) {
+        Sci(SCI_SETDOCPOINTER, 0, 0);
+        Sci(SCI_SETREADONLY, 1);
+        ConfigureDocument();
+        ShowSection(0);
+        return;
+    }
     const auto doc = reinterpret_cast<LPARAM>(result.loader.release()->ConvertToDocument());
     if (sectioned) {
         segmentStart_ = segmentEnd_ = sectionIndex_ = 0;
@@ -558,7 +557,7 @@ Language Editor::FormatLanguage() const {
 
 bool Editor::FormatAvailable() const {
     const auto language = FormatLanguage();
-    return !loading_.valid() && !formatting_.valid() && CanFormat(language) &&
+    return !loading_.valid() && !formatting_.valid() && !binarySize_ && CanFormat(language) &&
            (!storage_ || language == Language::json);
 }
 
@@ -597,7 +596,7 @@ void Editor::BeginFormat() {
 }
 
 void Editor::FinishFormat() {
-    if (!IsWindowEnabled(window) || formatting_.wait_for(0ms) != std::future_status::ready)
+    if (!IsWindowVisible(window) || !IsWindowEnabled(Owner()) || formatting_.wait_for(0ms) != std::future_status::ready)
         return;
     KillTimer(window, formatTimer);
     FormatResult result;
@@ -648,12 +647,12 @@ void Editor::FinishFormat() {
             Error(L"Choose a different file for the formatted copy.");
             return;
         }
-        const auto error = SaveText(destination, result.text, encoding_);
+        const auto error = SaveText(destination, result.text, encoding_, hasBom_);
         if (!error.empty()) {
             Error(error);
             return;
         }
-        Open(destination, encoding_ == Encoding::gb18030);
+        Open(destination, OpenOptions{encoding_});
         return;
     }
     const auto location = [&](LRESULT position) {
@@ -687,7 +686,7 @@ void Editor::FinishFormat() {
 }
 
 bool Editor::Save(bool as) {
-    if (loading_.valid() || storage_)
+    if (loading_.valid() || storage_ || binarySize_)
         return false;
     auto destination = as || path_.empty() ? ChoosePath(true, path_.filename()) : path_;
     if (destination.empty())
@@ -698,7 +697,7 @@ bool Editor::Save(bool as) {
         Error(L"Could not read the document to save it.");
         return false;
     }
-    const auto error = SaveText(destination, {pointer ? pointer : "", length}, encoding_);
+    const auto error = SaveText(destination, {pointer ? pointer : "", length}, encoding_, hasBom_);
     if (!error.empty()) {
         Error(error);
         return false;
@@ -731,16 +730,6 @@ void Editor::Close() {
         InvalidateFormat();
         DestroyWindow(window);
     }
-}
-
-void Editor::Drop(HDROP data) {
-    const auto size = DragQueryFileW(data, 0, nullptr, 0);
-    std::wstring file(size + 1, L'\0');
-    if (size)
-        DragQueryFileW(data, 0, file.data(), size + 1);
-    DragFinish(data);
-    if (size)
-        Open(Path(file.c_str()));
 }
 
 std::wstring Editor::SelectedFindText() const {
@@ -822,20 +811,40 @@ void Editor::Highlight() {
     highlighted_ = false;
     if (query_.empty())
         return;
+    RECT area{};
+    GetClientRect(editor_, &area);
+    const auto margin = static_cast<int>(Sci(SCI_GETMARGINWIDTHN, 0) + Sci(SCI_GETMARGINLEFT));
+    const auto deadline = Clock::now() + 12ms;
+    int matches = 0;
+    const auto highlightRange = [&](Position from, Position to) {
+        to = std::min(to, from + searchBlock);
+        while (from >= 0 && from < to && matches < 4096 && Clock::now() < deadline) {
+            const auto match = Find(from, to, true);
+            if (match < 0)
+                break;
+            from = Sci(SCI_GETTARGETEND);
+            Sci(SCI_INDICATORFILLRANGE, match, from - match);
+            highlighted_ = true;
+            ++matches;
+        }
+    };
     const auto first = Sci(SCI_GETFIRSTVISIBLELINE);
     const auto visible = Sci(SCI_LINESONSCREEN);
     const auto lineCount = Sci(SCI_GETLINECOUNT);
+    if (Sci(SCI_GETWRAPMODE) != SC_WRAP_NONE) {
+        const auto from = Sci(SCI_POSITIONFROMPOINT, margin, 0);
+        const auto lastLine = Sci(SCI_DOCLINEFROMVISIBLE, first + visible);
+        const auto last = lastLine >= lineCount - 1 ? length : Sci(SCI_POSITIONFROMLINE, lastLine + 1);
+        const auto to = Sci(SCI_POSITIONFROMPOINT, area.right - 1, area.bottom - 1);
+        highlightRange(from, to > from ? to : last);
+        return;
+    }
     const auto after = std::min(lineCount, first + visible + 1);
     const auto start = Sci(SCI_POSITIONFROMLINE, first);
     const auto end = after == lineCount ? length : Sci(SCI_POSITIONFROMLINE, after);
     if (start < 0 || end <= start)
         return;
-    RECT area{};
-    GetClientRect(editor_, &area);
-    const auto margin = static_cast<int>(Sci(SCI_GETMARGINWIDTHN, 0) + Sci(SCI_GETMARGINLEFT));
     const auto lineHeight = std::max<LRESULT>(1, Sci(SCI_TEXTHEIGHT, 0));
-    const auto deadline = Clock::now() + 12ms;
-    int matches = 0;
     // Use per-row horizontal bounds for long rows to avoid searching their off-screen text.
     for (auto line = first; line < after && Clock::now() < deadline; ++line) {
         auto from = Sci(SCI_POSITIONFROMLINE, line);
@@ -850,16 +859,7 @@ void Editor::Highlight() {
             if (right >= from && right <= to)
                 to = std::min(to, right + overlap);
         }
-        to = std::min(to, from + searchBlock);
-        while (from < to && matches < 4096 && Clock::now() < deadline) {
-            const auto match = Find(from, to, true);
-            if (match < 0)
-                break;
-            from = Sci(SCI_GETTARGETEND);
-            Sci(SCI_INDICATORFILLRANGE, match, from - match);
-            highlighted_ = true;
-            ++matches;
-        }
+        highlightRange(from, to);
     }
 }
 
@@ -958,7 +958,7 @@ void Editor::CountStep() {
 void Editor::GoToLine() {
     LineDialog line{Doc(SCI_LINEFROMPOSITION, segmentStart_ + Sci(SCI_GETCURRENTPOS)) + 1,
                     Doc(SCI_GETLINECOUNT)};
-    if (DialogBoxParamW(instance, MAKEINTRESOURCEW(2), window, LineDialogProc,
+    if (DialogBoxParamW(instance, MAKEINTRESOURCEW(2), Owner(), LineDialogProc,
                         reinterpret_cast<LPARAM>(&line)) == IDOK) {
         const auto position = Doc(SCI_POSITIONFROMLINE, line.result - 1);
         ShowRange(position, position);
@@ -976,9 +976,25 @@ void Editor::ShowRange(Position start, Position end) {
 }
 
 void Editor::ShowSection(Position index, Position through) {
-    const auto length = Doc(SCI_GETLENGTH);
-    if (!storage_ || index < 0 || index > (length - 1) / sectionSize)
+    if (index < 0 || static_cast<std::uint64_t>(index) >= PageCount())
         return;
+    if (binarySize_) {
+        std::string text;
+        if (!ReadHexPage(path_, static_cast<std::uint64_t>(index) * binaryPageSize, text)) {
+            if (IsWindowVisible(window))
+                Error(L"Could not read this page of the binary file.");
+            else
+                loadError_ = L"Could not read this page of the binary file.";
+            return;
+        }
+        StopCount();
+        StopFind();
+        searchStatus_.clear();
+        sectionIndex_ = index;
+        PutReadOnlyPage(text);
+        return;
+    }
+    const auto length = Doc(SCI_GETLENGTH);
     const auto align = [&](Position boundary) {
         return boundary > 0 && boundary < length ? Doc(SCI_POSITIONAFTER, boundary - 1) : boundary;
     };
@@ -986,14 +1002,24 @@ void Editor::ShowSection(Position index, Position through) {
     segmentStart_ = align(index * sectionSize);
     segmentEnd_ = std::max(through, align(std::min(length, (index + 1) * sectionSize)));
     const auto span = segmentEnd_ - segmentStart_;
-    const auto bytes = Doc(SCI_GETRANGEPOINTER, segmentStart_, span);
+    const auto bytes = reinterpret_cast<const char*>(Doc(SCI_GETRANGEPOINTER, segmentStart_, span));
+    PutReadOnlyPage(bytes ? std::string_view(bytes, span) : std::string_view{});
+}
+
+std::uint64_t Editor::PageCount() const {
+    if (binarySize_)
+        return *binarySize_ ? (*binarySize_ - 1) / binaryPageSize + 1 : 1;
+    return storage_ ? (Doc(SCI_GETLENGTH) - 1) / sectionSize + 1 : 0;
+}
+
+void Editor::PutReadOnlyPage(std::string_view bytes) {
     SendMessageW(editor_, WM_SETREDRAW, FALSE, 0);
     Sci(SCI_SETMODEVENTMASK, 0);
     Sci(SCI_SETREADONLY, 0);
     Sci(SCI_SETUNDOCOLLECTION, 0);
     Sci(SCI_CLEARALL);
-    if (bytes && span)
-        Sci(SCI_ADDTEXT, span, bytes);
+    if (!bytes.empty())
+        Sci(SCI_ADDTEXT, bytes.size(), reinterpret_cast<LPARAM>(bytes.data()));
     Sci(SCI_SETSAVEPOINT);
     Sci(SCI_SETREADONLY, 1);
     Sci(SCI_SETMODEVENTMASK, SC_MOD_INSERTTEXT | SC_MOD_DELETETEXT);
@@ -1017,7 +1043,10 @@ void Editor::LeaveSectionedView() {
 }
 
 void Editor::JumpDocument(bool end) {
-    if (storage_) {
+    if (binarySize_) {
+        ShowSection(end ? static_cast<Position>(PageCount() - 1) : 0);
+        Sci(end ? SCI_DOCUMENTEND : SCI_DOCUMENTSTART);
+    } else if (storage_) {
         const auto position = end ? Doc(SCI_GETLENGTH) : 0;
         ShowRange(position, position);
     } else {
@@ -1026,15 +1055,11 @@ void Editor::JumpDocument(bool end) {
 }
 
 void Editor::CommandReceived(WORD command) {
+    if (command >= firstReopenEncoding && command < firstReopenEncoding + std::size(openEncodings)) {
+        Open(failedPath_.empty() ? path_ : failedPath_, OpenOptions{openEncodings[command - firstReopenEncoding]});
+        return;
+    }
     switch (command) {
-    case newFile: New(); break;
-    case openFile:
-        if (!loading_.valid()) Open(ChoosePath(false));
-        break;
-    case reopenGb:
-        if (!loading_.valid())
-            Open(!failedPath_.empty() ? failedPath_ : path_.empty() ? ChoosePath(false) : path_, true);
-        break;
     case saveFile: Save(false); break;
     case saveFileAs: Save(true); break;
     case formatDocument: BeginFormat(); break;
@@ -1055,7 +1080,7 @@ void Editor::CommandReceived(WORD command) {
     case documentStart: JumpDocument(false); break;
     case documentEnd: JumpDocument(true); break;
     case toggleSyntax:
-        if (!storage_ && HasSyntax(path_)) {
+        if (!storage_ && !binarySize_ && HasSyntax(path_)) {
             syntaxEnabled_ = !syntaxEnabled_;
             ApplySyntax(editor_, path_, syntaxEnabled_);
             UpdateMenu();
@@ -1104,17 +1129,6 @@ LRESULT Editor::Dispatch(UINT message, WPARAM wParam, LPARAM lParam) {
         SetFocus(editor_);
         return 0;
     case WM_SIZE: Layout(); return 0;
-    case WM_GETMINMAXINFO:
-        reinterpret_cast<MINMAXINFO*>(lParam)->ptMinTrackSize.x = MulDiv(550, GetDpiForWindow(window), 96);
-        reinterpret_cast<MINMAXINFO*>(lParam)->ptMinTrackSize.y = MulDiv(270, GetDpiForWindow(window), 96);
-        return 0;
-    case WM_DPICHANGED: {
-        const auto& area = *reinterpret_cast<RECT*>(lParam);
-        SetWindowPos(window, nullptr, area.left, area.top, area.right - area.left, area.bottom - area.top,
-                     SWP_NOACTIVATE | SWP_NOZORDER);
-        UpdateDpi();
-        return 0;
-    }
     case WM_SYSCOLORCHANGE:
         if (editor_)
             ApplySyntax(editor_, path_, syntaxEnabled_);
@@ -1154,7 +1168,6 @@ LRESULT Editor::Dispatch(UINT message, WPARAM wParam, LPARAM lParam) {
         }
         return 0;
     }
-    case WM_DROPFILES: Drop(reinterpret_cast<HDROP>(wParam)); return 0;
     case WM_TIMER:
         if (wParam == loadTimer && loading_.valid())
             FinishOpen();
@@ -1169,11 +1182,16 @@ LRESULT Editor::Dispatch(UINT message, WPARAM wParam, LPARAM lParam) {
             FindStep();
         }
         return 0;
+    case WM_DROPFILES:
+        SendMessageW(Owner(), message, wParam, lParam);
+        return 0;
     case WM_CLOSE: Close(); return 0;
+    case WM_DPICHANGED_AFTERPARENT: UpdateDpi(); return 0;
     case WM_DESTROY:
+        stopLoading_.request_stop();
+        stopFormatting_.request_stop();
         if (uiFont_)
             DeleteObject(uiFont_);
-        PostQuitMessage(0);
         return 0;
     }
     return DefWindowProcW(window, message, wParam, lParam);
@@ -1186,62 +1204,72 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         app->window = window;
         SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(app));
     }
+    if (message == WM_NCDESTROY && app) {
+        const auto owner = GetParent(window);
+        const bool owned = app->owned;
+        SetWindowLongPtrW(window, GWLP_USERDATA, 0);
+        const auto result = DefWindowProcW(window, message, wParam, lParam);
+        if (owned) {
+            delete app;
+            PostMessageW(owner, editorTabClosed, reinterpret_cast<WPARAM>(window), 0);
+        }
+        return result;
+    }
     return app ? app->Dispatch(message, wParam, lParam) : DefWindowProcW(window, message, wParam, lParam);
 }
 }
 
-int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
-    const INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_BAR_CLASSES | ICC_STANDARD_CLASSES};
-    InitCommonControlsEx(&controls);
-    if (!Scintilla_RegisterClasses(instance))
-        return 1;
-    const auto smallIcon = static_cast<HICON>(LoadImageW(
-        instance, MAKEINTRESOURCEW(IDI_EDITOR), IMAGE_ICON,
-        GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_SHARED));
-    const WNDCLASSEXW klass{sizeof(klass), CS_HREDRAW | CS_VREDRAW, WindowProc, 0, 0, instance,
-                            LoadIconW(instance, MAKEINTRESOURCEW(IDI_EDITOR)), LoadCursorW(nullptr, IDC_ARROW),
-                            reinterpret_cast<HBRUSH>(COLOR_BTNFACE + 1), nullptr, windowClass, smallIcon};
-    if (!RegisterClassExW(&klass))
-        return 1;
-    Editor app;
-    app.instance = instance;
-    const auto window = CreateWindowW(windowClass, L"FEditor", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
-                                      CW_USEDEFAULT, CW_USEDEFAULT, 1000, 720, nullptr, EditorMenu(),
-                                      instance, &app);
-    if (!window)
-        return 1;
-    ShowWindow(window, show);
-    UpdateWindow(window);
-    SetFocus(window);
+namespace {
+Editor* TabController(HWND tab) {
+    return tab ? reinterpret_cast<Editor*>(GetWindowLongPtrW(tab, GWLP_USERDATA)) : nullptr;
+}
+}
 
-    int argc = 0;
-    if (const auto argv = CommandLineToArgvW(GetCommandLineW(), &argc)) {
-        if (argc > 1)
-            app.Open(argv[1]);
-        LocalFree(argv);
-    }
+bool RegisterEditorTab(HINSTANCE instance) {
+    const WNDCLASSW definition{CS_HREDRAW | CS_VREDRAW, WindowProc, 0, 0, instance, nullptr,
+                              LoadCursorW(nullptr, IDC_ARROW),
+                              reinterpret_cast<HBRUSH>(COLOR_BTNFACE + 1), nullptr, windowClass};
+    return RegisterClassW(&definition) != 0;
+}
 
-    ACCEL shortcuts[] = {
-        {FVIRTKEY | FCONTROL, 'N', newFile}, {FVIRTKEY | FCONTROL, 'O', openFile},
-        {FVIRTKEY | FCONTROL, 'S', saveFile}, {FVIRTKEY | FCONTROL | FSHIFT, 'S', saveFileAs},
-        {FVIRTKEY | FCONTROL, 'F', showFind}, {FVIRTKEY | FCONTROL, 'G', goToLine},
-        {FVIRTKEY | FALT | FSHIFT, 'F', formatDocument},
-        {FVIRTKEY | FCONTROL, VK_PRIOR, previousSection}, {FVIRTKEY | FCONTROL, VK_NEXT, nextSection},
-        {FVIRTKEY | FCONTROL, VK_HOME, documentStart}, {FVIRTKEY | FCONTROL, VK_END, documentEnd},
-        {FVIRTKEY, VK_F3, findNext}, {FVIRTKEY | FSHIFT, VK_F3, findPrevious},
-        {FVIRTKEY, VK_ESCAPE, hideFind}
-    };
-    const auto accelerators = CreateAcceleratorTableW(shortcuts, static_cast<int>(std::size(shortcuts)));
-    MSG message{};
-    BOOL result;
-    while ((result = GetMessageW(&message, nullptr, 0, 0)) > 0) {
-        if (!app.NavigateFindControls(message) && !TranslateAcceleratorW(window, accelerators, &message)) {
-            TranslateMessage(&message);
-            DispatchMessageW(&message);
-        }
+HWND CreateEditorTab(HWND parent, HINSTANCE instance, const EditorSettings& settings) {
+    auto editor = std::make_unique<Editor>();
+    editor->instance = instance;
+    const auto window = CreateWindowW(windowClass, L"", WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
+                                      0, 0, 0, 0, parent, nullptr, instance, editor.get());
+    if (window) {
+        editor->owned = true;
+        editor.release()->ApplySettings(settings);
     }
-    if (accelerators)
-        DestroyAcceleratorTable(accelerators);
-    Scintilla_ReleaseResources();
-    return result < 0 ? 1 : static_cast<int>(message.wParam);
+    return window;
+}
+
+void OpenInEditorTab(HWND tab, const std::filesystem::path& path, OpenOptions options) {
+    if (const auto editor = TabController(tab))
+        editor->Open(path, options);
+}
+
+void ApplyEditorTabSettings(HWND tab, const EditorSettings& settings) {
+    if (const auto editor = TabController(tab))
+        editor->ApplySettings(settings);
+}
+
+void ActivateEditorTab(HWND tab) {
+    if (const auto editor = TabController(tab))
+        editor->Activate();
+}
+
+bool EditorTabIsEmpty(HWND tab) {
+    const auto editor = TabController(tab);
+    return editor && editor->IsEmpty();
+}
+
+bool ConfirmEditorTabClose(HWND tab) {
+    const auto editor = TabController(tab);
+    return !editor || editor->ConfirmClose();
+}
+
+bool NavigateEditorTab(HWND tab, const MSG& message) {
+    const auto editor = TabController(tab);
+    return editor && editor->NavigateFindControls(message);
 }

@@ -16,13 +16,25 @@ constexpr UINT gb18030 = 54936;
 
 struct TextError { const wchar_t* message; };
 
+UINT LegacyCodePage(Encoding encoding) {
+    switch (encoding) {
+    case Encoding::gb18030: return gb18030;
+    case Encoding::big5: return 950;
+    case Encoding::shiftJis: return 932;
+    case Encoding::korean: return 949;
+    case Encoding::windows1252: return 1252;
+    case Encoding::windows1251: return 1251;
+    default: return 0;
+    }
+}
+
 std::wstring Decode(std::string_view text, UINT codePage) {
     if (text.empty())
         return {};
     const auto length = static_cast<int>(text.size());
     const int count = MultiByteToWideChar(codePage, MB_ERR_INVALID_CHARS, text.data(), length, nullptr, 0);
     if (!count)
-        throw TextError{L"The file contains invalid bytes for the selected encoding. Try File > Reopen as GB18030 for legacy Chinese text."};
+        throw TextError{L"The file contains invalid bytes for the selected encoding."};
     std::wstring wide(count, L'\0');
     MultiByteToWideChar(codePage, MB_ERR_INVALID_CHARS, text.data(), length, wide.data(), count);
     return wide;
@@ -32,13 +44,15 @@ std::string Encode(std::wstring_view text, UINT codePage) {
     if (text.empty())
         return {};
     const auto length = static_cast<int>(text.size());
-    const int count = WideCharToMultiByte(codePage, WC_ERR_INVALID_CHARS, text.data(), length,
-                                          nullptr, 0, nullptr, nullptr);
-    if (!count)
-        throw TextError{L"The document contains invalid Unicode text."};
+    const bool unicode = codePage == CP_UTF8 || codePage == gb18030;
+    const DWORD flags = unicode ? WC_ERR_INVALID_CHARS : WC_NO_BEST_FIT_CHARS;
+    BOOL substituted = FALSE;
+    const int count = WideCharToMultiByte(codePage, flags, text.data(), length,
+                                          nullptr, 0, nullptr, unicode ? nullptr : &substituted);
+    if (!count || substituted)
+        throw TextError{L"The document contains text that cannot be saved in the current encoding."};
     std::string bytes(count, '\0');
-    WideCharToMultiByte(codePage, WC_ERR_INVALID_CHARS, text.data(), length, bytes.data(), count,
-                        nullptr, nullptr);
+    WideCharToMultiByte(codePage, flags, text.data(), length, bytes.data(), count, nullptr, nullptr);
     return bytes;
 }
 
@@ -67,16 +81,18 @@ std::size_t CompleteBytes(std::string_view text, Encoding encoding, bool final) 
         }
         return size;
     }
-    if (encoding == Encoding::gb18030) {
+    if (const auto codePage = LegacyCodePage(encoding)) {
+        if (codePage == 1251 || codePage == 1252)
+            return text.size();
         std::size_t pos = 0;
         while (pos < text.size()) {
             std::size_t width = 1;
             const auto first = static_cast<unsigned char>(text[pos]);
-            if (first >= 0x81 && first <= 0xFE) {
+            if (codePage == gb18030 ? first >= 0x81 && first <= 0xFE : IsDBCSLeadByteEx(codePage, first)) {
                 if (pos + 1 == text.size())
                     break;
                 const char second = text[pos + 1];
-                width = second >= '0' && second <= '9' ? 4 : 2;
+                width = codePage == gb18030 && second >= '0' && second <= '9' ? 4 : 2;
             }
             if (width > text.size() - pos)
                 break;
@@ -93,12 +109,12 @@ std::size_t CompleteBytes(std::string_view text, Encoding encoding, bool final) 
 }
 
 std::string DecodeChunk(std::string_view bytes, Encoding encoding) {
-    if (encoding == Encoding::gb18030)
-        return ToUtf8(Decode(bytes, gb18030));
+    if (const auto codePage = LegacyCodePage(encoding))
+        return ToUtf8(Decode(bytes, codePage));
     if (encoding == Encoding::utf8 || encoding == Encoding::utf8Bom) {
         if (!bytes.empty() && !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
                                                   bytes.data(), static_cast<int>(bytes.size()), nullptr, 0))
-            throw TextError{L"This file is not valid UTF-8. Use File > Reopen as GB18030 for legacy Chinese text."};
+            throw TextError{L"This file is not valid UTF-8. Choose an encoding under File > Reopen with Encoding, or open it as hexadecimal."};
         return std::string(bytes);
     }
     if (bytes.size() % 2)
@@ -180,12 +196,17 @@ const wchar_t* EncodingName(Encoding encoding) {
     case Encoding::utf16LE: return L"UTF-16 LE";
     case Encoding::utf16BE: return L"UTF-16 BE";
     case Encoding::gb18030: return L"GB18030";
+    case Encoding::big5: return L"Big5";
+    case Encoding::shiftJis: return L"Shift-JIS";
+    case Encoding::korean: return L"Korean (CP949)";
+    case Encoding::windows1252: return L"Windows-1252";
+    case Encoding::windows1251: return L"Windows-1251";
     }
     return L"";
 }
 
 LoadResult LoadText(const std::filesystem::path& path, Loader loader,
-                    bool useGb18030, std::stop_token stop) {
+                    OpenOptions options, std::stop_token stop) {
     LoadResult result;
     try {
         std::ifstream input(path, std::ios::binary);
@@ -204,15 +225,27 @@ LoadResult LoadText(const std::filesystem::path& path, Loader loader,
                 throw TextError{L"Could not read the file completely."};
             std::string_view bytes(buffer.data(), carry + static_cast<std::size_t>(input.gcount()));
             if (first) {
-                result.encoding = useGb18030 ? Encoding::gb18030 : Encoding::utf8;
-                if (!useGb18030) {
+                result.encoding = options.encoding.value_or(Encoding::utf8);
+                if (!options.binary) {
                     for (const auto encoding : {Encoding::utf8Bom, Encoding::utf16LE, Encoding::utf16BE}) {
-                        if (bytes.starts_with(Bom(encoding))) {
+                        if ((!options.encoding || options.encoding == encoding ||
+                             (options.encoding == Encoding::utf8 && encoding == Encoding::utf8Bom)) &&
+                            bytes.starts_with(Bom(encoding))) {
                             result.encoding = encoding;
+                            result.hasBom = true;
                             bytes.remove_prefix(Bom(encoding).size());
                             break;
                         }
                     }
+                }
+                if (options.binary || (!options.encoding && !result.hasBom &&
+                                       bytes.find('\0') != std::string_view::npos)) {
+                    std::error_code error;
+                    const auto size = std::filesystem::file_size(path, error);
+                    if (error)
+                        throw TextError{L"Could not determine the binary file size."};
+                    result.binarySize = size;
+                    return result;
                 }
                 first = false;
             }
@@ -239,7 +272,7 @@ LoadResult LoadText(const std::filesystem::path& path, Loader loader,
     return result;
 }
 
-std::wstring SaveText(const std::filesystem::path& path, std::string_view text, Encoding encoding) {
+std::wstring SaveText(const std::filesystem::path& path, std::string_view text, Encoding encoding, bool writeBom) {
     try {
         TemporaryFile file;
         GUID id{};
@@ -252,7 +285,8 @@ std::wstring SaveText(const std::filesystem::path& path, std::string_view text, 
         if (file.handle == INVALID_HANDLE_VALUE)
             throw TextError{L"Could not create a temporary file in the destination folder."};
         file.path.swap(temporary);
-        file.Write(Bom(encoding));
+        if (writeBom)
+            file.Write(Bom(encoding));
 
         while (!text.empty()) {
             auto length = std::min(chunkSize, text.size());
@@ -265,8 +299,8 @@ std::wstring SaveText(const std::filesystem::path& path, std::string_view text, 
                 file.Write(bytes);
             } else {
                 const auto wide = ToWide(bytes);
-                if (encoding == Encoding::gb18030) {
-                    file.Write(Encode(wide, gb18030));
+                if (const auto codePage = LegacyCodePage(encoding)) {
+                    file.Write(Encode(wide, codePage));
                 } else {
                     std::string utf16(wide.size() * 2, '\0');
                     const bool bigEndian = encoding == Encoding::utf16BE;

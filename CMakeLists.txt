@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(FEditor VERSION 0.3.0 LANGUAGES CXX RC)
+project(FEditor VERSION 0.4.0 LANGUAGES CXX RC)
 
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "Windows" OR NOT MSVC OR
    NOT CMAKE_CXX_COMPILER_ARCHITECTURE_ID STREQUAL "x64")
@@ -46,16 +46,18 @@ add_library(editor_lexers STATIC ${lexilla_support} ${lexers})
 target_include_directories(editor_lexers PUBLIC "${lexilla_SOURCE_DIR}/include"
     PRIVATE "${lexilla_SOURCE_DIR}/lexlib" "${scintilla_SOURCE_DIR}/include")
 
-add_executable(FEditor WIN32 src/editor.cpp src/text_io.cpp src/syntax.cpp src/document_format.cpp
+add_executable(FEditor WIN32 src/workspace.cpp src/editor.cpp src/editor_settings.cpp
+    src/text_io.cpp src/binary_view.cpp src/syntax.cpp src/document_format.cpp
     src/editor.rc src/editor.manifest assets/feditor.ico)
 set_source_files_properties(src/editor.rc PROPERTIES OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/assets/feditor.ico")
 target_include_directories(FEditor PRIVATE "${lexilla_SOURCE_DIR}/lexlib" assets)
 target_compile_options(FEditor PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/W4>)
 target_link_libraries(FEditor PRIVATE scintilla_win editor_lexers comdlg32 comctl32 shell32)
+include(cmake/BundleClangFormat.cmake)
 
 include(CTest)
 if(BUILD_TESTING)
-    add_executable(text_io_test tests/text_io_test.cpp src/text_io.cpp)
+    add_executable(text_io_test tests/text_io_test.cpp src/text_io.cpp src/binary_view.cpp)
     target_include_directories(text_io_test PRIVATE src)
     target_compile_options(text_io_test PRIVATE /W4)
     target_link_libraries(text_io_test PRIVATE scintilla_win)
@@ -66,6 +68,8 @@ if(BUILD_TESTING)
     target_compile_options(document_format_test PRIVATE /W4)
     target_link_libraries(document_format_test PRIVATE ole32)
     add_test(NAME document_format COMMAND document_format_test)
+    add_test(NAME bundled_clang_format COMMAND "$<TARGET_FILE_DIR:FEditor>/clang-format.exe" --version)
+    set_tests_properties(bundled_clang_format PROPERTIES PASS_REGULAR_EXPRESSION "clang-format version 23[.]1[.]5")
 endif()
 
 install(TARGETS FEditor RUNTIME DESTINATION .)

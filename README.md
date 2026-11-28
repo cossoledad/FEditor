@@ -2,13 +2,14 @@
 
 <img src="assets/feditor.png" alt="FEditor 像素图标" width="72">
 
-FEditor 是一个 Windows x64 单文档便携文本编辑器。普通源码和日志可编辑，文件读取和解码在后台分块进行。
+FEditor 是一个 Windows x64 多标签便携文本编辑器。普通源码和日志可编辑，文件读取和解码在后台分块进行。
 
 顶部使用 Windows 原生菜单，底部状态栏显示文件类型、光标位置、编码和换行格式。查找栏按需打开，可用 `F6` 在编辑区和查找栏之间切换焦点。
 
 | 操作 | 快捷键 |
 | --- | --- |
-| 新建、打开 | `Ctrl+N`、`Ctrl+O`，也可拖放文件 |
+| 新建标签、打开 | `Ctrl+N` 或 `Ctrl+T`、`Ctrl+O`，也可拖放多个文件 |
+| 关闭、切换标签 | `Ctrl+W`、`Ctrl+Tab`、`Ctrl+Shift+Tab` |
 | 保存、另存为 | `Ctrl+S`、`Ctrl+Shift+S` |
 | 撤销、重做 | `Ctrl+Z`、`Ctrl+Y` |
 | 格式化文档 | `Shift+Alt+F` |
@@ -16,7 +17,10 @@ FEditor 是一个 Windows x64 单文档便携文本编辑器。普通源码和�
 | 跳转到行、文件首尾 | `Ctrl+G`、`Ctrl+Home`、`Ctrl+End` |
 | 长行分段浏览 | `Ctrl+Page Up`、`Ctrl+Page Down` |
 
-- 自动识别 UTF-8、UTF-8 BOM 和带 BOM 的 UTF-16 LE/BE。可在 File 菜单中选择 **Reopen as GB18030**。保存时保留原编码、BOM 和文本中现有的换行字节。新插入的换行采用文件第一个换行的格式。
+- **Tabs** 菜单可设置标签栏在顶部或底部、单标签时隐藏标签栏，并可移动当前标签。点击标签栏的 `+` 也可新建。
+- **View** 菜单控制窗口内软折行、行号、行结束符、空格和制表符。行号与不可见标记默认显示，软折行只改变显示。标签栏和视图选项按 Windows 用户保存。
+- 自动识别 UTF-8、UTF-8 BOM 和带 BOM 的 UTF-16 LE/BE。**File → Open with Encoding** 和 **Reopen with Encoding** 可指定 UTF-8、UTF-16 LE/BE、GB18030、Big5、Shift-JIS、CP949、Windows-1252 或 Windows-1251。保存保留原编码和 BOM，对旧编码无法表示的字符会报错。
+- 以 **File → Open as Hexadecimal** 打开任意文件。自动模式下，若首个读取块含 NUL 且无 Unicode BOM，也会进入十六进制视图。视图按页显示偏移、字节和 ASCII，可用 `Ctrl+Page Up` / `Ctrl+Page Down` 翻页及复制当前页。视图为只读，查找范围为当前页。
 - 语法着色支持 C、C++、Python、Bash、JavaScript、JSON 和 XML。文档达到 16 MiB 或有一行达到 256 KiB 时默认关闭语法着色，可从 View 菜单手动启用。
 - 查找支持字面匹配、区分大小写、可见区高亮和可取消的全文件计数。关键词或文档改动后，之前的计数结果会清除。
 - 在编辑区选中单行文字后按 `Ctrl+F`，会将选区带入查找框。没有可用选区时沿用已有关键词。
@@ -24,19 +28,19 @@ FEditor 是一个 Windows x64 单文档便携文本编辑器。普通源码和�
 
 ## 格式化
 
-选择 **Edit → Format Document** 或按 `Shift+Alt+F`。格式化在后台执行，结果保留文档编码，并使用状态栏显示的换行格式。可一次撤销普通文档的格式化。若格式化期间继续编辑或切换文件，旧结果会被丢弃。
+选择 **Edit → Format Document** 或按 `Shift+Alt+F`。格式化在后台执行，结果保留文档编码，并使用状态栏显示的换行格式。可一次撤销普通文档的格式化。若在同一标签中继续编辑或重新打开文件，旧结果会被丢弃。
 
 | 文件类型 | 格式器 |
 | --- | --- |
 | JSON、未保存的 JSON 文档 | 内置，四空格缩进，展开对象和数组，保留空容器、键顺序、重复键和数字原文 |
-| C、C++ | `clang-format.exe`，优先读取项目的 `.clang-format`，默认四空格和独立行大括号 |
-| JavaScript | `clang-format.exe`，优先读取项目的 `.clang-format`，默认四空格 |
+| C、C++ | 随包的 `clang-format.exe`，优先读取项目的 `.clang-format`，默认四空格和独立行大括号 |
+| JavaScript | 随包的 `clang-format.exe`，优先读取项目的 `.clang-format`，默认四空格 |
 | Python | `ruff.exe` |
 | Shell | `shfmt.exe` |
 
 JSON 的布局与 VS Code 内置格式器在四空格配置下的输出一致。空容器写成 `{}` 或 `[]`，文末的空白会移除。分段只读模式下，可用 **Edit → Format to Copy…** 生成格式化副本并打开查看。[VS Code JSON 格式化](https://code.visualstudio.com/docs/languages/json)
 
-外部格式器可放在 `FEditor.exe` 同目录，或加入 `PATH` 后重启 FEditor。也可以使用 VS Code C/C++ 扩展附带的 clang-format。XML 支持语法高亮。[clang-format](https://clang.llvm.org/docs/ClangFormat.html) · [Ruff](https://docs.astral.sh/ruff/formatter/) · [shfmt](https://github.com/mvdan/sh)
+Python 和 Shell 的格式器可放在 `FEditor.exe` 同目录，或加入 `PATH` 后重启 FEditor。XML 支持语法高亮。[clang-format](https://clang.llvm.org/docs/ClangFormat.html) · [Ruff](https://docs.astral.sh/ruff/formatter/) · [shfmt](https://github.com/mvdan/sh)
 
 ## 构建与打包
 
@@ -49,9 +53,15 @@ ctest --test-dir build/vs -C Release --output-on-failure
 cpack --config build/vs/CPackConfig.cmake -C Release -B build/dist
 ```
 
-首次配置时，CMake 下载固定版本的源码包并校验 SHA-256。离线构建时，可将 `scintilla569.zip` 与 `lexilla555.zip` 放入同一目录，并在配置命令中加上 `-DFEDITOR_DEPENDENCY_ARCHIVES=C:/path/to/archives`。[Scintilla 下载页](https://www.scintilla.org/ScintillaDownload.html) · [Lexilla 下载页](https://www.scintilla.org/LexillaDownload.html)
+首次配置时，CMake 下载固定版本的依赖并校验 SHA-256。离线构建时，将 `scintilla569.zip`、`lexilla555.zip` 和 `clang_format-23.1.5-py2.py3-none-win_amd64.whl` 放入同一目录，并传入 `-DFEDITOR_DEPENDENCY_ARCHIVES=C:/path/to/archives`。[Scintilla 下载页](https://www.scintilla.org/ScintillaDownload.html) · [Lexilla 下载页](https://www.scintilla.org/LexillaDownload.html) · [clang-format 分发包](https://pypi.org/project/clang-format/23.1.5/#files)
 
-Release 静态链接 Scintilla、使用到的 Lexilla 词法器和 MSVC 运行库。解压 `build/dist/FEditor-0.3.0-win-x64.zip` 后运行 `FEditor.exe`，包内附上游许可证。
+FEditor 主程序静态链接 Scintilla、使用到的 Lexilla 词法器和 MSVC 运行库。解压 `build/dist/FEditor-0.4.0-win-x64.zip` 后运行 `FEditor.exe`，包内另附 clang-format、它使用的应用本地 CRT 文件及上游许可证。[Microsoft VC++ 分发说明](https://learn.microsoft.com/cpp/windows/redistributing-visual-cpp-files)
+
+## 代码分层
+
+- `workspace.cpp` 管理主窗口、菜单、标签栏、命令分发和关闭流程。每个标签使用独立的编辑窗口。
+- `editor.cpp` 管理单标签的 Scintilla 文档、查找、状态和异步操作。
+- `text_io.cpp`、`binary_view.cpp` 和 `document_format.cpp` 分别处理文本编码、十六进制分页和格式化。偏好由 `editor_settings.cpp` 读写，工具打包由 `cmake/BundleClangFormat.cmake` 管理。
 
 ## CI 与发布
 
@@ -59,7 +69,7 @@ GitHub Actions 会为拉取请求和推送到 `main` 的提交构建 Windows x64
 
 ## VS Code 调试
 
-用 VS Code 打开仓库目录，安装推荐的 Microsoft C/C++ 扩展，在 **运行和调试** 中选 **FEditor (Debug x64)** 并按 `F5`。启动任务会在 `build/vscode` 配置和编译 x64 Debug 版本，并加载对应的 PDB。可在 `src/editor.cpp` 的 `wWinMain` 或 `BeginFormat` 中设断点。[Microsoft C++ 调试配置](https://code.visualstudio.com/docs/cpp/config-msvc)
+用 VS Code 打开仓库目录，安装推荐的 Microsoft C/C++ 扩展，在 **运行和调试** 中选 **FEditor (Debug x64)** 并按 `F5`。启动任务会在 `build/vscode` 配置和编译 x64 Debug 版本，并加载对应的 PDB。可在 `src/workspace.cpp` 的 `wWinMain` 或 `src/editor.cpp` 的 `BeginFormat` 中设断点。[Microsoft C++ 调试配置](https://code.visualstudio.com/docs/cpp/config-msvc)
 
 ## 本机性能基线
 
