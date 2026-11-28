@@ -99,7 +99,7 @@ struct Preview {
             if (more && starts.size() == index + 1)
                 starts.push_back(next);
         }
-        const auto label = !image ? std::wstring(Tr(L"Could not render this page.")) :
+        const auto label = !image ? std::wstring(Tr(L"Page unavailable.")) :
             TrFormat(L"Page {}", index + 1);
         SetDlgItemTextW(dialog, IDC_PREVIEW_STATUS, label.c_str());
         EnableWindow(GetDlgItem(dialog, IDC_PREVIEW_PREVIOUS), index != 0);
@@ -187,12 +187,12 @@ bool PreviewEditorDocument(HWND owner, HWND document) {
     }
     if (screen) ReleaseDC(owner, screen);
     if (action == -1)
-        MessageBoxW(owner, Tr(L"Could not open print preview."), Tr(L"Print Preview"), MB_OK | MB_ICONERROR);
+        MessageBoxW(owner, Tr(L"Preview unavailable."), Tr(L"Print Preview"), MB_OK | MB_ICONERROR);
     return action == IDC_PREVIEW_PRINT;
 }
 
 void PrintEditorDocument(HWND owner, HWND document, const wchar_t* title, bool printSelection) {
-    const auto error = [&] { MessageBoxW(owner, Tr(L"Windows could not print the document."),
+    const auto error = [&] { MessageBoxW(owner, Tr(L"Printing failed."),
                                           Tr(L"Print"), MB_OK | MB_ICONERROR); };
     const auto start = SendMessageW(document, SCI_GETSELECTIONSTART, 0, 0);
     const auto end = SendMessageW(document, SCI_GETSELECTIONEND, 0, 0);

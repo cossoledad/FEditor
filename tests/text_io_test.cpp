@@ -54,7 +54,7 @@ void RoundTrip(const char* name, std::string text, Encoding encoding,
     OpenOptions options;
     if (!writeBom || encoding >= Encoding::gb18030)
         options.encoding = encoding;
-    const auto result = LoadText(path, Loader(new CaptureLoader(decoded)), options, {});
+    const auto result = LoadText(path, Loader(new CaptureLoader(decoded)), options, {}, true);
     if (!result.error.empty())
         throw std::runtime_error(ToUtf8(result.error));
     Check(result.loader != nullptr, "The document did not finish loading.");
@@ -71,7 +71,43 @@ void RoundTrip(const char* name, std::string text, Encoding encoding,
             ++expectedLines;
     }
     Check(result.lineCount == expectedLines, "The decoded line count is incorrect.");
+    Check(result.viewport && result.viewport->Lines() == expectedLines, "The viewport line index is incorrect.");
     std::filesystem::remove(path);
+}
+
+void TestLargeViewport() {
+    TextViewportIndex index;
+    std::string text = "first\r";
+    index.Append(text);
+    std::string tail = "\n\t中e\u0301\r";
+    for (int line = 0; line < 620; ++line)
+        tail += "row\n";
+    const auto begin = text.size() + tail.size();
+    tail += std::string(200'001, 'a') + "中🙂TAIL";
+    index.Append(tail);
+    index.Finish();
+    text += tail;
+
+    const auto last = index.Lines() - 1;
+    Check(last == 622 && index.Width(1) == 7 && index.MaxWidth() == 200'009,
+          "Unexpected widths with CRLF, tabs and Unicode.");
+    Check(index.ByteAtColumn(text, last, begin, text.size(), 200'003) == begin + 200'004 &&
+          index.ByteAtColumn(text, last, begin, text.size(), 200'004) == begin + 200'008 &&
+          index.ColumnAtByte(text, begin, begin + 200'008) == 200'005,
+          "A far-right seek split a Unicode character or lost its column.");
+    const ViewportRows wide(index, 80);
+    const ViewportRows narrow(index, 40);
+    const ViewportRows unwrapped(index, 0);
+    for (const auto* rows : {&wide, &narrow, &unwrapped}) {
+        const auto bottom = rows->Locate(index, rows->Total() - 1);
+        Check(bottom.line == last && rows->Row(index, bottom.line, bottom.column) == rows->Total() - 1,
+              "The scrollbar endpoint did not reach the final row.");
+        const auto middle = rows->Locate(index, 413);
+        Check(middle.line == 413 && rows->Row(index, middle.line, middle.column) == 413,
+              "Seeking across index blocks changed the line.");
+    }
+    Check(narrow.Total() > wide.Total() && wide.Total() > unwrapped.Total(),
+          "Changing the width did not reflow the long line.");
 }
 
 void TestDocumentConflicts() {
@@ -361,6 +397,10 @@ int main(int argc, char** argv) {
         }
         if (argc > 1 && std::string_view(argv[1]) == "--portable-preferences") {
             TestPortablePreferences();
+            return 0;
+        }
+        if (argc > 1 && std::string_view(argv[1]) == "--large-viewport") {
+            TestLargeViewport();
             return 0;
         }
         constexpr std::size_t block = 256 * 1024;

@@ -39,15 +39,17 @@ constexpr wchar_t windowClass[] = L"FEditor.EditorTab";
 constexpr UINT_PTR loadTimer = 1, highlightTimer = 2, countTimer = 3, findTimer = 4;
 constexpr UINT_PTR formatTimer = 5, languageTimer = 6;
 constexpr UINT_PTR replaceTimer = 7, binarySearchTimer = 8;
+constexpr UINT_PTR viewportTimer = 9;
 constexpr int matchIndicator = 8;
+constexpr int viewportEolStyle = 64;
 constexpr int eolHistoryToken = 0x100;
 constexpr std::size_t automaticHighlightLimit = 16 * 1024 * 1024;
 constexpr std::size_t longLineHighlightLimit = 256 * 1024;
 constexpr std::size_t sectionedLineThreshold = 1024 * 1024;
 constexpr std::size_t sectionedDocumentThreshold = 8 * 1024 * 1024;
 constexpr std::size_t sectionedLineCount = 100'000;
-constexpr Position sectionSize = 32 * 1024;
-constexpr Position sectionLineLookback = 2048;
+constexpr Position maxViewportRowBytes = 8192;
+constexpr std::uint64_t maxScrollRange = 1'000'000'000;
 constexpr Position searchBlock = 64 * 1024;
 constexpr int maxFindTextLength = 1024;
 constexpr Position languageSampleSize = 8192;
@@ -76,6 +78,18 @@ struct FindProgress {
     bool firstSlice = true;
     Position regexEnd = 0;
 };
+
+struct ViewportLine {
+    Position begin, end, local;
+    std::size_t number;
+    const char* eol;
+};
+
+std::uint64_t ScaleScroll(std::uint64_t position, std::uint64_t from, std::uint64_t to) {
+    if (position >= from)
+        return position ? to : 0;
+    return static_cast<std::uint64_t>(static_cast<long double>(position) * to / from + 0.5);
+}
 
 class UndoTransaction {
 public:
@@ -110,8 +124,8 @@ INT_PTR CALLBACK LineDialogProc(HWND dialog, UINT message, WPARAM wParam, LPARAM
         GetDlgItemTextW(dialog, 100, text, 32);
         const auto value = ParseByteOffset(text);
         if (!value || *value < (line.byteOffset ? 0u : 1u) || *value > line.last) {
-            const auto hint = line.byteOffset ? TrFormat(L"Enter an offset between 0 and 0x{:X}.", line.last) :
-                TrFormat(L"Enter a line number between 1 and {}.", line.last);
+            const auto hint = line.byteOffset ? TrFormat(L"Offset: 0–0x{:X}.", line.last) :
+                TrFormat(L"Line number: 1–{}.", line.last);
             MessageBoxW(dialog, hint.c_str(), L"FEditor", MB_OK | MB_ICONINFORMATION);
             return TRUE;
         }
@@ -152,6 +166,7 @@ public:
 private:
     HWND editor_ = nullptr;
     HWND storage_ = nullptr;
+    HWND verticalBar_ = nullptr, horizontalBar_ = nullptr;
     HWND status_ = nullptr;
     std::array<std::wstring, 4> statusText_{};
     HWND queryBox_ = nullptr;
@@ -210,8 +225,19 @@ private:
     std::size_t binaryMatchLength_ = 0;
     std::optional<std::uint64_t> binaryMatch_;
     Position sectionIndex_ = 0;
-    Position segmentStart_ = 0;
-    Position segmentEnd_ = 0;
+    std::shared_ptr<const TextViewportIndex> viewport_;
+    std::string_view viewportText_;
+    ViewportRows viewportRows_;
+    std::future<ViewportRows> viewportReflow_;
+    std::shared_ptr<const TextViewportIndex> reflowSource_;
+    std::vector<ViewportLine> displayed_;
+    std::uint64_t topRow_ = 0, leftColumn_ = 0;
+    int rowsOnScreen_ = 1, columnsOnScreen_ = 1;
+    int wheelY_ = 0, wheelX_ = 0;
+    bool paintingViewport_ = false;
+    bool viewportDirty_ = false;
+    std::optional<std::pair<Position, Position>> viewportSelection_;
+    std::pair<Position, Position> projectedSelection_{};
     HFONT uiFont_ = nullptr;
     int marginDigits_ = 0;
     UndoGrouping undoGrouping_;
@@ -284,11 +310,21 @@ private:
     void CountStep();
     void GoToLine();
     void ShowRange(Position start, Position end);
-    Position SectionBoundary(Position boundary) const;
-    void ShowSection(Position index, Position through = 0);
+    void ShowSection(Position index);
     void LeaveSectionedView();
     void PutReadOnlyPage(std::string_view bytes);
     std::uint64_t PageCount() const;
+    void ResizeViewport();
+    void UpdateViewport();
+    void RenderViewport();
+    void ScrollViewport(bool horizontal, int command);
+    void MoveViewport(bool horizontal, std::int64_t amount);
+    std::uint64_t ScrollLimit(bool horizontal) const;
+    Position SourcePosition(Position local) const;
+    Position LocalPosition(Position source) const;
+    std::uint64_t RowAtPosition(Position source) const;
+    void CaptureViewportSelection();
+    void CopyViewportSelection();
     HWND Owner() const { return GetParent(window); }
     const Path& FilePath() const { return document_.Current().path; }
     void JumpDocument(bool end);
@@ -325,21 +361,34 @@ LRESULT Editor::EditorInput(HWND control, UINT message, WPARAM wParam, LPARAM lP
     if (imeComposing_ || !editor_ || loading_.valid())
         return next();
 
-    if (storage_ && message == WM_MOUSEWHEEL && !(GET_KEYSTATE_WPARAM(wParam) & (MK_CONTROL | MK_SHIFT))) {
-        const auto delta = GET_WHEEL_DELTA_WPARAM(wParam);
-        const auto first = Sci(SCI_GETFIRSTVISIBLELINE);
-        const auto rows = Sci(SCI_VISIBLEFROMDOCLINE, Sci(SCI_GETLINECOUNT));
-        const auto screen = Sci(SCI_LINESONSCREEN);
-        if (delta >= WHEEL_DELTA && first == 0 && sectionIndex_ > 0) {
-            ShowSection(sectionIndex_ - 1);
-            Sci(SCI_SETSEL, Sci(SCI_GETLENGTH), Sci(SCI_GETLENGTH));
-            Sci(SCI_SETFIRSTVISIBLELINE, std::max<Position>(0,
-                Sci(SCI_VISIBLEFROMDOCLINE, Sci(SCI_GETLINECOUNT)) - screen));
+    if (viewport_) {
+        const bool ctrl = GetKeyState(VK_CONTROL) < 0;
+        const bool shift = GetKeyState(VK_SHIFT) < 0;
+        if (message == WM_COPY || message == SCI_COPY ||
+            (message == WM_KEYDOWN && ctrl && (wParam == 'C' || wParam == VK_INSERT))) {
+            CopyViewportSelection();
             return 0;
         }
-        if (delta <= -WHEEL_DELTA && first + screen >= rows &&
-            static_cast<std::uint64_t>(sectionIndex_ + 1) < PageCount()) {
-            ShowSection(sectionIndex_ + 1);
+        if ((message == WM_MOUSEWHEEL || message == WM_MOUSEHWHEEL) && !ctrl) {
+            const bool horizontal = message == WM_MOUSEHWHEEL || shift;
+            auto& wheel = horizontal ? wheelX_ : wheelY_;
+            wheel += GET_WHEEL_DELTA_WPARAM(wParam) * (message == WM_MOUSEHWHEEL ? 1 : -1);
+            UINT step = 3;
+            SystemParametersInfoW(horizontal ? SPI_GETWHEELSCROLLCHARS : SPI_GETWHEELSCROLLLINES, 0, &step, 0);
+            MoveViewport(horizontal, static_cast<std::int64_t>(wheel / WHEEL_DELTA) *
+                         (step == WHEEL_PAGESCROLL ? (horizontal ? columnsOnScreen_ : rowsOnScreen_) : step));
+            wheel %= WHEEL_DELTA;
+            return 0;
+        }
+        if (message == WM_KEYDOWN && !ctrl && !shift && (wParam == VK_PRIOR || wParam == VK_NEXT)) {
+            MoveViewport(false, wParam == VK_PRIOR ? -rowsOnScreen_ : rowsOnScreen_);
+            return 0;
+        }
+        if (message == WM_KEYDOWN && !ctrl && !shift &&
+            ((wParam == VK_UP && Sci(SCI_LINEFROMPOSITION, Sci(SCI_GETCURRENTPOS)) == 0 && topRow_) ||
+             (wParam == VK_DOWN && Sci(SCI_LINEFROMPOSITION, Sci(SCI_GETCURRENTPOS)) + 1 >=
+                                   static_cast<Position>(displayed_.size()) && topRow_ < ScrollLimit(false)))) {
+            MoveViewport(false, wParam == VK_UP ? -1 : 1);
             return 0;
         }
     }
@@ -460,6 +509,8 @@ bool Editor::CreateControls() {
                                reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), instance, nullptr);
     };
     editor_ = create(L"Scintilla", L"", WS_VISIBLE | WS_TABSTOP | WS_CLIPSIBLINGS, window);
+    verticalBar_ = create(L"SCROLLBAR", L"", SBS_VERT, window);
+    horizontalBar_ = create(L"SCROLLBAR", L"", SBS_HORZ, window);
     status_ = create(STATUSCLASSNAMEW, L"", WS_VISIBLE | SBARS_SIZEGRIP, window);
     // Parent the controls to the main window so their commands arrive at the editor.
     findLabel_ = create(L"STATIC", Tr(L"Find"), SS_CENTERIMAGE, window);
@@ -483,7 +534,7 @@ bool Editor::CreateControls() {
     closeButton_ = create(L"BUTTON", Tr(L"Close"), WS_TABSTOP, window, hideFind);
     replaceButton_ = create(L"BUTTON", Tr(L"Replace"), WS_TABSTOP, window, replaceOne);
     replaceAllButton_ = create(L"BUTTON", Tr(L"Replace All"), WS_TABSTOP, window, replaceAll);
-    if (!editor_ || !status_ || !queryBox_ || !findLabel_ || !caseBox_ ||
+    if (!editor_ || !verticalBar_ || !horizontalBar_ || !status_ || !queryBox_ || !findLabel_ || !caseBox_ ||
         !nextButton_ || !previousButton_ || !countButton_ || !closeButton_ ||
         !replacementLabel_ || !replacementBox_ || !replaceButton_ || !replaceAllButton_ ||
         !wholeWordBox_ || !modeLabel_ || !modeBox_ || !selectionBox_ || !escapesBox_ || !hexBox_ ||
@@ -555,7 +606,19 @@ void Editor::Layout() {
     const int extra = compactSearch ? 29 : 0;
     const int top = replaceVisible_ ? px(135 + extra) : findVisible_ ? px(85 + extra) : 0;
     const int bottom = area.bottom - (footer.bottom - footer.top);
-    MoveWindow(editor_, 0, top, area.right, std::max(0, bottom - top), TRUE);
+    const int verticalWidth = viewport_ ? GetSystemMetricsForDpi(SM_CXVSCROLL, dpi) : 0;
+    const int horizontalHeight = viewport_ && !settings_.wrap ? GetSystemMetricsForDpi(SM_CYHSCROLL, dpi) : 0;
+    const int editorWidth = std::max(0, static_cast<int>(area.right) - verticalWidth);
+    const int height = std::max(0, bottom - top - horizontalHeight);
+    MoveWindow(editor_, 0, top, editorWidth, height, TRUE);
+    ShowWindow(verticalBar_, viewport_ ? SW_SHOWNA : SW_HIDE);
+    ShowWindow(horizontalBar_, horizontalHeight ? SW_SHOWNA : SW_HIDE);
+    if (viewport_) {
+        MoveWindow(verticalBar_, editorWidth, top, verticalWidth, height, TRUE);
+        if (horizontalHeight)
+            MoveWindow(horizontalBar_, 0, top + height, editorWidth, horizontalHeight, TRUE);
+        ResizeViewport();
+    }
     if (findVisible_) {
         MoveWindow(findLabel_, px(12), px(8), px(32), px(26), TRUE);
         const int field = std::max(px(75), static_cast<int>(area.right) - px(435));
@@ -599,20 +662,22 @@ void Editor::UpdateTitle() {
 }
 
 void Editor::UpdateStatus() {
-    const auto position = segmentStart_ + Sci(SCI_GETCURRENTPOS);
+    const auto position = SourcePosition(Sci(SCI_GETCURRENTPOS));
     const auto line = Doc(SCI_LINEFROMPOSITION, position) + 1;
     const auto eol = Sci(SCI_GETEOLMODE);
     std::wstring location = Tr(L"Ln ") + std::to_wstring(line);
-    if (!storage_)
-        location += Tr(L", Col ") + std::to_wstring(Sci(SCI_GETCOLUMN, position) + 1);
+    if (!binarySize_) {
+        const auto column = viewport_ ? viewport_->ColumnAtByte(viewportText_, Doc(SCI_POSITIONFROMLINE, line - 1),
+            std::min(position, Doc(SCI_GETLINEENDPOSITION, line - 1))) : Sci(SCI_GETCOLUMN, position);
+        location += Tr(L", Col ") + std::to_wstring(column + 1);
+    }
     std::wstring detail;
     if (binarySize_) {
         location = TrFormat(L"Offset 0x{:X}", BinaryCaret());
         detail = Tr(L"Hexadecimal · Read-only · Page ") + std::to_wstring(sectionIndex_ + 1) +
                  L"/" + std::to_wstring(PageCount());
     } else if (storage_) {
-        detail = Tr(L"Read-only · Section ") + std::to_wstring(sectionIndex_ + 1) +
-                 L"/" + std::to_wstring(PageCount());
+        detail = Tr(L"Read-only");
     } else {
         detail = LanguageName(language_);
         if (languageOverride_)
@@ -642,8 +707,8 @@ void Editor::UpdateStatus() {
 }
 
 void Editor::UpdateMargin() {
-    const auto digits = !settings_.lineNumbers || storage_ || binarySize_ ? 0 :
-                        static_cast<int>(std::to_string(Sci(SCI_GETLINECOUNT)).size());
+    const auto digits = !settings_.lineNumbers || binarySize_ ? 0 :
+                        static_cast<int>(std::to_string(Doc(SCI_GETLINECOUNT)).size());
     if (digits == marginDigits_)
         return;
     marginDigits_ = digits;
@@ -689,8 +754,8 @@ void Editor::UpdateMenu() {
     const auto formatReady = FormatAvailable();
     enable(formatDocument, formatReady);
     enable(toggleSyntax, editable && language_ != Language::plain);
-    enable(previousSection, sectionIndex_ > 0);
-    enable(nextSection, static_cast<std::uint64_t>(sectionIndex_ + 1) < PageCount());
+    enable(previousSection, binarySize_ && sectionIndex_ > 0);
+    enable(nextSection, binarySize_ && static_cast<std::uint64_t>(sectionIndex_ + 1) < PageCount());
     CheckMenuItem(menu, toggleSyntax, MF_BYCOMMAND | (syntaxEnabled_ ? MF_CHECKED : MF_UNCHECKED));
 }
 
@@ -713,10 +778,17 @@ void Editor::ApplySettings(const EditorSettings& settings) {
         ApplySyntax(editor_, syntaxEnabled_ ? language_ : Language::plain);
         marginDigits_ = -1;
     }
-    Sci(SCI_SETWRAPMODE, settings_.wrap && !binarySize_ ? SC_WRAP_WORD : SC_WRAP_NONE);
-    Sci(SCI_SETVIEWEOL, settings_.showEol && !binarySize_);
+    Sci(SCI_SETWRAPMODE, settings_.wrap && !binarySize_ && !viewport_ ? SC_WRAP_WORD : SC_WRAP_NONE);
+    Sci(SCI_SETVIEWEOL, settings_.showEol && !binarySize_ && !viewport_);
     Sci(SCI_SETVIEWWS, settings_.showWhitespace && !binarySize_ ? SCWS_VISIBLEALWAYS : SCWS_INVISIBLE);
     UpdateMargin();
+    if (viewport_) {
+        Sci(SCI_STYLESETFONT, viewportEolStyle, reinterpret_cast<LPARAM>("Segoe UI Symbol"));
+        Sci(SCI_STYLESETSIZE, viewportEolStyle, settings_.fontSize);
+        Sci(SCI_STYLESETFORE, viewportEolStyle, Sci(SCI_STYLEGETFORE, STYLE_LINENUMBER));
+        viewportDirty_ = true;
+        Layout();
+    }
     QueueHighlight();
 }
 
@@ -846,7 +918,7 @@ Path Editor::ChoosePath(bool save, const Path& suggestion) {
     const auto selected = save ? GetSaveFileNameW(&dialog) : GetOpenFileNameW(&dialog);
     if (!selected) {
         if (CommDlgExtendedError())
-            Error(Tr(L"Windows could not show the file dialog."));
+            Error(Tr(L"Could not open the file dialog."));
         return {};
     }
     return Path(buffer.c_str());
@@ -870,7 +942,7 @@ void Editor::Open(DocumentPath file, OpenOptions options, bool discardConfirmed)
     if (file.path.empty() || loading_.valid())
         return;
     if (FileInOtherTab(file)) {
-        Error(Tr(L"The file is already open in another tab."));
+        Error(Tr(L"File already open."));
         return;
     }
     if (!discardConfirmed && !ConfirmDiscard())
@@ -881,9 +953,12 @@ void Editor::Open(DocumentPath file, OpenOptions options, bool discardConfirmed)
     const bool largePositions = !error && size >= std::numeric_limits<int>::max() / 2u;
     // For large inputs, let AddData allocate on the loader thread.
     const auto reserve = error || options.binary || size >= sectionedDocumentThreshold ? 0 : size;
-    Loader loader(reinterpret_cast<Scintilla::ILoader*>(Sci(
-        SCI_CREATELOADER, static_cast<WPARAM>(reserve),
-        largePositions ? SC_DOCUMENTOPTION_TEXT_LARGE : SC_DOCUMENTOPTION_DEFAULT)));
+    // Even UTF-16 ASCII decodes to at least half the input bytes, excluding its BOM.
+    constexpr auto unstyledThreshold = sectionedDocumentThreshold * 2 + 4;
+    const bool unstyled = !error && size >= unstyledThreshold;
+    const auto optionsMask = (largePositions ? SC_DOCUMENTOPTION_TEXT_LARGE : SC_DOCUMENTOPTION_DEFAULT) |
+        (unstyled ? SC_DOCUMENTOPTION_STYLES_NONE : 0);
+    Loader loader(reinterpret_cast<Scintilla::ILoader*>(Sci(SCI_CREATELOADER, reserve, optionsMask)));
     if (!loader) {
         Error(Tr(L"Could not allocate a document loader."));
         return;
@@ -891,7 +966,7 @@ void Editor::Open(DocumentPath file, OpenOptions options, bool discardConfirmed)
     stopLoading_ = std::stop_source{};
     try {
         loading_ = std::async(std::launch::async, LoadText, file.path, std::move(loader),
-                              options, stopLoading_.get_token());
+                              options, stopLoading_.get_token(), !options.binary, unstyled ? unstyledThreshold : 0);
     } catch (const std::exception&) {
         Error(Tr(L"Could not start the file loading thread."));
         return;
@@ -921,7 +996,7 @@ void Editor::FinishOpen() {
     if ((result.loader || result.binarySize) && FileInOtherTab({document_.PendingPath(), result.source})) {
         result.loader.reset();
         result.binarySize.reset();
-        result.error = Tr(L"The file is already open in another tab.");
+        result.error = Tr(L"File already open.");
     }
     if (!result.loader && !result.binarySize) {
         document_.OpenFailed();
@@ -962,7 +1037,7 @@ void Editor::FinishOpen() {
     recoveredSource_.clear();
     loadError_.clear();
     binarySize_ = result.binarySize;
-    sectionIndex_ = segmentStart_ = segmentEnd_ = 0;
+    sectionIndex_ = 0;
     automaticSyntax_ = result.longestLine < longLineHighlightLimit;
     syntaxOverride_.reset();
     extensionLanguage_ = DetectLanguage(FilePath());
@@ -981,17 +1056,33 @@ void Editor::FinishOpen() {
     }
     const auto doc = reinterpret_cast<LPARAM>(result.loader.release()->ConvertToDocument());
     if (sectioned) {
-        segmentStart_ = segmentEnd_ = sectionIndex_ = 0;
         Sci(SCI_SETDOCPOINTER, 0, 0);
         Doc(SCI_SETWRAPMODE, SC_WRAP_NONE);
     }
     Doc(SCI_SETDOCPOINTER, 0, doc);
     Doc(SCI_RELEASEDOCUMENT, 0, doc);
     Doc(SCI_SETCODEPAGE, SC_CP_UTF8);
+    if (sectioned) {
+        Doc(SCI_SETREADONLY, 1);
+        viewport_ = std::move(result.viewport);
+        viewportText_ = {reinterpret_cast<const char*>(Doc(SCI_GETCHARACTERPOINTER)), result.length};
+        viewportRows_ = ViewportRows(*viewport_, 0);
+        displayed_.clear();
+        viewportSelection_.reset();
+        topRow_ = leftColumn_ = 0;
+        Sci(SCI_SETTECHNOLOGY, SC_TECHNOLOGY_DEFAULT);
+        Sci(SCI_SETVSCROLLBAR, 0);
+        Sci(SCI_SETHSCROLLBAR, 0);
+        Sci(SCI_SETMARGINTYPEN, 0, SC_MARGIN_RTEXT);
+        Sci(SCI_MARGINSETSTYLEOFFSET, 0);
+        Sci(SCI_EOLANNOTATIONSETSTYLEOFFSET, 0);
+        Sci(SCI_EOLANNOTATIONSETVISIBLE, EOLANNOTATION_STANDARD);
+        viewportDirty_ = true;
+    }
     Sci(SCI_SETEOLMODE, result.eolMode);
     ConfigureDocument();
     if (sectioned)
-        ShowSection(0);
+        UpdateViewport();
     QueryChanged();
 }
 
@@ -1090,7 +1181,7 @@ void Editor::FinishFormat() {
     if (!original || (result.text.empty() && before.find_first_not_of(" \t\r\n") != std::string_view::npos)) {
         formatStatus_.clear();
         UpdateStatus();
-        Error(Tr(L"The formatter returned no text for this document."));
+        Error(Tr(L"Formatter returned no text."));
         return;
     }
     if (result.text.size() >= std::numeric_limits<int>::max()) {
@@ -1118,7 +1209,7 @@ void Editor::FinishFormat() {
         const auto saved = SaveText(destination.path, result.text, document_.TextEncoding(),
                                     document_.HasBom(), &destination.snapshot);
         if (saved.status != SaveStatus::saved) {
-            Error(saved.status == SaveStatus::conflict ? Tr(L"The destination changed on disk. Choose the file again.") :
+            Error(saved.status == SaveStatus::conflict ? Tr(L"Destination changed. Choose it again.") :
                                                         saved.error);
             return;
         }
@@ -1164,20 +1255,20 @@ int AskSaveConflict(HWND owner, const DocumentPath& destination, FileStatus stat
     };
     std::wstring details = destination.path.wstring() + L"\n\n";
     if (status == FileStatus::missing)
-        details += Tr(L"The file is no longer at this location. Overwrite will recreate it.");
+        details += Tr(L"File missing. Overwrite recreates it.");
     else if (status == FileStatus::unavailable)
-        details += Tr(L"The file's current version could not be verified. It may be locked or inaccessible.");
+        details += Tr(L"File version unavailable.");
     else
-        details += Tr(L"Another program or editor changed the file. Overwrite will replace the current disk contents.");
+        details += Tr(L"File changed on disk. Overwrite replaces it.");
     if (canReload)
-        details += Tr(L" Reloading replaces your edits if it succeeds.");
+        details += Tr(L" Reload discards edits.");
     TASKDIALOGCONFIG dialog{};
     dialog.cbSize = sizeof(dialog);
     dialog.hwndParent = owner;
     dialog.dwFlags = TDF_ALLOW_DIALOG_CANCELLATION | TDF_POSITION_RELATIVE_TO_WINDOW;
     dialog.pszWindowTitle = Tr(L"FEditor — Save Conflict");
     dialog.pszMainIcon = TD_WARNING_ICON;
-    dialog.pszMainInstruction = Tr(L"The document could not be saved safely.");
+    dialog.pszMainInstruction = Tr(L"Save conflict");
     dialog.pszContent = details.c_str();
     dialog.dwCommonButtons = TDCBF_CANCEL_BUTTON;
     dialog.nDefaultButton = IDCANCEL;
@@ -1208,7 +1299,7 @@ bool Editor::Save(bool as, std::optional<Encoding> conversion) {
     std::optional<FileSnapshot> confirmed;
     while (!destination.path.empty()) {
         if (FileInOtherTab(destination)) {
-            Error(Tr(L"The destination is already open in another tab. Choose a different file."));
+            Error(Tr(L"Destination already open."));
             return false;
         }
         const auto length = static_cast<std::size_t>(Sci(SCI_GETLENGTH));
@@ -1287,15 +1378,15 @@ void Editor::Close() {
 }
 
 std::wstring Editor::SelectedFindText() const {
-    const auto start = Sci(SCI_GETSELECTIONSTART);
-    const auto end = Sci(SCI_GETSELECTIONEND);
+    const auto start = SourcePosition(Sci(SCI_GETSELECTIONSTART));
+    const auto end = SourcePosition(Sci(SCI_GETSELECTIONEND));
     const auto length = end - start;
     if (length <= 0 || length > maxFindTextLength * 4)
         return {};
 
     char bytes[maxFindTextLength * 4 + 1]{};
     Sci_TextRangeFull range{{start, end}, bytes};
-    if (Sci(SCI_GETTEXTRANGEFULL, 0, reinterpret_cast<LPARAM>(&range)) != length)
+    if (Doc(SCI_GETTEXTRANGEFULL, 0, reinterpret_cast<LPARAM>(&range)) != length)
         return {};
     const std::string_view text(bytes, static_cast<std::size_t>(length));
     if (text.find('\0') != std::string_view::npos)
@@ -1337,8 +1428,14 @@ void Editor::ShowFind(bool show, bool useSelection, bool replacing) {
         StopReplace();
         stopBinarySearch_.request_stop();
         ClearSearchHighlight();
-        if (lastSearchSelection_ == std::pair<Position, Position>{Sci(SCI_GETSELECTIONSTART), Sci(SCI_GETSELECTIONEND)}) {
+        const auto selected = viewport_ ? viewportSelection_ :
+            std::optional(std::pair<Position, Position>{Sci(SCI_GETSELECTIONSTART), Sci(SCI_GETSELECTIONEND)});
+        if (lastSearchSelection_ && lastSearchSelection_ == selected) {
             const auto caret = Sci(SCI_GETCURRENTPOS);
+            if (viewport_) {
+                viewportSelection_ = {SourcePosition(caret), SourcePosition(caret)};
+                projectedSelection_ = {caret, caret};
+            }
             Sci(SCI_SETSEL, caret, caret);
         }
         lastSearchSelection_.reset();
@@ -1491,7 +1588,7 @@ void Editor::ReplaceMatches(bool all) {
                 emptyMatch_ = match + static_cast<Position>(output.size());
         }
     } catch (...) {
-        Error(Tr(L"Could not prepare the replacement. The document was unchanged."));
+        Error(Tr(L"Replacement failed. No changes made."));
     }
 }
 
@@ -1538,7 +1635,7 @@ void Editor::ReplaceStep() {
         }
     } catch (...) {
         StopReplace();
-        Error(Tr(L"Could not prepare the replacement. The document was unchanged."));
+        Error(Tr(L"Replacement failed. No changes made."));
     }
 }
 
@@ -1716,6 +1813,32 @@ void Editor::Highlight() {
     highlighted_ = false;
     if (query_.empty() || binarySize_)
         return;
+    if (viewport_) {
+        const auto deadline = Clock::now() + 8ms;
+        const auto offset = static_cast<Position>(query_.size()) * 4;
+        for (const auto& line : displayed_) {
+            if (line.begin == line.end)
+                continue;
+            auto from = std::max<Position>(0, line.begin - offset);
+            if (from)
+                from = Doc(SCI_POSITIONAFTER, from - 1);
+            const auto limit = std::min(line.end + offset, Doc(SCI_GETLENGTH));
+            while (from < line.end && Clock::now() < deadline) {
+                const auto match = Find(from, limit);
+                if (match < 0 || match >= line.end)
+                    break;
+                const auto end = Doc(SCI_GETTARGETEND);
+                const auto start = std::max(match, line.begin);
+                const auto finish = std::min(end, line.end);
+                if (start < finish) {
+                    Sci(SCI_INDICATORFILLRANGE, line.local + start - line.begin, finish - start);
+                    highlighted_ = true;
+                }
+                from = end;
+            }
+        }
+        return;
+    }
     RECT area{};
     GetClientRect(editor_, &area);
     const auto margin = static_cast<int>(Sci(SCI_GETMARGINWIDTHN, 0) + Sci(SCI_GETMARGINLEFT));
@@ -1801,7 +1924,9 @@ void Editor::NavigateMatch(bool forward) {
     StopCount();
     StopFind();
     const auto [lower, upper] = SearchRange();
-    auto start = std::clamp<Position>(segmentStart_ + Sci(forward ? SCI_GETSELECTIONEND : SCI_GETSELECTIONSTART),
+    const auto current = viewportSelection_ ? (forward ? viewportSelection_->second : viewportSelection_->first) :
+                         SourcePosition(Sci(forward ? SCI_GETSELECTIONEND : SCI_GETSELECTIONSTART));
+    auto start = std::clamp<Position>(current,
                                       lower, upper);
     if (emptyMatch_ == start)
         start = forward ? AfterMatch(start, start, upper) :
@@ -1853,7 +1978,8 @@ void Editor::FindStep() {
             searchStatus_ = search.wrapped ? Tr(L"Search wrapped") : L"";
             StopFind();
             ShowRange(match, matchEnd);
-            lastSearchSelection_ = {Sci(SCI_GETSELECTIONSTART), Sci(SCI_GETSELECTIONEND)};
+            lastSearchSelection_ = viewport_ ? std::pair{match, matchEnd} :
+                std::pair{Sci(SCI_GETSELECTIONSTART), Sci(SCI_GETSELECTIONEND)};
             UpdateStatus();
             QueueHighlight();
             return;
@@ -1900,7 +2026,7 @@ void Editor::GoToLine() {
     if (binarySize_ == 0)
         return;
     LineDialog line{binarySize_ ? BinaryCaret() : static_cast<std::uint64_t>(
-                        Doc(SCI_LINEFROMPOSITION, segmentStart_ + Sci(SCI_GETCURRENTPOS)) + 1),
+                        Doc(SCI_LINEFROMPOSITION, SourcePosition(Sci(SCI_GETCURRENTPOS))) + 1),
                     binarySize_ ? *binarySize_ - 1 : static_cast<std::uint64_t>(Doc(SCI_GETLINECOUNT)),
                     binarySize_.has_value()};
     if (DialogBoxParamW(instance, MAKEINTRESOURCEW(2), Owner(), LineDialogProc,
@@ -2001,30 +2127,27 @@ void Editor::FinishBinarySearch() {
 }
 
 void Editor::ShowRange(Position start, Position end) {
-    if (storage_ && (start < segmentStart_ || end > segmentEnd_)) {
-        const auto last = (Doc(SCI_GETLENGTH) - 1) / sectionSize;
-        auto index = std::min(start / sectionSize, last);
-        if (index < last && start >= SectionBoundary((index + 1) * sectionSize))
-            ++index;
-        ShowSection(index, end);
+    if (!viewport_) {
+        Sci(SCI_SETSEL, start, end);
+        Sci(SCI_SCROLLCARET);
+        return;
     }
-    Sci(SCI_SETSEL, start - segmentStart_, end - segmentStart_);
-    Sci(SCI_SCROLLCARET);
+    viewportSelection_ = {start, end};
+    const auto row = RowAtPosition(start);
+    if (row < topRow_ || row >= topRow_ + rowsOnScreen_)
+        topRow_ = std::min(row, ScrollLimit(false));
+    if (!settings_.wrap) {
+        const auto line = Doc(SCI_LINEFROMPOSITION, start);
+        const auto begin = Doc(SCI_POSITIONFROMLINE, line);
+        const auto column = viewport_->ColumnAtByte(viewportText_, begin, start);
+        if (column < leftColumn_ || column >= leftColumn_ + columnsOnScreen_)
+            leftColumn_ = std::min(column, ScrollLimit(true));
+    }
+    viewportDirty_ = true;
+    UpdateViewport();
 }
 
-Position Editor::SectionBoundary(Position boundary) const {
-    const auto length = Doc(SCI_GETLENGTH);
-    if (boundary <= 0 || boundary >= length)
-        return std::clamp<Position>(boundary, 0, length);
-    const auto lineStart = Doc(SCI_POSITIONFROMLINE, Doc(SCI_LINEFROMPOSITION, boundary));
-    if (boundary - lineStart <= sectionLineLookback)
-        return lineStart;
-    if (Doc(SCI_GETCHARAT, boundary) == '\n' && Doc(SCI_GETCHARAT, boundary - 1) == '\r')
-        return boundary + 1;
-    return Doc(SCI_POSITIONAFTER, boundary - 1);
-}
-
-void Editor::ShowSection(Position index, Position through) {
+void Editor::ShowSection(Position index) {
     if (index < 0 || static_cast<std::uint64_t>(index) >= PageCount())
         return;
     if (binarySize_) {
@@ -2047,22 +2170,15 @@ void Editor::ShowSection(Position index, Position through) {
         PutReadOnlyPage(text);
         return;
     }
-    sectionIndex_ = index;
-    segmentStart_ = SectionBoundary(index * sectionSize);
-    segmentEnd_ = std::max(through, SectionBoundary((index + 1) * sectionSize));
-    const auto span = segmentEnd_ - segmentStart_;
-    const auto bytes = reinterpret_cast<const char*>(Doc(SCI_GETRANGEPOINTER, segmentStart_, span));
-    PutReadOnlyPage(bytes ? std::string_view(bytes, span) : std::string_view{});
 }
 
 std::uint64_t Editor::PageCount() const {
-    if (binarySize_)
-        return *binarySize_ ? (*binarySize_ - 1) / binaryPageSize + 1 : 1;
-    return storage_ ? (Doc(SCI_GETLENGTH) - 1) / sectionSize + 1 : 0;
+    return binarySize_ ? (*binarySize_ ? (*binarySize_ - 1) / binaryPageSize + 1 : 1) : 0;
 }
 
 void Editor::PutReadOnlyPage(std::string_view bytes) {
-    SendMessageW(editor_, WM_SETREDRAW, FALSE, 0);
+    if (!paintingViewport_)
+        SendMessageW(editor_, WM_SETREDRAW, FALSE, 0);
     Sci(SCI_SETMODEVENTMASK, 0);
     Sci(SCI_SETREADONLY, 0);
     Sci(SCI_SETUNDOCOLLECTION, 0);
@@ -2074,20 +2190,252 @@ void Editor::PutReadOnlyPage(std::string_view bytes) {
     Sci(SCI_SETMODEVENTMASK, SC_MOD_INSERTTEXT | SC_MOD_DELETETEXT | SC_MOD_CONTAINER);
     Sci(SCI_SETSEL, 0, 0);
     Sci(SCI_SETXOFFSET, 0);
+    Sci(SCI_SETFIRSTVISIBLELINE, 0);
     Sci(SCI_SETSCROLLWIDTH, 1);
-    SendMessageW(editor_, WM_SETREDRAW, TRUE, 0);
+    if (!paintingViewport_)
+        SendMessageW(editor_, WM_SETREDRAW, TRUE, 0);
     InvalidateRect(editor_, nullptr, FALSE);
     highlighted_ = false;
-    UpdateMenu();
+    if (!paintingViewport_) {
+        UpdateMenu();
+        UpdateStatus();
+        QueueHighlight();
+    }
+}
+
+Position Editor::SourcePosition(Position local) const {
+    if (!viewport_ || displayed_.empty())
+        return local;
+    const auto row = std::upper_bound(displayed_.begin(), displayed_.end(), local,
+                                     [](Position p, const auto& line) { return p < line.local; });
+    const auto& line = row == displayed_.begin() ? *row : *(row - 1);
+    return line.begin + std::clamp<Position>(local - line.local, 0, line.end - line.begin);
+}
+
+Position Editor::LocalPosition(Position source) const {
+    if (displayed_.empty())
+        return 0;
+    const auto row = std::upper_bound(displayed_.begin(), displayed_.end(), source,
+                                     [](Position p, const auto& line) { return p < line.begin; });
+    const auto& line = row == displayed_.begin() ? *row : *(row - 1);
+    return line.local + std::clamp<Position>(source - line.begin, 0, line.end - line.begin);
+}
+
+std::uint64_t Editor::RowAtPosition(Position source) const {
+    const auto line = static_cast<std::size_t>(Doc(SCI_LINEFROMPOSITION, source));
+    const auto begin = Doc(SCI_POSITIONFROMLINE, line);
+    const auto column = viewport_->ColumnAtByte(viewportText_, begin, std::min(source, Doc(SCI_GETLINEENDPOSITION, line)));
+    return viewportRows_.Row(*viewport_, line, column);
+}
+
+void Editor::CaptureViewportSelection() {
+    const std::pair<Position, Position> local{Sci(SCI_GETSELECTIONSTART), Sci(SCI_GETSELECTIONEND)};
+    if (local != projectedSelection_) {
+        viewportSelection_ = {SourcePosition(local.first), SourcePosition(local.second)};
+        projectedSelection_ = local;
+    }
+}
+
+void Editor::CopyViewportSelection() {
+    CaptureViewportSelection();
+    if (viewportSelection_ && projectedSelection_.first != projectedSelection_.second)
+        Doc(SCI_COPYRANGE, viewportSelection_->first, viewportSelection_->second);
+}
+
+std::uint64_t Editor::ScrollLimit(bool horizontal) const {
+    if (!viewport_ || (horizontal && settings_.wrap))
+        return 0;
+    const auto total = horizontal ? viewport_->MaxWidth() + 1 : viewportRows_.Total();
+    const auto extent = static_cast<std::uint64_t>(horizontal ? columnsOnScreen_ : rowsOnScreen_);
+    return total > extent ? total - extent : 0;
+}
+
+void Editor::ResizeViewport() {
+    RECT area{};
+    GetClientRect(editor_, &area);
+    constexpr char ruler[] = "0000000000000000";
+    const auto textWidth = std::max<LRESULT>(1, Sci(SCI_TEXTWIDTH, STYLE_DEFAULT, reinterpret_cast<LPARAM>(ruler)));
+    const auto margin = Sci(SCI_GETMARGINLEFT) + Sci(SCI_GETMARGINRIGHT) + Sci(SCI_GETMARGINWIDTHN, 0);
+    const int columns = static_cast<int>(std::max<LRESULT>(1, (area.right - margin) * 16 / textWidth - 1));
+    const int rows = static_cast<int>(std::max<LRESULT>(1, area.bottom / std::max<LRESULT>(1, Sci(SCI_TEXTHEIGHT, 0))));
+    if (columns != columnsOnScreen_ || rows != rowsOnScreen_) {
+        columnsOnScreen_ = columns;
+        rowsOnScreen_ = rows;
+        viewportDirty_ = true;
+    }
+    if (viewportDirty_ || viewportRows_.WrapColumns() != (settings_.wrap ? columnsOnScreen_ : 0))
+        SetTimer(window, viewportTimer, 16, nullptr);
+}
+
+void Editor::UpdateViewport() {
+    if (!viewport_)
+        return;
+    const int wanted = settings_.wrap ? columnsOnScreen_ : 0;
+    const auto changeLayout = [&](ViewportRows layout) {
+        const auto limit = ScrollLimit(false);
+        const bool atBottom = limit && topRow_ == limit;
+        auto anchor = viewportRows_.Locate(*viewport_, topRow_);
+        if (!viewportRows_.WrapColumns())
+            anchor.column = leftColumn_;
+        if (!layout.WrapColumns())
+            leftColumn_ = anchor.column;
+        viewportRows_ = std::move(layout);
+        topRow_ = atBottom ? ScrollLimit(false) : viewportRows_.Row(*viewport_, anchor.line, anchor.column);
+        viewportDirty_ = true;
+    };
+    if (viewportReflow_.valid() && viewportReflow_.wait_for(0ms) == std::future_status::ready) {
+        auto layout = viewportReflow_.get();
+        if (reflowSource_ == viewport_ && layout.WrapColumns() == wanted)
+            changeLayout(std::move(layout));
+        reflowSource_.reset();
+    }
+    if (viewportRows_.WrapColumns() != wanted) {
+        if (!wanted) {
+            changeLayout(ViewportRows(*viewport_, 0));
+        } else if (!viewportReflow_.valid()) {
+            reflowSource_ = viewport_;
+            viewportReflow_ = std::async(std::launch::async,
+                [index = reflowSource_, wanted] { return ViewportRows(*index, wanted); });
+            SetTimer(window, viewportTimer, 16, nullptr);
+        }
+    }
+    if (viewportDirty_)
+        RenderViewport();
+    if (!viewportReflow_.valid())
+        KillTimer(window, viewportTimer);
+}
+
+void Editor::RenderViewport() {
+    viewportDirty_ = false;
+    topRow_ = std::min(topRow_, ScrollLimit(false));
+    if (!settings_.wrap)
+        leftColumn_ = std::min(leftColumn_, ScrollLimit(true));
+    else if (viewportRows_.WrapColumns())
+        leftColumn_ = 0;
+    std::string text;
+    text.reserve(static_cast<std::size_t>(rowsOnScreen_) * columnsOnScreen_);
+    displayed_.clear();
+    auto location = viewportRows_.Locate(*viewport_, topRow_);
+    const auto wrap = viewportRows_.WrapColumns();
+    const auto count = std::min<std::uint64_t>(rowsOnScreen_, viewportRows_.Total() - topRow_);
+    for (std::uint64_t i = 0; i < count; ++i) {
+        const auto line = location.line;
+        const auto lineBegin = Doc(SCI_POSITIONFROMLINE, line);
+        const auto lineEnd = Doc(SCI_GETLINEENDPOSITION, line);
+        const auto width = viewport_->Width(line);
+        const auto left = wrap ? location.column : leftColumn_;
+        const auto right = left + (wrap ? wrap : columnsOnScreen_ + 1);
+        const auto from = static_cast<Position>(viewport_->ByteAtColumn(viewportText_, line, lineBegin, lineEnd, left));
+        const auto end = static_cast<Position>(viewport_->ByteAtColumn(viewportText_, line, lineBegin, lineEnd, right));
+        auto to = end;
+        if (to - from > maxViewportRowBytes)
+            to = Doc(SCI_POSITIONBEFORE, from + maxViewportRowBytes);
+        if (i)
+            text.push_back('\n');
+        const char* eol = nullptr;
+        if (settings_.showEol && left <= width && to == lineEnd && to < static_cast<Position>(viewportText_.size())) {
+            const auto next = viewportText_.substr(to, 2);
+            eol = next.starts_with("\r\n") ? "↵" : next.starts_with('\r') ? "←" : "↓";
+        }
+        displayed_.push_back({from, to, static_cast<Position>(text.size()), location.column ? 0 : line + 1, eol});
+        text.append(viewportText_.substr(from, to - from));
+        if (wrap && right < width)
+            location.column = right;
+        else
+            location = {line + 1, 0};
+    }
+    paintingViewport_ = true;
+    PutReadOnlyPage(text);
+    for (std::size_t i = 0; i < displayed_.size(); ++i) {
+        const auto& line = displayed_[i];
+        if (line.eol) {
+            Sci(SCI_EOLANNOTATIONSETTEXT, i, reinterpret_cast<LPARAM>(line.eol));
+            Sci(SCI_EOLANNOTATIONSETSTYLE, i, viewportEolStyle);
+        }
+        if (settings_.lineNumbers && line.number) {
+            const auto number = std::to_string(line.number);
+            Sci(SCI_MARGINSETTEXT, i, reinterpret_cast<LPARAM>(number.c_str()));
+            Sci(SCI_MARGINSETSTYLE, i, STYLE_LINENUMBER);
+        }
+    }
+    projectedSelection_ = viewportSelection_ ?
+        std::pair{LocalPosition(viewportSelection_->first), LocalPosition(viewportSelection_->second)} :
+        std::pair<Position, Position>{};
+    Sci(SCI_SETSEL, projectedSelection_.first, projectedSelection_.second);
+    Sci(SCI_SETFIRSTVISIBLELINE, 0);
+    Sci(SCI_SETXOFFSET, 0);
+    paintingViewport_ = false;
     UpdateStatus();
     QueueHighlight();
+    const auto setBar = [&](HWND bar, bool horizontal, std::uint64_t extent, std::uint64_t value) {
+        const auto limit = ScrollLimit(horizontal);
+        const auto total = limit + extent;
+        const auto range = std::min(total, maxScrollRange);
+        const auto page = std::clamp<std::uint64_t>(ScaleScroll(extent, total, range), 1, range);
+        SCROLLINFO info{sizeof(info), SIF_RANGE | SIF_PAGE | SIF_POS | SIF_DISABLENOSCROLL};
+        info.nMax = static_cast<int>(range - 1);
+        info.nPage = static_cast<UINT>(page);
+        info.nPos = static_cast<int>(ScaleScroll(value, limit, range - page));
+        SetScrollInfo(bar, SB_CTL, &info, TRUE);
+    };
+    setBar(verticalBar_, false, rowsOnScreen_, topRow_);
+    if (!settings_.wrap)
+        setBar(horizontalBar_, true, columnsOnScreen_, leftColumn_);
+}
+
+void Editor::MoveViewport(bool horizontal, std::int64_t amount) {
+    if (!amount)
+        return;
+    auto& position = horizontal ? leftColumn_ : topRow_;
+    const auto next = static_cast<std::uint64_t>(
+        std::clamp<std::int64_t>(static_cast<std::int64_t>(position) + amount, 0, ScrollLimit(horizontal)));
+    if (position != next) {
+        if (!viewportDirty_)
+            SetTimer(window, viewportTimer, 16, nullptr);
+        position = next;
+        viewportDirty_ = true;
+    }
+}
+
+void Editor::ScrollViewport(bool horizontal, int command) {
+    const int extent = horizontal ? columnsOnScreen_ : rowsOnScreen_;
+    const auto current = horizontal ? leftColumn_ : topRow_;
+    const auto limit = ScrollLimit(horizontal);
+    switch (command) {
+    case SB_LINEUP: MoveViewport(horizontal, -1); break;
+    case SB_LINEDOWN: MoveViewport(horizontal, 1); break;
+    case SB_PAGEUP: MoveViewport(horizontal, -extent); break;
+    case SB_PAGEDOWN: MoveViewport(horizontal, extent); break;
+    case SB_TOP: MoveViewport(horizontal, -static_cast<std::int64_t>(current)); break;
+    case SB_BOTTOM: MoveViewport(horizontal, static_cast<std::int64_t>(limit - std::min(limit, current))); break;
+    case SB_THUMBTRACK:
+    case SB_THUMBPOSITION: {
+        SCROLLINFO info{sizeof(info), SIF_RANGE | SIF_PAGE | SIF_TRACKPOS};
+        if (GetScrollInfo(horizontal ? horizontalBar_ : verticalBar_, SB_CTL, &info)) {
+            const auto usable = info.nMax + 1 - static_cast<int>(info.nPage);
+            const auto wanted = ScaleScroll(std::clamp(info.nTrackPos, 0, usable), usable, limit);
+            MoveViewport(horizontal, static_cast<std::int64_t>(wanted) - static_cast<std::int64_t>(current));
+        }
+        break;
+    }
+    }
 }
 
 void Editor::LeaveSectionedView() {
     if (storage_) {
         DestroyWindow(storage_);
         storage_ = nullptr;
-        segmentStart_ = segmentEnd_ = sectionIndex_ = 0;
+        viewport_.reset();
+        viewportText_ = {};
+        displayed_.clear();
+        viewportSelection_.reset();
+        sectionIndex_ = 0;
+        Sci(SCI_SETTECHNOLOGY, SC_TECHNOLOGY_DIRECTWRITE);
+        Sci(SCI_SETVSCROLLBAR, 1);
+        Sci(SCI_SETHSCROLLBAR, 1);
+        Sci(SCI_SETMARGINTYPEN, 0, SC_MARGIN_NUMBER);
+        Sci(SCI_EOLANNOTATIONSETVISIBLE, EOLANNOTATION_HIDDEN);
+        Layout();
     }
 }
 
@@ -2162,8 +2510,14 @@ void Editor::CommandReceived(WORD command) {
     case findNext: NavigateMatch(true); break;
     case findPrevious: NavigateMatch(false); break;
     case goToLine: GoToLine(); break;
-    case previousSection: ShowSection(sectionIndex_ - 1); break;
-    case nextSection: ShowSection(sectionIndex_ + 1); break;
+    case previousSection:
+        if (viewport_) MoveViewport(false, -rowsOnScreen_);
+        else ShowSection(sectionIndex_ - 1);
+        break;
+    case nextSection:
+        if (viewport_) MoveViewport(false, rowsOnScreen_);
+        else ShowSection(sectionIndex_ + 1);
+        break;
     case documentStart: JumpDocument(false); break;
     case documentEnd: JumpDocument(true); break;
     case toggleSyntax:
@@ -2225,6 +2579,14 @@ LRESULT Editor::Dispatch(UINT message, WPARAM wParam, LPARAM lParam) {
         SetFocus(editor_);
         return 0;
     case WM_SIZE: Layout(); return 0;
+    case WM_VSCROLL:
+    case WM_HSCROLL:
+        if (viewport_ && (reinterpret_cast<HWND>(lParam) == verticalBar_ ||
+                          reinterpret_cast<HWND>(lParam) == horizontalBar_)) {
+            ScrollViewport(message == WM_HSCROLL, LOWORD(wParam));
+            return 0;
+        }
+        break;
     case WM_SYSCOLORCHANGE:
         if (editor_)
             ApplySyntax(editor_, syntaxEnabled_ ? language_ : Language::plain);
@@ -2245,7 +2607,18 @@ LRESULT Editor::Dispatch(UINT message, WPARAM wParam, LPARAM lParam) {
         if (notification.nmhdr.hwndFrom != editor_)
             break;
         switch (notification.nmhdr.code) {
+        case SCN_ZOOM:
+            if (viewport_) {
+                marginDigits_ = -1;
+                UpdateMargin();
+                ResizeViewport();
+            }
+            break;
         case SCN_UPDATEUI:
+            if (paintingViewport_)
+                break;
+            if (viewport_ && (notification.updated & SC_UPDATE_SELECTION))
+                CaptureViewportSelection();
             if (notification.updated & (SC_UPDATE_CONTENT | SC_UPDATE_SELECTION | SC_UPDATE_V_SCROLL |
                                         SC_UPDATE_H_SCROLL))
                 UpdateStatus();
@@ -2303,6 +2676,11 @@ LRESULT Editor::Dispatch(UINT message, WPARAM wParam, LPARAM lParam) {
             ReplaceStep();
         } else if (wParam == binarySearchTimer && binarySearch_.valid()) {
             FinishBinarySearch();
+        } else if (wParam == viewportTimer) {
+            if (viewport_)
+                UpdateViewport();
+            else
+                KillTimer(window, viewportTimer);
         }
         return 0;
     case WM_DROPFILES:

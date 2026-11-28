@@ -34,7 +34,7 @@ std::wstring Decode(std::string_view text, UINT codePage) {
     const auto length = static_cast<int>(text.size());
     const int count = MultiByteToWideChar(codePage, MB_ERR_INVALID_CHARS, text.data(), length, nullptr, 0);
     if (!count)
-        throw TextError{Tr(L"The file contains invalid bytes for the selected encoding.")};
+        throw TextError{Tr(L"Invalid bytes for the selected encoding.")};
     std::wstring wide(count, L'\0');
     MultiByteToWideChar(codePage, MB_ERR_INVALID_CHARS, text.data(), length, wide.data(), count);
     return wide;
@@ -50,7 +50,7 @@ std::string Encode(std::wstring_view text, UINT codePage) {
     const int count = WideCharToMultiByte(codePage, flags, text.data(), length,
                                           nullptr, 0, nullptr, unicode ? nullptr : &substituted);
     if (!count || substituted)
-        throw TextError{Tr(L"The document contains text that cannot be saved in the current encoding.")};
+        throw TextError{Tr(L"Some characters require another encoding.")};
     std::string bytes(count, '\0');
     WideCharToMultiByte(codePage, flags, text.data(), length, bytes.data(), count, nullptr, nullptr);
     return bytes;
@@ -114,11 +114,11 @@ std::string DecodeChunk(std::string_view bytes, Encoding encoding) {
     if (encoding == Encoding::utf8 || encoding == Encoding::utf8Bom) {
         if (!bytes.empty() && !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
                                                   bytes.data(), static_cast<int>(bytes.size()), nullptr, 0))
-            throw TextError{Tr(L"This file is not valid UTF-8. Choose an encoding under File > Reopen with Encoding, or open it as hexadecimal.")};
+            throw TextError{Tr(L"Invalid UTF-8. Reopen with another encoding or in hex.")};
         return std::string(bytes);
     }
     if (bytes.size() % 2)
-        throw TextError{Tr(L"The UTF-16 file ends in an incomplete code unit.")};
+        throw TextError{Tr(L"Incomplete UTF-16 at end of file.")};
     std::wstring text(bytes.size() / 2, L'\0');
     const bool bigEndian = encoding == Encoding::utf16BE;
     for (std::size_t i = 0; i < text.size(); ++i) {
@@ -181,7 +181,7 @@ struct TemporaryFile {
         DWORD written = 0;
         if (!WriteFile(handle, text.data(), static_cast<DWORD>(text.size()), &written, nullptr) ||
             written != text.size())
-            throw TextError{Tr(L"Could not write the temporary file. Check the available disk space.")};
+            throw TextError{Tr(L"Could not write the temporary file.")};
     }
 };
 }
@@ -208,7 +208,7 @@ const wchar_t* EncodingName(Encoding encoding) {
 }
 
 LoadResult LoadText(const std::filesystem::path& path, Loader loader,
-                    OpenOptions options, std::stop_token stop) {
+                    OpenOptions options, std::stop_token stop, bool indexViewport, std::uintmax_t minimumSize) {
     LoadResult result;
     try {
         const FileHandle input(CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE |
@@ -218,12 +218,16 @@ LoadResult LoadText(const std::filesystem::path& path, Loader loader,
         result.source = SnapshotFile(input.get());
         if (result.source.status != FileStatus::present)
             throw TextError{Tr(L"Could not read the file's version.")};
+        if (result.source.version.size < minimumSize)
+            throw TextError{Tr(L"File changed while opening. Reopen it.")};
         const auto verifySource = [&] {
             if (!result.source.Matches(SnapshotFile(path)))
-                throw TextError{Tr(L"The file changed on disk while it was being opened. Try reopening it.")};
+                throw TextError{Tr(L"File changed while opening. Reopen it.")};
         };
 
         LineInfo lines;
+        if (indexViewport)
+            result.viewport = std::make_shared<TextViewportIndex>();
         std::string buffer(chunkSize + 4, '\0');
         std::size_t carry = 0;
         bool first = true;
@@ -261,6 +265,8 @@ LoadResult LoadText(const std::filesystem::path& path, Loader loader,
             const auto complete = CompleteBytes(bytes, result.encoding, eof);
             const auto text = DecodeChunk(bytes.substr(0, complete), result.encoding);
             lines.Scan(text, result);
+            if (result.viewport)
+                result.viewport->Append(text);
             if (!text.empty() && loader->AddData(text.data(), text.size()) != SC_STATUS_OK)
                 throw TextError{Tr(L"Scintilla could not allocate memory for the file.")};
             result.length += text.size();
@@ -273,6 +279,8 @@ LoadResult LoadText(const std::filesystem::path& path, Loader loader,
         if (!lines.foundEol && lines.pendingCR)
             result.eolMode = SC_EOL_CR;
         result.longestLine = std::max(result.longestLine, lines.lineLength);
+        if (result.viewport)
+            result.viewport->Finish();
         result.loader = std::move(loader);
     } catch (const TextError& failure) {
         result.error = failure.message;
@@ -299,7 +307,7 @@ SaveResult SaveText(const std::filesystem::path& path, std::string_view text, En
         file.handle = CreateFileW(temporary.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
                                   FILE_ATTRIBUTE_NORMAL, nullptr);
         if (file.handle == INVALID_HANDLE_VALUE)
-            throw TextError{Tr(L"Could not create a temporary file in the destination folder.")};
+            throw TextError{Tr(L"Could not create a temporary file.")};
         file.path.swap(temporary);
         if (writeBom)
             file.Write(Bom(encoding));
@@ -336,7 +344,7 @@ SaveResult SaveText(const std::filesystem::path& path, std::string_view text, En
                                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
         if (saved.get() == INVALID_HANDLE_VALUE)
-            throw TextError{Tr(L"Could not verify the temporary file before replacing the destination.")};
+            throw TextError{Tr(L"Could not verify the temporary file.")};
         DWORD flags = MOVEFILE_WRITE_THROUGH;
         if (expected) {
             const auto current = SnapshotFile(path);
@@ -353,7 +361,7 @@ SaveResult SaveText(const std::filesystem::path& path, std::string_view text, En
                 if (!expected->Matches(current))
                     return {SaveStatus::conflict, current, {}};
             }
-            throw TextError{Tr(L"Could not replace the destination file. Check permissions and whether it is in use.")};
+            throw TextError{Tr(L"Could not replace the file.")};
         }
         file.path.clear();
         return {SaveStatus::saved, SnapshotFile(saved.get()), {}};

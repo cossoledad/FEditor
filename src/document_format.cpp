@@ -156,7 +156,7 @@ private:
         if (stop_.stop_requested())
             throw Cancelled{};
         if (depth > 512)
-            throw std::wstring(Tr(L"JSON exceeds the formatter's maximum nesting depth of 512."));
+            throw std::wstring(Tr(L"JSON nesting exceeds 512 levels."));
         SkipSpace();
         switch (Peek()) {
         case '{': Container(depth, true); break;
@@ -337,7 +337,7 @@ FormatResult RunFormatter(const Path& executable, const std::vector<std::wstring
     if (stop.stop_requested())
         throw Cancelled{};
     if (text.size() >= std::numeric_limits<int>::max())
-        return {{}, Tr(L"The document is too large for the external formatter.")};
+        return {{}, Tr(L"File too large for the formatter.")};
     const auto input = RedirectedStream();
     const auto output = RedirectedStream();
     const auto diagnostics = RedirectedStream();
@@ -396,7 +396,7 @@ FormatResult RunFormatter(const Path& executable, const std::vector<std::wstring
     if (!formatted.empty() &&
         !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, formatted.data(),
                              static_cast<int>(formatted.size()), nullptr, 0))
-        return {{}, Tr(L"The formatter returned invalid UTF-8.")};
+        return {{}, Tr(L"Formatter output is invalid UTF-8.")};
     return {std::move(formatted), {}};
 }
 
@@ -464,7 +464,7 @@ FormatResult FormatDocument(Language language, const Path& path, std::string tex
             arguments = {L"-filename", filename.wstring()};
             break;
         default:
-            return {{}, Tr(L"Formatting is unavailable for this file type.")};
+            return {{}, Tr(L"No formatter for this file type.")};
         }
         const auto executable = FormatterExecutable(tool);
         if (executable.empty())
