@@ -27,10 +27,11 @@ FEditor 是一个 Windows x64 多标签便携文本编辑器。普通源码和�
 - 以 **File → Open as Hexadecimal** 打开任意文件。自动模式下，若首个读取块含 NUL 且无 Unicode BOM，也会进入十六进制只读视图。用 `Ctrl+G` 按十进制或 `0x` 十六进制偏移跳转，或用 `Ctrl+Page Up` / `Ctrl+Page Down` 翻页。查找按 UTF-8 字节匹配，勾选 **Hex bytes** 可输入 `00 FF` 这类字节对。查找和计数覆盖整个文件。
 - 新文档首次保存默认使用 `Untitled.txt`。没有已知扩展名时，编辑器根据文档开头最多 8 KiB 的内容推测 C、C++、Python、Bash、JavaScript、JSON 或 XML，自动选择语法着色和可用的格式器。状态栏会标记推测出的语言。文档达到 16 MiB 或打开的文件有一行达到 256 KiB 时默认关闭语法着色，可从 View 菜单手动启用。
 - **View → Language** 可为当前标签手动选择语言，或恢复自动判断。语法高亮和格式化共用这个语言选项。
-- 查找和替换的 **Mode** 菜单可选择字面、通配符或行内正则。三种模式均可限定大小写和选区。字面模式还支持全词。
+- 查找和替换的 **Mode** 菜单可选择字面、通配符或正则。三种模式均可限定大小写和选区。字面模式还支持全词。
 - 通配符 `*` 匹配当前行内任意长度的文本，`?` 匹配一个字符，`[a-z]` 匹配范围内的一个字符，`[!0-9]` 匹配非数字字符。反斜杠可转义通配符。只有星号的查询匹配非空行。通配符模式的替换内容按字面插入。
-- 正则替换可用 `$1` 或 `\1` 引用第一个捕获组，用 `$&` 或 `\0` 引用整个匹配。支持 `\n`、`\r`、`\t` 转义。
-- 在编辑区选中单行文字后按 `Ctrl+F` 或 `Ctrl+H`，会将选区带入查找框。全部替换分批准备，可在写入编辑缓冲区前取消，应用后可一次撤销。
+- 正则可跨行匹配。`\R` 匹配 CRLF、LF 或 CR，`(?s)` 可让 `.` 匹配换行。`^` 和 `$` 匹配行首和行尾。替换时可用 `$1` 或 `\1` 引用捕获组，用 `$&` 或 `\0` 引用整个匹配。
+- 可直接粘贴多行文字，或用 `Ctrl+Enter` 在查找或替换框中插入换行。输入框里的实际换行采用当前文档的换行格式。字面模式勾选 **Escapes** 可用 `\r\n`、`\n`、`\r` 指定确切的换行，正则模式直接支持这些转义。
+- 选中文本后按 `Ctrl+F` 或 `Ctrl+H`，会带入选区内容。包含多种换行的选区会保留各行原有的换行类型。全部替换分批准备，应用前可取消，应用后可一次撤销。
 - 连续输入按词和停顿分组，移动光标会结束当前分组。换行、选区编辑、剪切粘贴、格式化和批量替换各自占一个撤销步骤。撤销和重做会恢复相应的选区和视图位置。
 - **File → Recent Files** 可打开最近用过的文件，**Restore Last Session** 会恢复上次正常退出时的文件标签和活动标签。编辑中的草稿约每 5 秒保存在本机 `%LOCALAPPDATA%\FEditor\Session`，每个窗口合计最多 64 MiB。异常退出后，下次启动可将草稿恢复到独立标签。
 - 文件中有一行达到 1 MiB 时，自动进入 32 KiB 分段的只读视图。查找和计数仍覆盖整个文件。
@@ -62,7 +63,7 @@ ctest --test-dir build/vs -C Release --output-on-failure
 cpack --config build/vs/CPackConfig.cmake -C Release -B build/dist
 ```
 
-首次配置时，CMake 下载固定版本的依赖并校验 SHA-256。离线构建时，将 `scintilla569.zip`、`lexilla555.zip` 和 `clang_format-23.1.5-py2.py3-none-win_amd64.whl` 放入同一目录，并传入 `-DFEDITOR_DEPENDENCY_ARCHIVES=C:/path/to/archives`。[Scintilla 下载页](https://www.scintilla.org/ScintillaDownload.html) · [Lexilla 下载页](https://www.scintilla.org/LexillaDownload.html) · [clang-format 分发包](https://pypi.org/project/clang-format/23.1.5/#files)
+首次配置时，CMake 下载固定版本的依赖并校验 SHA-256。离线构建时，将 `scintilla569.zip`、`lexilla555.zip`、`pcre2-10.49.zip` 和 `clang_format-23.1.5-py2.py3-none-win_amd64.whl` 放入同一目录，并传入 `-DFEDITOR_DEPENDENCY_ARCHIVES=C:/path/to/archives`。[Scintilla 下载页](https://www.scintilla.org/ScintillaDownload.html) · [Lexilla 下载页](https://www.scintilla.org/LexillaDownload.html) · [PCRE2 10.49](https://github.com/PCRE2Project/pcre2/releases/tag/pcre2-10.49) · [clang-format 分发包](https://pypi.org/project/clang-format/23.1.5/#files)
 
 FEditor 主程序静态链接 Scintilla、使用到的 Lexilla 词法器和 MSVC 运行库。解压 `build/dist/FEditor-0.4.0-win-x64.zip` 后运行 `FEditor.exe`，包内另附 clang-format、它使用的应用本地 CRT 文件及上游许可证。[Microsoft VC++ 分发说明](https://learn.microsoft.com/cpp/windows/redistributing-visual-cpp-files)
 

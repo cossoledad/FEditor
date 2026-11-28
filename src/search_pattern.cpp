@@ -79,7 +79,7 @@ std::optional<std::wstring> WildcardExpression(std::wstring_view input) {
 
 std::optional<std::wstring> PrepareSearchPattern(SearchMode mode, std::wstring_view input) {
     auto pattern = mode == SearchMode::wildcards ? WildcardExpression(input) : std::optional(std::wstring(input));
-    if (pattern && mode != SearchMode::literal && !pattern->empty()) {
+    if (pattern && mode == SearchMode::wildcards && !pattern->empty()) {
         try {
             const std::wregex validated(*pattern);
         } catch (const std::regex_error&) {
@@ -94,11 +94,62 @@ std::wstring QuoteSearchSelection(SearchMode mode, std::wstring_view input) {
                          mode == SearchMode::regex ? regexSpecial : std::wstring_view{};
     std::wstring quoted;
     for (const auto ch : input) {
+        if (mode == SearchMode::regex && (ch == L'\r' || ch == L'\n')) {
+            quoted += ch == L'\r' ? L"\\r" : L"\\n";
+            continue;
+        }
         if (special.find(ch) != special.npos)
             quoted += L'\\';
         quoted += ch;
     }
     return quoted;
+}
+
+std::wstring NormalizeSearchFieldBreaks(std::wstring_view input, std::wstring_view eol) {
+    std::wstring output;
+    while (!input.empty()) {
+        const auto ch = input.front();
+        input.remove_prefix(1);
+        if (ch == L'\r' || ch == L'\n') {
+            if (ch == L'\r' && input.starts_with(L'\n'))
+                input.remove_prefix(1);
+            output += eol;
+        } else {
+            output += ch;
+        }
+    }
+    return output;
+}
+
+std::wstring EscapeSearchText(std::wstring_view input) {
+    std::wstring output;
+    for (const auto ch : input) {
+        switch (ch) {
+        case L'\\': output += L"\\\\"; break;
+        case L'\r': output += L"\\r"; break;
+        case L'\n': output += L"\\n"; break;
+        case L'\t': output += L"\\t"; break;
+        default: output += ch;
+        }
+    }
+    return output;
+}
+
+std::wstring DecodeSearchEscapes(std::wstring_view input) {
+    std::wstring output;
+    for (std::size_t i = 0; i < input.size(); ++i) {
+        const auto ch = input[i];
+        if (ch == L'\\' && i + 1 < input.size()) {
+            switch (input[i + 1]) {
+            case L'\\': output += L'\\'; ++i; continue;
+            case L'r': output += L'\r'; ++i; continue;
+            case L'n': output += L'\n'; ++i; continue;
+            case L't': output += L'\t'; ++i; continue;
+            }
+        }
+        output += ch;
+    }
+    return output;
 }
 
 std::string ExpandRegexReplacement(std::string_view input,

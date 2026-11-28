@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(FEditor VERSION 0.4.0 LANGUAGES CXX RC)
+project(FEditor VERSION 0.4.0 LANGUAGES C CXX RC)
 
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "Windows" OR NOT MSVC OR
    NOT CMAKE_CXX_COMPILER_ARCHITECTURE_ID STREQUAL "x64")
@@ -27,7 +27,20 @@ FetchContent_Declare(scintilla
 FetchContent_Declare(lexilla
     URL "${dependency_url}/lexilla555.zip"
     URL_HASH SHA256=713ADA097B7DA0594638E2C5723D8DEA486653C23EC2E0C12631DF7E5B7F0991)
-FetchContent_MakeAvailable(scintilla lexilla)
+if(FEDITOR_DEPENDENCY_ARCHIVES)
+    set(pcre2_archive "${FEDITOR_DEPENDENCY_ARCHIVES}/pcre2-10.49.zip")
+else()
+    set(pcre2_archive "https://github.com/PCRE2Project/pcre2/releases/download/pcre2-10.49/pcre2-10.49.zip")
+endif()
+set(PCRE2_BUILD_PCRE2GREP OFF)
+set(PCRE2_BUILD_TESTS OFF)
+# Fetch the source separately so the upstream install rules stay out of the portable ZIP.
+FetchContent_Declare(pcre2
+    URL "${pcre2_archive}"
+    URL_HASH SHA256=40FA9173E167648FB872BEAAEAB667C8778EB37FABEEFFFA99A7753EDB1A9479
+    SOURCE_SUBDIR feditor-fetch-only)
+FetchContent_MakeAvailable(scintilla lexilla pcre2)
+add_subdirectory("${pcre2_SOURCE_DIR}" "${pcre2_BINARY_DIR}" EXCLUDE_FROM_ALL)
 
 file(GLOB scintilla_core CONFIGURE_DEPENDS "${scintilla_SOURCE_DIR}/src/*.cxx")
 set(scintilla_win32 HanjaDic ListBox PlatWin ScintillaWin SurfaceD2D SurfaceGDI)
@@ -48,12 +61,12 @@ target_include_directories(editor_lexers PUBLIC "${lexilla_SOURCE_DIR}/include"
 
 add_executable(FEditor WIN32 src/workspace.cpp src/editor.cpp src/editor_settings.cpp
     src/document_file.cpp src/file_version.cpp src/text_io.cpp src/binary_view.cpp src/session_store.cpp
-    src/language_detection.cpp src/syntax.cpp src/document_format.cpp src/search_pattern.cpp
+    src/language_detection.cpp src/syntax.cpp src/document_format.cpp src/search_pattern.cpp src/multiline_regex.cpp
     src/editor.rc src/editor.manifest assets/feditor.ico)
 set_source_files_properties(src/editor.rc PROPERTIES OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/assets/feditor.ico")
 target_include_directories(FEditor PRIVATE "${lexilla_SOURCE_DIR}/lexlib" assets)
 target_compile_options(FEditor PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/W4>)
-target_link_libraries(FEditor PRIVATE scintilla_win editor_lexers comdlg32 comctl32 shell32 uxtheme)
+target_link_libraries(FEditor PRIVATE scintilla_win editor_lexers pcre2-8-static comdlg32 comctl32 shell32 uxtheme)
 include(cmake/BundleClangFormat.cmake)
 
 include(CTest)
@@ -69,9 +82,10 @@ if(BUILD_TESTING)
     add_test(NAME binary_search_navigation COMMAND text_io_test --binary-navigation)
     add_test(NAME workspace_session_recovery COMMAND text_io_test --session-recovery)
 
-    add_executable(search_editing_test tests/search_editing_test.cpp src/search_pattern.cpp)
+    add_executable(search_editing_test tests/search_editing_test.cpp src/search_pattern.cpp src/multiline_regex.cpp)
     target_include_directories(search_editing_test PRIVATE src)
     target_compile_options(search_editing_test PRIVATE /W4)
+    target_link_libraries(search_editing_test PRIVATE pcre2-8-static)
     add_test(NAME search_patterns_and_undo_grouping COMMAND search_editing_test)
 
     add_executable(document_format_test tests/document_format_test.cpp src/document_format.cpp src/language_detection.cpp)
@@ -86,6 +100,7 @@ endif()
 install(TARGETS FEditor RUNTIME DESTINATION .)
 install(FILES "${scintilla_SOURCE_DIR}/License.txt" DESTINATION licenses RENAME Scintilla.txt)
 install(FILES "${lexilla_SOURCE_DIR}/License.txt" DESTINATION licenses RENAME Lexilla.txt)
+install(FILES "${pcre2_SOURCE_DIR}/LICENCE.md" DESTINATION licenses RENAME PCRE2.txt)
 
 set(CPACK_GENERATOR ZIP)
 set(CPACK_PACKAGE_FILE_NAME "${PROJECT_NAME}-${PROJECT_VERSION}-win-x64")

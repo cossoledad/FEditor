@@ -9,5 +9,8 @@ enum class SearchMode { literal, wildcards, regex };
 
 std::optional<std::wstring> PrepareSearchPattern(SearchMode mode, std::wstring_view input);
 std::wstring QuoteSearchSelection(SearchMode mode, std::wstring_view input);
+std::wstring NormalizeSearchFieldBreaks(std::wstring_view input, std::wstring_view eol);
+std::wstring EscapeSearchText(std::wstring_view input);
+std::wstring DecodeSearchEscapes(std::wstring_view input);
 std::string ExpandRegexReplacement(std::string_view input,
                                    const std::function<void(unsigned, std::string&)>& appendCapture);
