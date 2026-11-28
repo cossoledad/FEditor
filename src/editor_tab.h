@@ -15,6 +15,8 @@ enum Command : WORD {
     toggleWrap, toggleLineNumbers, toggleEol, toggleWhitespace, openHex,
     showReplace, replaceOne, replaceAll, replacementInput, closeTabButton,
     wholeWord, searchPatternMode, inSelection, hexQuery, restoreSession, searchEscapes,
+    printDocument, aboutApp, chooseEditorFont, shellRegister, shellUnregister,
+    uiSystem, uiEnglish, uiChinese, showSearchHistory, toggleReplacePane,
     firstOpenEncoding = 1100, firstReopenEncoding = 1120, firstSaveEncoding = 1140,
     eolCrLf = 1160, eolLf, eolCr, languageAuto = 1170, firstLanguage,
     firstRecentFile = 1200
@@ -36,6 +38,8 @@ inline constexpr UINT editorTabClosed = WM_APP + 2;
 inline constexpr UINT editorFileInUse = WM_APP + 4;
 inline constexpr UINT editorFileOpened = WM_APP + 5;
 inline constexpr UINT editorDraftChanged = WM_APP + 6;
+inline constexpr UINT editorRecordSearch = WM_APP + 7;
+inline constexpr UINT editorChooseSearch = WM_APP + 8;
 
 bool RegisterEditorTab(HINSTANCE instance);
 HWND CreateEditorTab(HWND parent, HINSTANCE instance, const EditorSettings& settings);
@@ -49,6 +53,7 @@ void SetEditorTabLanguage(HWND tab, std::optional<Language> language);
 void ApplyEditorTabSettings(HWND tab, const EditorSettings& settings);
 void ActivateEditorTab(HWND tab);
 void UpdateEditorHistoryMenu(HWND tab);
+void RelocalizeEditorTab(HWND tab);
 bool EditorTabIsEmpty(HWND tab);
 bool ConfirmEditorTabClose(HWND tab);
 bool NavigateEditorTab(HWND tab, const MSG& message);

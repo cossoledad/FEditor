@@ -10,7 +10,10 @@
 #include "Scintilla.h"
 #include "binary_view.h"
 #include "document_file.h"
+#include "editor_settings.h"
+#include "localization.h"
 #include "session_store.h"
+#include "shell_integration.h"
 #include "text_io.h"
 
 namespace {
@@ -243,6 +246,9 @@ void TestSessionRecovery() {
         const WorkspaceSession state{1, {{source, {Encoding::gb18030}, Language::cpp},
                                          {other, {{}, true}, {}}}};
         Check(running.WriteSession(state) && running.WriteRecent({other, source}), "Could not save session metadata.");
+        const std::vector<SearchHistoryEntry> history{{L"(中文)\r\n(🙂)", SearchMode::regex, true, false, false, false},
+                                                      {L"00 FF", SearchMode::literal, false, false, false, true}};
+        Check(running.WriteSearchHistory(history), "Could not save search history.");
         const std::string draft("x\0y", 3);
         Check(running.WriteDrafts({{source, Encoding::utf16BE, true, SC_EOL_LF, Language::cpp, draft},
                                   {{}, Encoding::utf8, false, SC_EOL_CR, {}, ""}}),
@@ -254,6 +260,7 @@ void TestSessionRecovery() {
               session.tabs[1].options.binary && concurrent.ReadRecent() == std::vector{other, source},
               "Session tab order, mode, recent files, or active tab failed to round-trip.");
         Check(concurrent.ReadRecoveries().empty(), "A live workspace was offered as a crash recovery.");
+        Check(concurrent.ReadSearchHistory() == history, "Shared search history lost text, mode or flags.");
         concurrent.Finish();
     }
     SessionStore reopened(directory);
@@ -271,6 +278,60 @@ void TestSessionRecovery() {
     reopened.Finish();
     Check(concurrent.ReadRecoveries().empty(), "A completed recovery was still offered.");
     concurrent.Finish();
+}
+
+void TestPortablePreferences() {
+    GUID id{};
+    wchar_t name[40]{};
+    Check(SUCCEEDED(CoCreateGuid(&id)) && StringFromGUID2(id, name, 40), "Could not name the test profile.");
+    const auto directory = std::filesystem::current_path() / (std::wstring(L"portable-test-") + name);
+    const auto registry = std::wstring(L"Software\\FEditorTest-") + name;
+    struct Cleanup {
+        std::filesystem::path directory;
+        std::wstring subkey;
+        HKEY key = nullptr;
+        ~Cleanup() {
+            if (key)
+                RegCloseKey(key);
+            RegDeleteTreeW(HKEY_CURRENT_USER, subkey.c_str());
+            std::error_code ignored;
+            std::filesystem::remove(directory / L"settings.ini", ignored);
+            std::filesystem::remove(directory, ignored);
+        }
+    } cleanup{directory, registry};
+    EditorSettings settings;
+    settings.wrap = false;
+    settings.tabsAtBottom = true;
+    settings.fontFace = L"测试字体";
+    settings.fontSize = 15;
+    settings.uiLanguage = UiLanguage::simplifiedChinese;
+    Check(SaveEditorSettings(directory, settings), "Could not write portable settings.");
+    const auto restored = ReadEditorSettings(directory);
+    Check(!restored.wrap && restored.tabsAtBottom && restored.fontFace == settings.fontFace &&
+          restored.fontSize == 15 && restored.uiLanguage == UiLanguage::simplifiedChinese,
+          "Portable settings lost font, language or view preferences.");
+    SetUiLanguage(restored.uiLanguage);
+    Check(std::wstring_view(Tr(L"Search canceled")) == L"已取消查找" &&
+          TrFormat(L"Save changes to {}?", L"日志.txt") == L"是否保存对“日志.txt”的修改？",
+          "Chinese lookup or formatted translations failed.");
+    SetUiLanguage(UiLanguage::english);
+    Check(std::wstring_view(Tr(L"Search canceled")) == L"Search canceled", "English fallback failed.");
+
+    Check(RegCreateKeyExW(HKEY_CURRENT_USER, registry.c_str(), 0, nullptr, 0, KEY_ALL_ACCESS,
+                         nullptr, &cleanup.key, nullptr) == ERROR_SUCCESS, "Could not create the isolated registry test key.");
+    const auto binary = directory / L"Folder with space" / L"FEditor.exe";
+    Check(SetExplorerMenu(false, {}, L"", cleanup.key) == ERROR_SUCCESS, "Removing an absent shell verb failed.");
+    Check(SetExplorerMenu(true, binary, L"用 FEditor 打开", cleanup.key) == ERROR_SUCCESS &&
+          SetExplorerMenu(true, binary, L"用 FEditor 打开", cleanup.key) == ERROR_SUCCESS &&
+          ExplorerMenuInstalled(cleanup.key), "Registering the same shell verb twice failed.");
+    wchar_t command[1024]{};
+    DWORD bytes = sizeof(command);
+    Check(RegGetValueW(cleanup.key, L"Software\\Classes\\*\\shell\\FEditor.Open\\command", nullptr,
+                       RRF_RT_REG_SZ, nullptr, command, &bytes) == ERROR_SUCCESS &&
+          command == (L"\"" + binary.wstring() + L"\" \"%1\""), "The Explorer command lost path quoting.");
+    Check(SetExplorerMenu(false, {}, L"", cleanup.key) == ERROR_SUCCESS &&
+          SetExplorerMenu(false, {}, L"", cleanup.key) == ERROR_SUCCESS && !ExplorerMenuInstalled(cleanup.key),
+          "Removing the shell verb twice did not leave an absent key.");
 }
 }
 
@@ -290,6 +351,10 @@ int main(int argc, char** argv) {
         }
         if (argc > 1 && std::string_view(argv[1]) == "--session-recovery") {
             TestSessionRecovery();
+            return 0;
+        }
+        if (argc > 1 && std::string_view(argv[1]) == "--portable-preferences") {
+            TestPortablePreferences();
             return 0;
         }
         constexpr std::size_t block = 256 * 1024;

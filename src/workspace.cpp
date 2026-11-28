@@ -17,6 +17,9 @@
 #include "Scintilla.h"
 #include "resource.h"
 #include "syntax.h"
+#include "localization.h"
+#include "portable.h"
+#include "shell_integration.h"
 
 namespace {
 using Path = std::filesystem::path;
@@ -26,11 +29,11 @@ constexpr UINT_PTR draftTimer = 1;
 
 void AddItems(HMENU menu, std::initializer_list<std::pair<UINT, const wchar_t*>> items) {
     for (const auto& [id, name] : items)
-        AppendMenuW(menu, id ? MF_STRING : MF_SEPARATOR, id, name);
+        AppendMenuW(menu, id ? MF_STRING : MF_SEPARATOR, id, name ? Tr(name) : nullptr);
 }
 
 void AddPopup(HMENU menu, HMENU child, const wchar_t* name) {
-    AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(child), name);
+    AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(child), Tr(name));
 }
 
 HMENU EncodingMenu(UINT first, std::span<const Encoding> encodings = openEncodings) {
@@ -43,53 +46,65 @@ HMENU EncodingMenu(UINT first, std::span<const Encoding> encodings = openEncodin
 HMENU WorkspaceMenu(HMENU& recent) {
     const auto menu = CreateMenu();
     const auto file = CreatePopupMenu();
-    AddItems(file, {{newFile, L"&New Tab\tCtrl+N"}, {openFile, L"&Open…\tCtrl+O"}});
+    AddItems(file, {{newFile, Tr(L"&New Tab\tCtrl+N")}, {openFile, Tr(L"&Open…\tCtrl+O")}});
     recent = CreatePopupMenu();
-    AddPopup(file, recent, L"Recent Files");
-    AddItems(file, {{restoreSession, L"Restore Last Session"}});
-    AddPopup(file, EncodingMenu(firstOpenEncoding), L"Open with &Encoding");
-    AddPopup(file, EncodingMenu(firstReopenEncoding), L"&Reopen with Encoding");
-    AddItems(file, {{openHex, L"Open as &Hexadecimal…"}, {0, nullptr},
-                    {saveFile, L"&Save\tCtrl+S"}, {saveFileAs, L"Save &As…\tCtrl+Shift+S"}});
-    AddPopup(file, EncodingMenu(firstSaveEncoding, saveEncodings), L"Save with Encoding");
-    AddItems(file, {{closeTab, L"&Close Tab\tCtrl+W"}, {0, nullptr}, {exitApp, L"E&xit"}});
-    AddPopup(menu, file, L"&File");
+    AddPopup(file, recent, Tr(L"Recent Files"));
+    AddItems(file, {{restoreSession, Tr(L"Restore Last Session")}});
+    AddPopup(file, EncodingMenu(firstOpenEncoding), Tr(L"Open with &Encoding"));
+    AddPopup(file, EncodingMenu(firstReopenEncoding), Tr(L"&Reopen with Encoding"));
+    AddItems(file, {{openHex, Tr(L"Open as &Hexadecimal…")}, {0, nullptr},
+                    {saveFile, Tr(L"&Save\tCtrl+S")}, {saveFileAs, Tr(L"Save &As…\tCtrl+Shift+S")}});
+    AddPopup(file, EncodingMenu(firstSaveEncoding, saveEncodings), Tr(L"Save with Encoding"));
+    AddItems(file, {{printDocument, Tr(L"&Print…\tCtrl+P")}, {0, nullptr}});
+    AddItems(file, {{closeTab, Tr(L"&Close Tab\tCtrl+W")}, {0, nullptr}, {exitApp, Tr(L"E&xit")}});
+    AddPopup(menu, file, Tr(L"&File"));
 
     const auto edit = CreatePopupMenu();
-    AddItems(edit, {{undo, L"&Undo\tCtrl+Z"}, {redo, L"&Redo\tCtrl+Y / Ctrl+Shift+Z"}, {0, nullptr},
-                    {cut, L"Cu&t\tCtrl+X"}, {copy, L"&Copy\tCtrl+C"},
-                    {paste, L"&Paste\tCtrl+V"}, {selectAll, L"Select &All\tCtrl+A"},
-                    {0, nullptr}, {formatDocument, L"&Format Document\tShift+Alt+F"}});
+    AddItems(edit, {{undo, Tr(L"&Undo\tCtrl+Z")}, {redo, Tr(L"&Redo\tCtrl+Y / Ctrl+Shift+Z")}, {0, nullptr},
+                    {cut, Tr(L"Cu&t\tCtrl+X")}, {copy, Tr(L"&Copy\tCtrl+C")},
+                    {paste, Tr(L"&Paste\tCtrl+V")}, {selectAll, Tr(L"Select &All\tCtrl+A")},
+                    {0, nullptr}, {formatDocument, Tr(L"&Format Document\tShift+Alt+F")}});
     const auto endings = CreatePopupMenu();
-    AddItems(endings, {{eolCrLf, L"Windows (CRLF)"}, {eolLf, L"Unix (LF)"}, {eolCr, L"Classic Mac (CR)"}});
-    AddPopup(edit, endings, L"Convert Line Endings");
-    AddPopup(menu, edit, L"&Edit");
+    AddItems(endings, {{eolCrLf, L"Windows (CRLF)"}, {eolLf, L"Unix (LF)"}, {eolCr, Tr(L"Classic Mac (CR)")}});
+    AddPopup(edit, endings, Tr(L"Convert Line Endings"));
+    AddPopup(menu, edit, Tr(L"&Edit"));
 
     const auto search = CreatePopupMenu();
-    AddItems(search, {{showFind, L"&Find…\tCtrl+F"}, {showReplace, L"&Replace…\tCtrl+H"},
-                      {findNext, L"Find &Next\tF3"},
-                      {findPrevious, L"Find &Previous\tShift+F3"}, {goToLine, L"&Go to Line / Byte Offset…\tCtrl+G"}});
-    AddPopup(menu, search, L"&Search");
+    AddItems(search, {{showFind, Tr(L"&Find…\tCtrl+F")}, {showReplace, Tr(L"&Replace…\tCtrl+H")},
+                      {findNext, Tr(L"Find &Next\tF3")},
+                      {findPrevious, Tr(L"Find &Previous\tShift+F3")}, {goToLine, Tr(L"&Go to Line / Byte Offset…\tCtrl+G")}});
+    AddPopup(menu, search, Tr(L"&Search"));
 
     const auto view = CreatePopupMenu();
-    AddItems(view, {{toggleWrap, L"&Wrap to Window"}, {toggleLineNumbers, L"&Line Numbers"},
-                    {toggleEol, L"Show Line &Endings"}, {toggleWhitespace, L"Show Spaces and &Tabs"},
-                    {toggleSyntax, L"&Syntax Highlighting"}, {0, nullptr},
-                    {previousSection, L"Previous File Section\tCtrl+Page Up"},
-                    {nextSection, L"Next File Section\tCtrl+Page Down"}});
+    AddItems(view, {{toggleWrap, Tr(L"&Wrap to Window")}, {toggleLineNumbers, Tr(L"&Line Numbers")},
+                    {toggleEol, Tr(L"Show Line &Endings")}, {toggleWhitespace, Tr(L"Show Spaces and &Tabs")},
+                    {toggleSyntax, Tr(L"&Syntax Highlighting")}, {0, nullptr},
+                    {previousSection, Tr(L"Previous File Section\tCtrl+Page Up")},
+                    {nextSection, Tr(L"Next File Section\tCtrl+Page Down")}});
     const auto languages = CreatePopupMenu();
-    AppendMenuW(languages, MF_STRING, languageAuto, L"Automatic");
+    AppendMenuW(languages, MF_STRING, languageAuto, Tr(L"Automatic"));
     for (std::size_t i = 0; i < std::size(editorLanguages); ++i)
         AppendMenuW(languages, MF_STRING, firstLanguage + i, LanguageName(editorLanguages[i]));
-    AddPopup(view, languages, L"&Language");
-    AddPopup(menu, view, L"&View");
+    AddPopup(view, languages, Tr(L"&Language"));
+    AddPopup(menu, view, Tr(L"&View"));
 
     const auto tabs = CreatePopupMenu();
-    AddItems(tabs, {{newFile, L"&New Tab\tCtrl+N"}, {closeTab, L"&Close Tab\tCtrl+W"},
-                    {nextTab, L"Next Tab\tCtrl+Tab"}, {previousTab, L"Previous Tab\tCtrl+Shift+Tab"},
-                    {moveTabLeft, L"Move Tab Left"}, {moveTabRight, L"Move Tab Right"}, {0, nullptr},
-                    {tabsTop, L"Tabs at Top"}, {tabsBottom, L"Tabs at Bottom"}});
-    AddPopup(menu, tabs, L"&Tabs");
+    AddItems(tabs, {{newFile, Tr(L"&New Tab\tCtrl+N")}, {closeTab, Tr(L"&Close Tab\tCtrl+W")},
+                    {nextTab, Tr(L"Next Tab\tCtrl+Tab")}, {previousTab, Tr(L"Previous Tab\tCtrl+Shift+Tab")},
+                    {moveTabLeft, Tr(L"Move Tab Left")}, {moveTabRight, Tr(L"Move Tab Right")}, {0, nullptr},
+                    {tabsTop, Tr(L"Tabs at Top")}, {tabsBottom, Tr(L"Tabs at Bottom")}});
+    AddPopup(menu, tabs, Tr(L"&Tabs"));
+    const auto preferences = CreatePopupMenu();
+    AddItems(preferences, {{chooseEditorFont, Tr(L"Editor &Font…")}, {0, nullptr},
+                           {shellRegister, Tr(L"Add Explorer Context Menu")},
+                           {shellUnregister, Tr(L"Remove Explorer Context Menu")}, {0, nullptr}});
+    const auto uiLanguages = CreatePopupMenu();
+    AddItems(uiLanguages, {{uiSystem, Tr(L"System Default")}, {uiEnglish, L"English"}, {uiChinese, L"简体中文"}});
+    AddPopup(preferences, uiLanguages, Tr(L"Interface &Language"));
+    AddPopup(menu, preferences, Tr(L"Se&ttings"));
+    const auto help = CreatePopupMenu();
+    AddItems(help, {{aboutApp, Tr(L"&About FEditor…")}});
+    AddPopup(menu, help, Tr(L"&Help"));
     return menu;
 }
 
@@ -98,13 +113,14 @@ std::vector<Path> ChooseFiles(HWND owner) {
     OPENFILENAMEW dialog{};
     dialog.lStructSize = sizeof(dialog);
     dialog.hwndOwner = owner;
-    dialog.lpstrFilter = L"All files\0*.*\0";
+    const auto filter = std::wstring(Tr(L"All files")) + L'\0' + L"*.*" + L'\0';
+    dialog.lpstrFilter = filter.c_str();
     dialog.lpstrFile = selected.data();
     dialog.nMaxFile = static_cast<DWORD>(selected.size());
-    dialog.Flags = OFN_EXPLORER | OFN_NOCHANGEDIR | OFN_FILEMUSTEXIST | OFN_ALLOWMULTISELECT;
+    dialog.Flags = OFN_EXPLORER | OFN_NOCHANGEDIR | OFN_FILEMUSTEXIST | OFN_ALLOWMULTISELECT | OFN_DONTADDTORECENT;
     if (!GetOpenFileNameW(&dialog)) {
         if (CommDlgExtendedError())
-            MessageBoxW(owner, L"Windows could not show the file dialog.", L"FEditor", MB_OK | MB_ICONERROR);
+            MessageBoxW(owner, Tr(L"Windows could not show the file dialog."), L"FEditor", MB_OK | MB_ICONERROR);
         return {};
     }
     const Path first(selected.data());
@@ -210,6 +226,7 @@ void DrawTabButton(const DRAWITEMSTRUCT& item) {
 
 class Workspace {
 public:
+    Workspace() { SetUiLanguage(settings_.uiLanguage); }
     HINSTANCE instance = nullptr;
     HWND window = nullptr;
     HWND Active() const { return active_; }
@@ -225,9 +242,11 @@ private:
     HWND active_ = nullptr;
     std::vector<HWND> tabs_;
     std::unordered_map<HWND, HWND> closeButtons_;
-    EditorSettings settings_ = ReadEditorSettings();
-    SessionStore session_{DefaultSessionDirectory()};
+    Path dataDirectory_ = PortableDataDirectory();
+    EditorSettings settings_ = ReadEditorSettings(dataDirectory_);
+    SessionStore session_{dataDirectory_.empty() ? Path{} : dataDirectory_ / L"Session"};
     std::vector<Path> recent_ = session_.ReadRecent();
+    std::vector<SearchHistoryEntry> searchHistory_ = session_.ReadSearchHistory();
     HMENU recentMenu_ = nullptr;
     bool draftsDirty_ = false;
     bool shuttingDown_ = false;
@@ -247,6 +266,11 @@ private:
     void Drop(HDROP drop);
     void ShowTabMenu();
     void Close();
+    void PersistSettings();
+    void ChooseEditorFont();
+    void SetLanguagePreference(UiLanguage language);
+    void RememberSearch(const SearchHistoryEntry& entry);
+    bool PickSearch(HWND button, SearchHistoryEntry& entry);
     HWND FindOpenTab(const DocumentPath& file) const;
     void Remember(const Path& path);
     void FillRecentMenu();
@@ -256,10 +280,10 @@ private:
 };
 
 bool Workspace::Create() {
-    tabBar_ = CreateWindowW(WC_TABCONTROLW, L"Documents", WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN |
+    tabBar_ = CreateWindowW(WC_TABCONTROLW, Tr(L"Documents"), WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN |
                             WS_CLIPSIBLINGS | TCS_HOTTRACK,
                             0, 0, 0, 0, window, nullptr, instance, nullptr);
-    addButton_ = CreateTabButton(window, instance, newFile, L"New Tab (+)");
+    addButton_ = CreateTabButton(window, instance, newFile, Tr(L"New Tab (+)"));
     if (!tabBar_ || !addButton_ || !SetWindowSubclass(tabBar_, TabBarProc, 1, 0))
         return false;
     DragAcceptFiles(window, TRUE);
@@ -273,15 +297,15 @@ HWND Workspace::AddTab() {
     const auto tab = CreateEditorTab(window, instance, settings_);
     if (!tab)
         return nullptr;
-    const auto close = CreateTabButton(tabBar_, instance, closeTabButton, L"Close Tab");
+    const auto close = CreateTabButton(tabBar_, instance, closeTabButton, Tr(L"Close Tab"));
     if (!close) {
         DestroyWindow(tab);
         return nullptr;
     }
     TCITEMW item{};
     item.mask = TCIF_TEXT;
-    wchar_t untitled[] = L"Untitled";
-    item.pszText = untitled;
+    std::wstring untitled = Tr(L"Untitled");
+    item.pszText = untitled.data();
     if (TabCtrl_InsertItem(tabBar_, static_cast<int>(tabs_.size()), &item) < 0) {
         DestroyWindow(close);
         DestroyWindow(tab);
@@ -416,8 +440,7 @@ void Workspace::LayoutTabButtons() {
 
 void Workspace::UpdateDpi() {
     const auto dpi = GetDpiForWindow(window);
-    const auto font = CreateFontW(-MulDiv(9, dpi, 72), 0, 0, 0, FW_NORMAL,
-                                  FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, 0, 0, L"Segoe UI");
+    const auto font = CreateInterfaceFont(window);
     if (font) {
         SendMessageW(tabBar_, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
         if (font_)
@@ -437,7 +460,7 @@ void Workspace::UpdateTab(HWND tab) {
     std::wstring caption(static_cast<std::size_t>(GetWindowTextLengthW(tab)) + 1, L'\0');
     caption.resize(GetWindowTextW(tab, caption.data(), static_cast<int>(caption.size())));
     if (caption.empty())
-        caption = L"Untitled";
+        caption = Tr(L"Untitled");
     auto tabCaption = caption;
     if (const auto dc = GetDC(tabBar_)) {
         const auto oldFont = font_ ? SelectObject(dc, font_) : nullptr;
@@ -463,7 +486,7 @@ void Workspace::UpdateTab(HWND tab) {
     item.mask = TCIF_TEXT;
     item.pszText = tabCaption.data();
     TabCtrl_SetItem(tabBar_, static_cast<int>(it - tabs_.begin()), &item);
-    SetWindowTextW(closeButtons_.at(tab), (L"Close " + caption).c_str());
+    SetWindowTextW(closeButtons_.at(tab), (Tr(L"Close ") + caption).c_str());
     if (IsWindowVisible(tabBar_))
         LayoutTabButtons();
     if (tab == active_)
@@ -481,6 +504,8 @@ void Workspace::UpdateMenu() {
     check(toggleLineNumbers, settings_.lineNumbers);
     check(toggleEol, settings_.showEol);
     check(toggleWhitespace, settings_.showWhitespace);
+    check(shellRegister, ExplorerMenuInstalled());
+    CheckMenuRadioItem(menu, uiSystem, uiChinese, uiSystem + static_cast<UINT>(settings_.uiLanguage), MF_BYCOMMAND);
     const auto current = std::ranges::find(tabs_, active_);
     EnableMenuItem(menu, moveTabLeft, MF_BYCOMMAND | (current != tabs_.begin() ? MF_ENABLED : MF_GRAYED));
     EnableMenuItem(menu, moveTabRight, MF_BYCOMMAND |
@@ -513,6 +538,30 @@ void Workspace::CommandReceived(WORD command) {
     }
     bool preferences = false;
     switch (command) {
+    case chooseEditorFont: ChooseEditorFont(); return;
+    case uiSystem:
+    case uiEnglish:
+    case uiChinese: SetLanguagePreference(static_cast<UiLanguage>(command - uiSystem)); return;
+    case shellRegister:
+    case shellUnregister: {
+        const auto status = SetExplorerMenu(command == shellRegister, ExecutablePath(), Tr(L"Open with FEditor"));
+        if (status == ERROR_SUCCESS) {
+            UpdateMenu();
+            MessageBoxW(window, command == shellRegister ? Tr(L"Explorer context menu is registered.") :
+                Tr(L"Explorer context menu is removed."), L"FEditor", MB_OK | MB_ICONINFORMATION);
+        } else {
+            const auto message = TrFormat(L"Could not update the Explorer context menu (Windows error {}).", status);
+            MessageBoxW(window, message.c_str(), L"FEditor", MB_OK | MB_ICONERROR);
+        }
+        return;
+    }
+    case aboutApp: {
+        const auto text = TrFormat(L"FEditor {}\n\nA portable Windows text editor for source code and logs.\n"
+                                  L"Supports tabs, search and replace, syntax highlighting, formatting and printing.\n\n"
+                                  L"Project: github.com/cossoledad/FEditor", ToWide(FEDITOR_VERSION));
+        MessageBoxW(window, text.c_str(), Tr(L"About FEditor"), MB_OK | MB_ICONINFORMATION);
+        return;
+    }
     case newFile: AddTab(); return;
     case closeTab: if (active_) SendMessageW(active_, WM_CLOSE, 0, 0); return;
     case nextTab: CycleTab(false); return;
@@ -529,7 +578,7 @@ void Workspace::CommandReceived(WORD command) {
     case toggleWhitespace: settings_.showWhitespace = !settings_.showWhitespace; preferences = true; break;
     }
     if (preferences) {
-        SaveEditorSettings(settings_);
+        PersistSettings();
         for (const auto tab : tabs_)
             ApplyEditorTabSettings(tab, settings_);
         UpdateMenu();
@@ -545,6 +594,93 @@ void Workspace::CommandReceived(WORD command) {
     } else if (active_) {
         SendMessageW(active_, WM_COMMAND, command, 0);
     }
+}
+
+void Workspace::PersistSettings() {
+    if (!SaveEditorSettings(dataDirectory_, settings_))
+        MessageBoxW(window, Tr(L"Could not save settings beside FEditor.exe. Choose a writable folder for the portable app."),
+                    L"FEditor", MB_OK | MB_ICONWARNING);
+}
+
+void Workspace::ChooseEditorFont() {
+    LOGFONTW font{};
+    font.lfHeight = -MulDiv(settings_.fontSize, GetDpiForWindow(window), 72);
+    lstrcpynW(font.lfFaceName, settings_.fontFace.c_str(), LF_FACESIZE);
+    CHOOSEFONTW dialog{sizeof(dialog)};
+    dialog.hwndOwner = window;
+    dialog.lpLogFont = &font;
+    dialog.Flags = CF_SCREENFONTS | CF_FIXEDPITCHONLY | CF_INITTOLOGFONTSTRUCT | CF_LIMITSIZE;
+    dialog.nSizeMin = 6;
+    dialog.nSizeMax = 72;
+    if (!ChooseFontW(&dialog))
+        return;
+    settings_.fontFace = font.lfFaceName;
+    settings_.fontSize = (dialog.iPointSize + 5) / 10;
+    PersistSettings();
+    for (const auto tab : tabs_)
+        ApplyEditorTabSettings(tab, settings_);
+}
+
+void Workspace::SetLanguagePreference(UiLanguage language) {
+    if (language == settings_.uiLanguage)
+        return;
+    settings_.uiLanguage = language;
+    SetUiLanguage(language);
+    const auto old = GetMenu(window);
+    SetMenu(window, BuildMenu());
+    DestroyMenu(old);
+    FillRecentMenu();
+    SetWindowTextW(addButton_, Tr(L"New Tab (+)"));
+    SetWindowTextW(tabBar_, Tr(L"Documents"));
+    for (const auto tab : tabs_)
+        RelocalizeEditorTab(tab);
+    UpdateMenu();
+    if (active_)
+        UpdateTab(active_);
+    DrawMenuBar(window);
+    Layout();
+    PersistSettings();
+}
+
+void Workspace::RememberSearch(const SearchHistoryEntry& entry) {
+    if (auto persisted = session_.ReadSearchHistory(); !persisted.empty())
+        searchHistory_ = std::move(persisted);
+    if (entry.text.empty() || (!searchHistory_.empty() && searchHistory_.front() == entry))
+        return;
+    std::erase(searchHistory_, entry);
+    searchHistory_.insert(searchHistory_.begin(), entry);
+    if (searchHistory_.size() > searchHistoryLimit)
+        searchHistory_.resize(searchHistoryLimit);
+    session_.WriteSearchHistory(searchHistory_);
+}
+
+bool Workspace::PickSearch(HWND button, SearchHistoryEntry& entry) {
+    if (auto persisted = session_.ReadSearchHistory(); !persisted.empty())
+        searchHistory_ = std::move(persisted);
+    const auto menu = CreatePopupMenu();
+    if (searchHistory_.empty())
+        AppendMenuW(menu, MF_STRING | MF_GRAYED, 1, Tr(L"No search history"));
+    for (std::size_t i = 0; i < searchHistory_.size(); ++i) {
+        auto label = searchHistory_[i].text;
+        std::ranges::replace_if(label, [](wchar_t ch) { return ch == L'\r' || ch == L'\n' || ch == L'\t'; }, L' ');
+        if (label.size() > 75)
+            label = label.substr(0, 75) + L"…";
+        std::wstring escaped;
+        for (const auto ch : label) {
+            escaped += ch;
+            if (ch == L'&')
+                escaped += ch;
+        }
+        AppendMenuW(menu, MF_STRING, i + 1, escaped.c_str());
+    }
+    RECT anchor{};
+    GetWindowRect(button, &anchor);
+    const auto choice = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY, anchor.left, anchor.bottom, 0, window, nullptr);
+    DestroyMenu(menu);
+    if (!choice || choice > searchHistory_.size())
+        return false;
+    entry = searchHistory_[choice - 1];
+    return true;
 }
 
 void Workspace::Drop(HDROP drop) {
@@ -570,10 +706,10 @@ void Workspace::ShowTabMenu() {
     ScreenToClient(tabBar_, &hit.pt);
     const auto index = TabCtrl_HitTest(tabBar_, &hit);
     const auto menu = CreatePopupMenu();
-    AddItems(menu, {{newFile, L"New Tab"}});
+    AddItems(menu, {{newFile, Tr(L"New Tab")}});
     if (index >= 0) {
         Activate(tabs_[index]);
-        AddItems(menu, {{closeTab, L"Close Tab"}, {moveTabLeft, L"Move Tab Left"}, {moveTabRight, L"Move Tab Right"}});
+        AddItems(menu, {{closeTab, Tr(L"Close Tab")}, {moveTabLeft, Tr(L"Move Tab Left")}, {moveTabRight, Tr(L"Move Tab Right")}});
         EnableMenuItem(menu, moveTabLeft, MF_BYCOMMAND | (index > 0 ? MF_ENABLED : MF_GRAYED));
         EnableMenuItem(menu, moveTabRight, MF_BYCOMMAND |
                        (static_cast<std::size_t>(index + 1) < tabs_.size() ? MF_ENABLED : MF_GRAYED));
@@ -602,7 +738,7 @@ void Workspace::FillRecentMenu() {
     while (GetMenuItemCount(recentMenu_) > 0)
         DeleteMenu(recentMenu_, 0, MF_BYPOSITION);
     if (recent_.empty()) {
-        AppendMenuW(recentMenu_, MF_STRING | MF_GRAYED, firstRecentFile, L"No recent files");
+        AppendMenuW(recentMenu_, MF_STRING | MF_GRAYED, firstRecentFile, Tr(L"No recent files"));
         return;
     }
     for (std::size_t i = 0; i < recent_.size(); ++i) {
@@ -669,7 +805,7 @@ void Workspace::RestoreSession() {
     if (selected)
         Activate(selected);
     if (!opened)
-        MessageBoxW(window, L"No files from the last session are available.", L"FEditor", MB_OK | MB_ICONINFORMATION);
+        MessageBoxW(window, Tr(L"No files from the last session are available."), L"FEditor", MB_OK | MB_ICONINFORMATION);
 }
 
 bool Workspace::WriteDrafts() {
@@ -699,8 +835,8 @@ void Workspace::RecoverDrafts() {
     auto recoveries = session_.ReadRecoveries();
     if (recoveries.empty())
         return;
-    if (MessageBoxW(window, L"Restore unsaved drafts from a previous FEditor session as separate tabs?",
-                    L"FEditor — Draft Recovery", MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES)
+    if (MessageBoxW(window, Tr(L"Restore unsaved drafts from a previous FEditor session as separate tabs?"),
+                    Tr(L"FEditor — Draft Recovery"), MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES)
         return;
     draftsDirty_ = true;
     std::vector<SessionStore::Recovery*> restored;
@@ -775,6 +911,9 @@ LRESULT Workspace::Dispatch(UINT message, WPARAM wParam, LPARAM lParam) {
     case WM_DROPFILES: Drop(reinterpret_cast<HDROP>(wParam)); return 0;
     case editorTabChanged: UpdateTab(reinterpret_cast<HWND>(wParam)); return 0;
     case editorDraftChanged: draftsDirty_ = true; return 0;
+    case editorRecordSearch: RememberSearch(*reinterpret_cast<const SearchHistoryEntry*>(lParam)); return 0;
+    case editorChooseSearch:
+        return PickSearch(reinterpret_cast<HWND>(wParam), *reinterpret_cast<SearchHistoryEntry*>(lParam));
     case editorFileOpened:
         Remember(EditorTabSession(reinterpret_cast<HWND>(wParam)).path);
         draftsDirty_ = true;
@@ -858,6 +997,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
         {FVIRTKEY | FCONTROL, 'O', openFile}, {FVIRTKEY | FCONTROL, 'W', closeTab},
         {FVIRTKEY | FCONTROL, VK_TAB, nextTab}, {FVIRTKEY | FCONTROL | FSHIFT, VK_TAB, previousTab},
         {FVIRTKEY | FCONTROL, 'S', saveFile}, {FVIRTKEY | FCONTROL | FSHIFT, 'S', saveFileAs},
+        {FVIRTKEY | FCONTROL, 'P', printDocument},
         {FVIRTKEY | FCONTROL, 'F', showFind}, {FVIRTKEY | FCONTROL, 'H', showReplace},
         {FVIRTKEY | FCONTROL, 'G', goToLine},
         {FVIRTKEY | FALT | FSHIFT, 'F', formatDocument},

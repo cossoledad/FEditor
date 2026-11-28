@@ -4,13 +4,14 @@
 
 FEditor 是一个 Windows x64 多标签便携文本编辑器。普通源码和日志可编辑，文件读取和解码在后台分块进行。
 
-顶部使用 Windows 原生菜单，底部状态栏显示文件类型、光标位置、编码和换行格式。查找栏按需打开，可用 `F6` 在编辑区和查找栏之间切换焦点。
+顶部使用 Windows 原生菜单，底部状态栏显示文件类型、光标位置、编码和换行格式。界面默认跟随 Windows 语言，支持简体中文和英文，可从 **设置 → 界面语言** 即时切换。菜单和控件采用系统字体，编辑区默认使用 Consolas 11 磅，可从 **设置 → 编辑器字体** 更改。
 
 | 操作 | 快捷键 |
 | --- | --- |
 | 新建标签、打开 | `Ctrl+N` 或 `Ctrl+T`、`Ctrl+O`，也可拖放多个文件 |
 | 关闭、切换标签 | `Ctrl+W`、`Ctrl+Tab`、`Ctrl+Shift+Tab` |
 | 保存、另存为 | `Ctrl+S`、`Ctrl+Shift+S` |
+| 打印 | `Ctrl+P` |
 | 撤销、重做 | `Ctrl+Z`、`Ctrl+Y` 或 `Ctrl+Shift+Z` |
 | 格式化文档 | `Shift+Alt+F` |
 | 查找、下一处、上一处 | `Ctrl+F`、`F3`、`Shift+F3` |
@@ -31,9 +32,12 @@ FEditor 是一个 Windows x64 多标签便携文本编辑器。普通源码和�
 - 通配符 `*` 匹配当前行内任意长度的文本，`?` 匹配一个字符，`[a-z]` 匹配范围内的一个字符，`[!0-9]` 匹配非数字字符。反斜杠可转义通配符。只有星号的查询匹配非空行。通配符模式的替换内容按字面插入。
 - 正则可跨行匹配。`\R` 匹配 CRLF、LF 或 CR，`(?s)` 可让 `.` 匹配换行。`^` 和 `$` 匹配行首和行尾。替换时可用 `$1` 或 `\1` 引用捕获组，用 `$&` 或 `\0` 引用整个匹配。
 - 可直接粘贴多行文字，或用 `Ctrl+Enter` 在查找或替换框中插入换行。输入框里的实际换行采用当前文档的换行格式。字面模式勾选 **Escapes** 可用 `\r\n`、`\n`、`\r` 指定确切的换行，正则模式直接支持这些转义。
-- 选中文本后按 `Ctrl+F` 或 `Ctrl+H`，会带入选区内容。包含多种换行的选区会保留各行原有的换行类型。全部替换分批准备，应用前可取消，应用后可一次撤销。
+- 选中文本后按 `Ctrl+F` 或 `Ctrl+H`，会带入选区内容。包含多种换行的选区会保留各行原有的换行类型。查找栏中的 **替换…** 会保留当前查询并展开替换框。**历史** 在所有标签共享，恢复查找文本和模式。关闭查找栏会清除查找高亮。全部替换分批准备，应用前可取消，应用后可一次撤销。
 - 连续输入按词和停顿分组，移动光标会结束当前分组。换行、选区编辑、剪切粘贴、格式化和批量替换各自占一个撤销步骤。撤销和重做会恢复相应的选区和视图位置。
-- **File → Recent Files** 可打开最近用过的文件，**Restore Last Session** 会恢复上次正常退出时的文件标签和活动标签。编辑中的草稿约每 5 秒保存在本机 `%LOCALAPPDATA%\FEditor\Session`，每个窗口合计最多 64 MiB。异常退出后，下次启动可将草稿恢复到独立标签。
+- **文件 → 最近文件** 可打开最近用过的文件，**恢复上次会话** 会恢复上次正常退出时的文件标签和活动标签。编辑中的草稿约每 5 秒保存在本机，每个窗口合计最多 64 MiB。异常退出后，下次启动可将草稿恢复到独立标签。
+- **文件 → 打印** 使用 Windows 打印对话框，支持打印文本、选区，或十六进制视图的当前页。也可选择 Microsoft Print to PDF。
+- 字体、界面语言、显示偏好、查找历史、最近文件、会话和草稿都保存在 `FEditor.exe` 同目录的 `FEditorData` 中。请将便携版解压到可写目录。
+- **设置** 提供添加和移除资源管理器右键菜单命令。它只修改当前用户的右键菜单，重复操作安全。Windows 11 中可从 **显示更多选项** 找到 **用 FEditor 打开**。移动便携版后，再执行一次添加可更新路径。
 - 文件中有一行达到 1 MiB 时，自动进入 32 KiB 分段的只读视图。查找和计数仍覆盖整个文件。
 
 ## 格式化
@@ -65,7 +69,7 @@ cpack --config build/vs/CPackConfig.cmake -C Release -B build/dist
 
 首次配置时，CMake 下载固定版本的依赖并校验 SHA-256。离线构建时，将 `scintilla569.zip`、`lexilla555.zip`、`pcre2-10.49.zip` 和 `clang_format-23.1.5-py2.py3-none-win_amd64.whl` 放入同一目录，并传入 `-DFEDITOR_DEPENDENCY_ARCHIVES=C:/path/to/archives`。[Scintilla 下载页](https://www.scintilla.org/ScintillaDownload.html) · [Lexilla 下载页](https://www.scintilla.org/LexillaDownload.html) · [PCRE2 10.49](https://github.com/PCRE2Project/pcre2/releases/tag/pcre2-10.49) · [clang-format 分发包](https://pypi.org/project/clang-format/23.1.5/#files)
 
-FEditor 主程序静态链接 Scintilla、使用到的 Lexilla 词法器和 MSVC 运行库。解压 `build/dist/FEditor-0.4.0-win-x64.zip` 后运行 `FEditor.exe`，包内另附 clang-format、它使用的应用本地 CRT 文件及上游许可证。[Microsoft VC++ 分发说明](https://learn.microsoft.com/cpp/windows/redistributing-visual-cpp-files)
+FEditor 主程序静态链接 Scintilla、使用到的 Lexilla 词法器和 MSVC 运行库。解压 `build/dist/FEditor-0.5.0-win-x64.zip` 后运行 `FEditor.exe`，包内另附 clang-format、它使用的应用本地 CRT 文件及上游许可证。[Microsoft VC++ 分发说明](https://learn.microsoft.com/cpp/windows/redistributing-visual-cpp-files)
 
 ## 代码分层
 
@@ -73,6 +77,7 @@ FEditor 主程序静态链接 Scintilla、使用到的 Lexilla 词法器和 MSVC
 - `editor.cpp` 管理单标签的 Scintilla 文档、查找、状态和异步操作。
 - `document_file.cpp` 管理文件身份、磁盘版本和当前文档的编码等状态。`file_version.cpp` 负责从 Windows 文件句柄读取版本信息。
 - `session_store.cpp` 管理最近文件、窗口会话和可恢复草稿。
+- `localization.cpp` 按界面语言选择翻译表，字符串以英文为查找键，缺失的翻译回退到英文。新增语言时可添加对应的翻译表并在界面语言菜单中注册。
 - `text_io.cpp`、`binary_view.cpp` 和 `document_format.cpp` 分别处理文本编码、十六进制分页和格式化。偏好由 `editor_settings.cpp` 读写，工具打包由 `cmake/BundleClangFormat.cmake` 管理。
 
 ## CI 与发布

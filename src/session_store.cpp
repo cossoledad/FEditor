@@ -1,7 +1,6 @@
 #include "session_store.h"
 
 #include <objbase.h>
-#include <shlobj.h>
 
 #include <algorithm>
 #include <fstream>
@@ -109,25 +108,6 @@ std::vector<RecoveryDraft> ParseDrafts(const std::string& bytes) {
 }
 }
 
-std::filesystem::path DefaultSessionDirectory() {
-    const auto required = GetEnvironmentVariableW(L"LOCALAPPDATA", nullptr, 0);
-    if (required > 1 && required <= 32768) {
-        std::wstring local(required, L'\0');
-        const auto length = GetEnvironmentVariableW(L"LOCALAPPDATA", local.data(), required);
-        if (length && length < required) {
-            local.resize(length);
-            const Path root(local);
-            if (root.is_absolute())
-                return root / L"FEditor" / L"Session";
-        }
-    }
-    wchar_t* folder = nullptr;
-    if (FAILED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &folder)))
-        return {};
-    const std::unique_ptr<wchar_t, decltype(&CoTaskMemFree)> release(folder, CoTaskMemFree);
-    return Path(folder) / L"FEditor" / L"Session";
-}
-
 SessionStore::SessionStore(Path directory) : directory_(std::move(directory)) {
     if (directory_.empty())
         return;
@@ -219,6 +199,46 @@ bool SessionStore::WriteRecent(const std::vector<Path>& paths) const {
         for (const auto& path : paths)
             PutPath(bytes, path);
         return WriteContents(directory_ / L"recent.bin", bytes);
+    } catch (...) {
+        return false;
+    }
+}
+
+std::vector<SearchHistoryEntry> SessionStore::ReadSearchHistory() const {
+    if (directory_.empty())
+        return {};
+    try {
+        const auto bytes = ReadContents(directory_ / L"search.bin");
+        Reader input(bytes, "FEF1");
+        const auto count = input.Number(searchHistoryLimit);
+        std::vector<SearchHistoryEntry> history;
+        for (std::size_t i = 0; i < count; ++i) {
+            auto text = ToWide(input.Text());
+            auto mode = static_cast<SearchMode>(input.Number(static_cast<unsigned>(SearchMode::regex)));
+            const auto flags = input.Number(15);
+            if (!text.empty() && text.size() <= 1024)
+                history.push_back({std::move(text), mode, (flags & 1) != 0, (flags & 2) != 0,
+                                   (flags & 4) != 0, (flags & 8) != 0});
+        }
+        return history;
+    } catch (...) {
+        return {};
+    }
+}
+
+bool SessionStore::WriteSearchHistory(const std::vector<SearchHistoryEntry>& entries) const {
+    if (directory_.empty() || entries.size() > searchHistoryLimit)
+        return false;
+    try {
+        std::string bytes = "FEF1";
+        PutNumber(bytes, entries.size());
+        for (const auto& entry : entries) {
+            PutText(bytes, ToUtf8(entry.text));
+            PutNumber(bytes, static_cast<unsigned>(entry.mode));
+            PutNumber(bytes, (entry.matchCase ? 1 : 0) | (entry.wholeWord ? 2 : 0) | (entry.escapes ? 4 : 0) |
+                             (entry.hexBytes ? 8 : 0));
+        }
+        return WriteContents(directory_ / L"search.bin", bytes);
     } catch (...) {
         return false;
     }

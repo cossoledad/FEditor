@@ -1,11 +1,15 @@
 #include "editor_settings.h"
 
 #include <windows.h>
+#include <array>
+#include <format>
+
+#include "text_io.h"
 
 namespace {
-constexpr wchar_t settingsKey[] = L"Software\\FEditor";
+constexpr wchar_t section[] = L"Editor";
 struct Setting {
-    const wchar_t* name;
+    const wchar_t* key;
     bool EditorSettings::*value;
 };
 constexpr Setting settingsList[]{
@@ -15,26 +19,42 @@ constexpr Setting settingsList[]{
 };
 }
 
-EditorSettings ReadEditorSettings() {
+EditorSettings ReadEditorSettings(const std::filesystem::path& directory) {
     EditorSettings settings;
-    for (const auto& setting : settingsList) {
-        DWORD value = 0, size = sizeof(value);
-        if (RegGetValueW(HKEY_CURRENT_USER, settingsKey, setting.name, RRF_RT_REG_DWORD,
-                         nullptr, &value, &size) == ERROR_SUCCESS)
-            settings.*setting.value = value != 0;
-    }
+    if (directory.empty())
+        return settings;
+    const auto path = directory / L"settings.ini";
+    for (const auto& setting : settingsList)
+        settings.*setting.value = GetPrivateProfileIntW(section, setting.key, settings.*setting.value, path.c_str()) != 0;
+    const auto lang = GetPrivateProfileIntW(section, L"Language", 0, path.c_str());
+    if (lang <= static_cast<UINT>(UiLanguage::simplifiedChinese))
+        settings.uiLanguage = static_cast<UiLanguage>(lang);
+    const auto size = GetPrivateProfileIntW(section, L"FontSize", settings.fontSize, path.c_str());
+    if (size >= 6 && size <= 72)
+        settings.fontSize = static_cast<int>(size);
+    std::array<wchar_t, LF_FACESIZE> face{};
+    if (GetPrivateProfileStringW(section, L"FontFace", settings.fontFace.c_str(), face.data(),
+                                 static_cast<DWORD>(face.size()), path.c_str()))
+        settings.fontFace = face.data();
     return settings;
 }
 
-void SaveEditorSettings(const EditorSettings& settings) {
-    HKEY key = nullptr;
-    if (RegCreateKeyExW(HKEY_CURRENT_USER, settingsKey, 0, nullptr, 0, KEY_SET_VALUE,
-                        nullptr, &key, nullptr) != ERROR_SUCCESS)
-        return;
-    for (const auto& setting : settingsList) {
-        const DWORD value = settings.*setting.value;
-        RegSetValueExW(key, setting.name, 0, REG_DWORD,
-                       reinterpret_cast<const BYTE*>(&value), sizeof(value));
+bool SaveEditorSettings(const std::filesystem::path& directory, const EditorSettings& settings) {
+    if (directory.empty())
+        return false;
+    std::error_code error;
+    std::filesystem::create_directories(directory, error);
+    if (error)
+        return false;
+    try {
+        std::wstring contents = L"[Editor]\r\n";
+        for (const auto& setting : settingsList)
+            contents += std::format(L"{}={}\r\n", setting.key, settings.*setting.value ? 1 : 0);
+        contents += std::format(L"Language={}\r\nFontFace={}\r\nFontSize={}\r\n",
+                                static_cast<unsigned>(settings.uiLanguage), settings.fontFace, settings.fontSize);
+        return SaveText(directory / L"settings.ini", ToUtf8(contents), Encoding::utf16LE, true).status ==
+            SaveStatus::saved;
+    } catch (...) {
+        return false;
     }
-    RegCloseKey(key);
 }

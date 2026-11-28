@@ -1,6 +1,7 @@
 #pragma once
 
 #include "language_detection.h"
+#include "search_pattern.h"
 #include "text_io.h"
 
 #include <vector>
@@ -28,7 +29,17 @@ struct RecoveryDraft {
 inline constexpr std::size_t recentFileLimit = 12;
 inline constexpr std::size_t maxDraftBytes = 64 * 1024 * 1024;
 
-std::filesystem::path DefaultSessionDirectory();
+struct SearchHistoryEntry {
+    std::wstring text;
+    SearchMode mode = SearchMode::literal;
+    bool matchCase = false;
+    bool wholeWord = false;
+    bool escapes = false;
+    bool hexBytes = false;
+    bool operator==(const SearchHistoryEntry&) const = default;
+};
+
+inline constexpr std::size_t searchHistoryLimit = 24;
 
 class SessionStore {
 public:
@@ -44,6 +55,8 @@ public:
     bool WriteSession(const WorkspaceSession& session) const;
     std::vector<std::filesystem::path> ReadRecent() const;
     bool WriteRecent(const std::vector<std::filesystem::path>& paths) const;
+    std::vector<SearchHistoryEntry> ReadSearchHistory() const;
+    bool WriteSearchHistory(const std::vector<SearchHistoryEntry>& entries) const;
     bool WriteDrafts(const std::vector<RecoveryDraft>& drafts);
     std::vector<Recovery> ReadRecoveries() const;
     void RemoveRecovery(Recovery& recovery) const;

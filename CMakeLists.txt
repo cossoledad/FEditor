@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(FEditor VERSION 0.4.0 LANGUAGES C CXX RC)
+project(FEditor VERSION 0.5.0 LANGUAGES C CXX RC)
 
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "Windows" OR NOT MSVC OR
    NOT CMAKE_CXX_COMPILER_ARCHITECTURE_ID STREQUAL "x64")
@@ -59,28 +59,34 @@ add_library(editor_lexers STATIC ${lexilla_support} ${lexers})
 target_include_directories(editor_lexers PUBLIC "${lexilla_SOURCE_DIR}/include"
     PRIVATE "${lexilla_SOURCE_DIR}/lexlib" "${scintilla_SOURCE_DIR}/include")
 
+add_library(editor_localization STATIC src/localization.cpp)
 add_executable(FEditor WIN32 src/workspace.cpp src/editor.cpp src/editor_settings.cpp
     src/document_file.cpp src/file_version.cpp src/text_io.cpp src/binary_view.cpp src/session_store.cpp
     src/language_detection.cpp src/syntax.cpp src/document_format.cpp src/search_pattern.cpp src/multiline_regex.cpp
+    src/portable.cpp src/print_document.cpp src/shell_integration.cpp
     src/editor.rc src/editor.manifest assets/feditor.ico)
 set_source_files_properties(src/editor.rc PROPERTIES OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/assets/feditor.ico")
 target_include_directories(FEditor PRIVATE "${lexilla_SOURCE_DIR}/lexlib" assets)
 target_compile_options(FEditor PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/W4>)
-target_link_libraries(FEditor PRIVATE scintilla_win editor_lexers pcre2-8-static comdlg32 comctl32 shell32 uxtheme)
+target_compile_definitions(FEditor PRIVATE FEDITOR_VERSION="${PROJECT_VERSION}"
+    FEDITOR_VERSION_MAJOR=${PROJECT_VERSION_MAJOR} FEDITOR_VERSION_MINOR=${PROJECT_VERSION_MINOR}
+    FEDITOR_VERSION_PATCH=${PROJECT_VERSION_PATCH})
+target_link_libraries(FEditor PRIVATE scintilla_win editor_lexers editor_localization pcre2-8-static comdlg32 comctl32 shell32 uxtheme)
 include(cmake/BundleClangFormat.cmake)
 
 include(CTest)
 if(BUILD_TESTING)
     add_executable(text_io_test tests/text_io_test.cpp src/text_io.cpp src/file_version.cpp src/document_file.cpp
-        src/binary_view.cpp src/session_store.cpp)
+        src/binary_view.cpp src/session_store.cpp src/editor_settings.cpp src/shell_integration.cpp)
     target_include_directories(text_io_test PRIVATE src)
     target_compile_options(text_io_test PRIVATE /W4)
-    target_link_libraries(text_io_test PRIVATE scintilla_win shell32)
+    target_link_libraries(text_io_test PRIVATE scintilla_win editor_localization shell32)
     add_test(NAME text_io_round_trip COMMAND text_io_test)
     add_test(NAME document_file_conflicts COMMAND text_io_test --document-conflicts)
     add_test(NAME encoding_conversion COMMAND text_io_test --encoding-conversion)
     add_test(NAME binary_search_navigation COMMAND text_io_test --binary-navigation)
     add_test(NAME workspace_session_recovery COMMAND text_io_test --session-recovery)
+    add_test(NAME portable_preferences_and_shell_integration COMMAND text_io_test --portable-preferences)
 
     add_executable(search_editing_test tests/search_editing_test.cpp src/search_pattern.cpp src/multiline_regex.cpp)
     target_include_directories(search_editing_test PRIVATE src)
@@ -91,7 +97,7 @@ if(BUILD_TESTING)
     add_executable(document_format_test tests/document_format_test.cpp src/document_format.cpp src/language_detection.cpp)
     target_include_directories(document_format_test PRIVATE src)
     target_compile_options(document_format_test PRIVATE /W4)
-    target_link_libraries(document_format_test PRIVATE ole32)
+    target_link_libraries(document_format_test PRIVATE editor_localization ole32)
     add_test(NAME document_format COMMAND document_format_test --bundled-clang)
     add_test(NAME bundled_clang_format COMMAND "$<TARGET_FILE_DIR:FEditor>/clang-format.exe" --version)
     set_tests_properties(bundled_clang_format PROPERTIES PASS_REGULAR_EXPRESSION "clang-format version 23[.]1[.]5")

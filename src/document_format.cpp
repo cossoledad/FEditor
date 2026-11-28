@@ -1,4 +1,5 @@
 #include "document_format.h"
+#include "localization.h"
 
 #include <objbase.h>
 
@@ -155,7 +156,7 @@ private:
         if (stop_.stop_requested())
             throw Cancelled{};
         if (depth > 512)
-            throw std::wstring(L"JSON exceeds the formatter's maximum nesting depth of 512.");
+            throw std::wstring(Tr(L"JSON exceeds the formatter's maximum nesting depth of 512."));
         SkipSpace();
         switch (Peek()) {
         case '{': Container(depth, true); break;
@@ -279,33 +280,33 @@ Handle RedirectedStream() {
     GUID id{};
     wchar_t name[40]{};
     if (!length || length >= directory.size() || FAILED(CoCreateGuid(&id)) || !StringFromGUID2(id, name, 40))
-        throw std::wstring(L"Could not create a temporary formatter stream.");
+        throw std::wstring(Tr(L"Could not create a temporary formatter stream."));
     directory.resize(length);
     const auto path = Path(directory) / (std::wstring(L"feditor-") + name + L".tmp");
     SECURITY_ATTRIBUTES access{sizeof(access), nullptr, TRUE};
     const auto stream = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, 0, &access, CREATE_NEW,
                                     FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
     if (stream == INVALID_HANDLE_VALUE)
-        throw std::wstring(L"Could not open a temporary formatter stream.");
+        throw std::wstring(Tr(L"Could not open a temporary formatter stream."));
     return Handle(stream);
 }
 
 void Rewind(HANDLE stream) {
     if (!SetFilePointerEx(stream, {}, nullptr, FILE_BEGIN))
-        throw std::wstring(L"Could not rewind a formatter stream.");
+        throw std::wstring(Tr(L"Could not rewind a formatter stream."));
 }
 
 std::string ReadOutput(HANDLE stream, std::size_t limit) {
     LARGE_INTEGER size{};
     if (!GetFileSizeEx(stream, &size) || size.QuadPart < 0)
-        throw std::wstring(L"Could not read the formatter output.");
+        throw std::wstring(Tr(L"Could not read the formatter output."));
     std::string output(static_cast<std::size_t>(std::min<std::uint64_t>(size.QuadPart, limit)), '\0');
     Rewind(stream);
     DWORD read = 0;
     if (!output.empty() &&
         (!ReadFile(stream, output.data(), static_cast<DWORD>(output.size()), &read, nullptr) ||
          read != output.size()))
-        throw std::wstring(L"Could not read the formatter output.");
+        throw std::wstring(Tr(L"Could not read the formatter output."));
     return output;
 }
 
@@ -319,11 +320,11 @@ struct ProcessAttributes {
         storage.resize(size);
         auto* attributes = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(storage.data());
         if (!InitializeProcThreadAttributeList(attributes, 1, 0, &size))
-            throw std::wstring(L"Could not configure the formatter process.");
+            throw std::wstring(Tr(L"Could not configure the formatter process."));
         if (!UpdateProcThreadAttribute(attributes, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
                                        handles, sizeof(handles), nullptr, nullptr)) {
             DeleteProcThreadAttributeList(attributes);
-            throw std::wstring(L"Could not redirect formatter streams.");
+            throw std::wstring(Tr(L"Could not redirect formatter streams."));
         }
         list = attributes;
     }
@@ -336,14 +337,14 @@ FormatResult RunFormatter(const Path& executable, const std::vector<std::wstring
     if (stop.stop_requested())
         throw Cancelled{};
     if (text.size() >= std::numeric_limits<int>::max())
-        return {{}, L"The document is too large for the external formatter."};
+        return {{}, Tr(L"The document is too large for the external formatter.")};
     const auto input = RedirectedStream();
     const auto output = RedirectedStream();
     const auto diagnostics = RedirectedStream();
     DWORD written = 0;
     if (!WriteFile(input.get(), text.data(), static_cast<DWORD>(text.size()), &written, nullptr) ||
         written != text.size())
-        return {{}, L"Could not send text to the formatter."};
+        return {{}, Tr(L"Could not send text to the formatter.")};
     Rewind(input.get());
 
     std::wstring command = Quote(executable.native());
@@ -362,7 +363,7 @@ FormatResult RunFormatter(const Path& executable, const std::vector<std::wstring
     if (!CreateProcessW(executable.c_str(), command.data(), nullptr, nullptr, TRUE,
                         EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW, nullptr,
                         executable.parent_path().c_str(), &startup.StartupInfo, &process))
-        return {{}, L"Could not start " + executable.filename().wstring() + L"."};
+        return {{}, Tr(L"Could not start ") + executable.filename().wstring() + L"."};
     const Handle processHandle(process.hProcess), threadHandle(process.hThread);
     const auto started = GetTickCount64();
     DWORD wait = WAIT_TIMEOUT;
@@ -372,12 +373,12 @@ FormatResult RunFormatter(const Path& executable, const std::vector<std::wstring
         TerminateProcess(processHandle.get(), 1);
         if (stop.stop_requested())
             throw Cancelled{};
-        return {{}, wait == WAIT_FAILED ? L"Could not wait for the formatter." : L"The formatter timed out."};
+        return {{}, wait == WAIT_FAILED ? Tr(L"Could not wait for the formatter.") : Tr(L"The formatter timed out.")};
     }
 
     DWORD status = 0;
     if (!GetExitCodeProcess(processHandle.get(), &status) || status != 0) {
-        auto error = L"Formatting failed in " + executable.filename().wstring() + L".";
+        auto error = Tr(L"Formatting failed in ") + executable.filename().wstring() + L".";
         const auto info = ReadOutput(diagnostics.get(), 4096);
         if (!info.empty()) {
             const auto count = MultiByteToWideChar(CP_UTF8, 0, info.data(), static_cast<int>(info.size()), nullptr, 0);
@@ -390,12 +391,12 @@ FormatResult RunFormatter(const Path& executable, const std::vector<std::wstring
     constexpr auto maxOutput = std::numeric_limits<int>::max();
     LARGE_INTEGER size{};
     if (!GetFileSizeEx(output.get(), &size) || size.QuadPart >= maxOutput)
-        return {{}, L"The formatted document is too large."};
+        return {{}, Tr(L"The formatted document is too large.")};
     auto formatted = ReadOutput(output.get(), maxOutput);
     if (!formatted.empty() &&
         !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, formatted.data(),
                              static_cast<int>(formatted.size()), nullptr, 0))
-        return {{}, L"The formatter returned invalid UTF-8."};
+        return {{}, Tr(L"The formatter returned invalid UTF-8.")};
     return {std::move(formatted), {}};
 }
 
@@ -433,7 +434,7 @@ FormatResult FormatDocument(Language language, const Path& path, std::string tex
         }
         std::wstring_view tool;
         std::error_code pathError;
-        const Path source = path.empty() ? Path(L"Untitled") : path;
+        const Path source = path.empty() ? Path(Tr(L"Untitled")) : path;
         auto filename = std::filesystem::absolute(source, pathError);
         if (pathError)
             filename = source;
@@ -463,12 +464,12 @@ FormatResult FormatDocument(Language language, const Path& path, std::string tex
             arguments = {L"-filename", filename.wstring()};
             break;
         default:
-            return {{}, L"Formatting is unavailable for this file type."};
+            return {{}, Tr(L"Formatting is unavailable for this file type.")};
         }
         const auto executable = FormatterExecutable(tool);
         if (executable.empty())
-            return {{}, L"Install " + std::wstring(tool) +
-                        L" and place it on PATH or alongside FEditor.exe."};
+            return {{}, Tr(L"Install ") + std::wstring(tool) +
+                        Tr(L" and place it on PATH or alongside FEditor.exe.")};
         auto result = RunFormatter(executable, arguments, text, stop);
         if (result.error.empty())
             result.text = NormalizeLineEndings(std::move(result.text), eol);
@@ -476,10 +477,10 @@ FormatResult FormatDocument(Language language, const Path& path, std::string tex
     } catch (const Cancelled&) {
         return {};
     } catch (const InvalidJson& error) {
-        return {{}, L"Invalid JSON near UTF-8 byte " + std::to_wstring(error.offset + 1) + L"."};
+        return {{}, Tr(L"Invalid JSON near UTF-8 byte ") + std::to_wstring(error.offset + 1) + L"."};
     } catch (const std::wstring& error) {
         return {{}, error};
     } catch (const std::exception&) {
-        return {{}, L"Could not finish formatting the document."};
+        return {{}, Tr(L"Could not finish formatting the document.")};
     }
 }

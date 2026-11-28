@@ -1,4 +1,5 @@
 #include "syntax.h"
+#include "localization.h"
 
 #include <initializer_list>
 
@@ -35,12 +36,12 @@ const wchar_t* LanguageName(Language language) {
     case Language::cpp: return L"C++";
     case Language::javascript: return L"JavaScript";
     case Language::python: return L"Python";
-    case Language::bash: return L"Shell";
+    case Language::bash: return Tr(L"Shell");
     case Language::json: return L"JSON";
     case Language::xml: return L"XML";
-    case Language::plain: return L"Plain text";
+    case Language::plain: return Tr(L"Plain text");
     }
-    return L"Plain text";
+    return Tr(L"Plain text");
 }
 
 void ApplySyntax(HWND editor, Language language) {
