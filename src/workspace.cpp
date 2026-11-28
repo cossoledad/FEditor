@@ -8,6 +8,7 @@
 #include <array>
 #include <cwchar>
 #include <iterator>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -17,6 +18,7 @@
 namespace {
 using Path = std::filesystem::path;
 constexpr wchar_t workspaceClass[] = L"FEditor.Workspace";
+constexpr UINT updateTabButtons = WM_APP + 3;
 
 void AddItems(HMENU menu, std::initializer_list<std::pair<UINT, const wchar_t*>> items) {
     for (const auto& [id, name] : items)
@@ -53,7 +55,8 @@ HMENU WorkspaceMenu() {
     AddPopup(menu, edit, L"&Edit");
 
     const auto search = CreatePopupMenu();
-    AddItems(search, {{showFind, L"&Find…\tCtrl+F"}, {findNext, L"Find &Next\tF3"},
+    AddItems(search, {{showFind, L"&Find…\tCtrl+F"}, {showReplace, L"&Replace…\tCtrl+H"},
+                      {findNext, L"Find &Next\tF3"},
                       {findPrevious, L"Find &Previous\tShift+F3"}, {goToLine, L"&Go to Line…\tCtrl+G"}});
     AddPopup(menu, search, L"&Search");
 
@@ -101,6 +104,18 @@ std::vector<Path> ChooseFiles(HWND owner) {
     return files;
 }
 
+LRESULT CALLBACK TabBarProc(HWND tabs, UINT message, WPARAM wParam, LPARAM lParam,
+                            UINT_PTR id, DWORD_PTR) {
+    if (message == WM_COMMAND && LOWORD(wParam) == closeTabButton)
+        return SendMessageW(GetParent(tabs), message, wParam, lParam);
+    if (message == WM_NCDESTROY)
+        RemoveWindowSubclass(tabs, TabBarProc, id);
+    const auto result = DefSubclassProc(tabs, message, wParam, lParam);
+    if (message == WM_HSCROLL)
+        PostMessageW(GetParent(tabs), updateTabButtons, 0, 0);
+    return result;
+}
+
 class Workspace {
 public:
     HINSTANCE instance = nullptr;
@@ -115,6 +130,7 @@ private:
     HFONT font_ = nullptr;
     HWND active_ = nullptr;
     std::vector<HWND> tabs_;
+    std::unordered_map<HWND, HWND> closeButtons_;
     EditorSettings settings_ = ReadEditorSettings();
     bool shuttingDown_ = false;
 
@@ -123,6 +139,7 @@ private:
     void RemoveTab(HWND tab);
     void Activate(HWND tab);
     void Layout();
+    void LayoutTabButtons();
     void UpdateDpi();
     void UpdateTab(HWND tab);
     void UpdateMenu();
@@ -135,11 +152,12 @@ private:
 };
 
 bool Workspace::Create() {
-    tabBar_ = CreateWindowW(WC_TABCONTROLW, L"Documents", WS_CHILD | WS_CLIPSIBLINGS | TCS_HOTTRACK,
+    tabBar_ = CreateWindowW(WC_TABCONTROLW, L"Documents", WS_CHILD | WS_CLIPCHILDREN |
+                            WS_CLIPSIBLINGS | TCS_HOTTRACK,
                             0, 0, 0, 0, window, nullptr, instance, nullptr);
     addButton_ = CreateWindowW(L"BUTTON", L"+", WS_CHILD,
                                0, 0, 0, 0, window, reinterpret_cast<HMENU>(newFile), instance, nullptr);
-    if (!tabBar_ || !addButton_)
+    if (!tabBar_ || !addButton_ || !SetWindowSubclass(tabBar_, TabBarProc, 1, 0))
         return false;
     DragAcceptFiles(window, TRUE);
     UpdateDpi();
@@ -150,15 +168,25 @@ HWND Workspace::AddTab() {
     const auto tab = CreateEditorTab(window, instance, settings_);
     if (!tab)
         return nullptr;
+    const auto close = CreateWindowW(L"BUTTON", L"×", WS_CHILD | WS_CLIPSIBLINGS | BS_FLAT,
+                                     0, 0, 0, 0, tabBar_, reinterpret_cast<HMENU>(closeTabButton),
+                                     instance, nullptr);
+    if (!close) {
+        DestroyWindow(tab);
+        return nullptr;
+    }
+    SendMessageW(close, WM_SETFONT, reinterpret_cast<WPARAM>(font_), FALSE);
     TCITEMW item{};
     item.mask = TCIF_TEXT;
     wchar_t untitled[] = L"Untitled";
     item.pszText = untitled;
     if (TabCtrl_InsertItem(tabBar_, static_cast<int>(tabs_.size()), &item) < 0) {
+        DestroyWindow(close);
         DestroyWindow(tab);
         return nullptr;
     }
     tabs_.push_back(tab);
+    closeButtons_.emplace(tab, close);
     Activate(tab);
     return tab;
 }
@@ -192,6 +220,8 @@ void Workspace::RemoveTab(HWND tab) {
         return;
     const auto index = static_cast<std::size_t>(it - tabs_.begin());
     const bool wasActive = active_ == tab;
+    DestroyWindow(closeButtons_.at(tab));
+    closeButtons_.erase(tab);
     TabCtrl_DeleteItem(tabBar_, static_cast<int>(index));
     tabs_.erase(it);
     if (!wasActive) {
@@ -222,21 +252,54 @@ void Workspace::Layout() {
     if (showTabs) {
         MoveWindow(tabBar_, 0, y, std::max(0, static_cast<int>(area.right) - plus), strip, TRUE);
         MoveWindow(addButton_, area.right - plus, y + scale(2), plus - scale(2), strip - scale(4), TRUE);
+        LayoutTabButtons();
     }
     if (active_)
         MoveWindow(active_, 0, settings_.tabsAtBottom ? 0 : strip, area.right, std::max(0, height - strip), TRUE);
 }
 
+void Workspace::LayoutTabButtons() {
+    RECT area{};
+    GetClientRect(tabBar_, &area);
+    if (const auto scroll = FindWindowExW(tabBar_, nullptr, UPDOWN_CLASSW, nullptr);
+        scroll && IsWindowVisible(scroll)) {
+        RECT bounds{};
+        GetWindowRect(scroll, &bounds);
+        MapWindowPoints(HWND_DESKTOP, tabBar_, reinterpret_cast<POINT*>(&bounds), 2);
+        area.right = std::min(area.right, bounds.left);
+    }
+    const auto dpi = GetDpiForWindow(window);
+    const int side = MulDiv(18, dpi, 96);
+    const int gap = MulDiv(4, dpi, 96);
+    for (std::size_t i = 0; i < tabs_.size(); ++i) {
+        RECT item{};
+        const auto button = closeButtons_.at(tabs_[i]);
+        const bool visible = TabCtrl_GetItemRect(tabBar_, static_cast<int>(i), &item) &&
+                             item.right <= area.right && item.right - gap - side >= area.left;
+        if (!visible) {
+            ShowWindow(button, SW_HIDE);
+            continue;
+        }
+        const int x = item.right - gap - side;
+        const int y = (item.top + item.bottom - side) / 2;
+        SetWindowPos(button, nullptr, x, y, side, side, SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    }
+}
+
 void Workspace::UpdateDpi() {
-    const auto font = CreateFontW(-MulDiv(9, GetDpiForWindow(window), 72), 0, 0, 0, FW_NORMAL,
+    const auto dpi = GetDpiForWindow(window);
+    const auto font = CreateFontW(-MulDiv(9, dpi, 72), 0, 0, 0, FW_NORMAL,
                                   FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, 0, 0, L"Segoe UI");
     if (font) {
         SendMessageW(tabBar_, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
         SendMessageW(addButton_, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
+        for (const auto& entry : closeButtons_)
+            SendMessageW(entry.second, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
         if (font_)
             DeleteObject(font_);
         font_ = font;
     }
+    TabCtrl_SetPadding(tabBar_, MulDiv(23, dpi, 96), MulDiv(4, dpi, 96));
     Layout();
 }
 
@@ -252,6 +315,8 @@ void Workspace::UpdateTab(HWND tab) {
     item.mask = TCIF_TEXT;
     item.pszText = caption.data();
     TabCtrl_SetItem(tabBar_, static_cast<int>(it - tabs_.begin()), &item);
+    if (IsWindowVisible(tabBar_))
+        LayoutTabButtons();
     if (tab == active_)
         SetWindowTextW(window, (caption + L" — FEditor").c_str());
 }
@@ -393,7 +458,19 @@ LRESULT Workspace::Dispatch(UINT message, WPARAM wParam, LPARAM lParam) {
         reinterpret_cast<MINMAXINFO*>(lParam)->ptMinTrackSize = {
             MulDiv(550, GetDpiForWindow(window), 96), MulDiv(295, GetDpiForWindow(window), 96)};
         return 0;
-    case WM_COMMAND: CommandReceived(LOWORD(wParam)); return 0;
+    case WM_COMMAND:
+        if (LOWORD(wParam) == closeTabButton) {
+            const auto button = reinterpret_cast<HWND>(lParam);
+            for (const auto& [tab, close] : closeButtons_) {
+                if (close == button) {
+                    SendMessageW(tab, WM_CLOSE, 0, 0);
+                    break;
+                }
+            }
+        } else {
+            CommandReceived(LOWORD(wParam));
+        }
+        return 0;
     case WM_NOTIFY: {
         const auto& notification = *reinterpret_cast<const NMHDR*>(lParam);
         if (notification.hwndFrom == tabBar_) {
@@ -410,6 +487,7 @@ LRESULT Workspace::Dispatch(UINT message, WPARAM wParam, LPARAM lParam) {
     }
     case WM_DROPFILES: Drop(reinterpret_cast<HDROP>(wParam)); return 0;
     case editorTabChanged: UpdateTab(reinterpret_cast<HWND>(wParam)); return 0;
+    case updateTabButtons: LayoutTabButtons(); return 0;
     case editorTabClosed:
         if (!shuttingDown_)
             RemoveTab(reinterpret_cast<HWND>(wParam));
@@ -470,7 +548,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
         {FVIRTKEY | FCONTROL, 'O', openFile}, {FVIRTKEY | FCONTROL, 'W', closeTab},
         {FVIRTKEY | FCONTROL, VK_TAB, nextTab}, {FVIRTKEY | FCONTROL | FSHIFT, VK_TAB, previousTab},
         {FVIRTKEY | FCONTROL, 'S', saveFile}, {FVIRTKEY | FCONTROL | FSHIFT, 'S', saveFileAs},
-        {FVIRTKEY | FCONTROL, 'F', showFind}, {FVIRTKEY | FCONTROL, 'G', goToLine},
+        {FVIRTKEY | FCONTROL, 'F', showFind}, {FVIRTKEY | FCONTROL, 'H', showReplace},
+        {FVIRTKEY | FCONTROL, 'G', goToLine},
         {FVIRTKEY | FALT | FSHIFT, 'F', formatDocument},
         {FVIRTKEY | FCONTROL, VK_PRIOR, previousSection}, {FVIRTKEY | FCONTROL, VK_NEXT, nextSection},
         {FVIRTKEY | FCONTROL, VK_HOME, documentStart}, {FVIRTKEY | FCONTROL, VK_END, documentEnd},

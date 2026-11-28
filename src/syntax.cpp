@@ -1,8 +1,5 @@
 #include "syntax.h"
 
-#include <algorithm>
-#include <cstddef>
-#include <cwctype>
 #include <initializer_list>
 
 #include "ILexer.h"
@@ -12,38 +9,25 @@
 
 extern const Lexilla::LexerModule lmCPP, lmPython, lmBash, lmJSON, lmXML;
 
-Language DetectLanguage(const std::filesystem::path& path) {
-    auto ext = path.extension().wstring();
-    std::ranges::transform(ext, ext.begin(), [](wchar_t c) { return static_cast<wchar_t>(std::towlower(c)); });
-    if (ext == L".c") return Language::c;
-    if (ext == L".cpp" || ext == L".cxx" || ext == L".cc" || ext == L".h" || ext == L".hpp" ||
-        ext == L".hxx" || ext == L".hh" || ext == L".ixx") return Language::cpp;
-    if (ext == L".js" || ext == L".mjs" || ext == L".cjs" || ext == L".jsx") return Language::javascript;
-    if (ext == L".py" || ext == L".pyw" || ext == L".pyi") return Language::python;
-    if (ext == L".sh" || ext == L".bash" || path.filename() == L".bashrc") return Language::bash;
-    if (ext == L".json") return Language::json;
-    if (ext == L".xml" || ext == L".xsd" || ext == L".xsl" || ext == L".svg" ||
-        ext == L".vcxproj" || ext == L".props") return Language::xml;
-    return Language::plain;
-}
-
 namespace {
-constexpr COLORREF keyword = RGB(86, 48, 150);
-constexpr COLORREF comment = RGB(85, 110, 92);
-constexpr COLORREF string = RGB(151, 58, 38);
-constexpr COLORREF number = RGB(22, 101, 137);
+constexpr COLORREF keyword = RGB(25, 58, 194);
+constexpr COLORREF directive = RGB(120, 25, 154);
+constexpr COLORREF comment = RGB(0, 113, 53);
+constexpr COLORREF string = RGB(170, 38, 26);
+constexpr COLORREF number = RGB(0, 107, 123);
 
-void Paint(HWND editor, COLORREF color, std::initializer_list<int> styles) {
-    for (const int style : styles)
+void Paint(HWND editor, COLORREF color, std::initializer_list<int> styles, bool bold = false) {
+    for (const int style : styles) {
         SendMessageW(editor, SCI_STYLESETFORE, style, color);
+        if (bold)
+            SendMessageW(editor, SCI_STYLESETBOLD, style, 1);
+    }
 }
 
 void Keywords(HWND editor, const char* words) {
     SendMessageW(editor, SCI_SETKEYWORDS, 0, reinterpret_cast<LPARAM>(words));
 }
 }
-
-bool HasSyntax(const std::filesystem::path& path) { return DetectLanguage(path) != Language::plain; }
 
 const wchar_t* LanguageName(Language language) {
     switch (language) {
@@ -59,8 +43,7 @@ const wchar_t* LanguageName(Language language) {
     return L"Plain text";
 }
 
-void ApplySyntax(HWND editor, const std::filesystem::path& path, bool enabled) {
-    const auto language = enabled ? DetectLanguage(path) : Language::plain;
+void ApplySyntax(HWND editor, Language language) {
     const Lexilla::LexerModule* module = nullptr;
     switch (language) {
     case Language::c:
@@ -80,11 +63,22 @@ void ApplySyntax(HWND editor, const std::filesystem::path& path, bool enabled) {
     SendMessageW(editor, SCI_STYLESETFORE, STYLE_LINENUMBER, GetSysColor(COLOR_BTNTEXT));
     SendMessageW(editor, SCI_STYLESETBACK, STYLE_LINENUMBER, GetSysColor(COLOR_BTNFACE));
     HIGHCONTRASTW settings{sizeof(settings)};
-    if (SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(settings), &settings, 0) &&
-        (settings.dwFlags & HCF_HIGHCONTRASTON))
+    const bool highContrast = SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(settings), &settings, 0) &&
+                              (settings.dwFlags & HCF_HIGHCONTRASTON);
+    const auto markColor = highContrast ? GetSysColor(COLOR_WINDOWTEXT) : RGB(104, 113, 125);
+    for (const auto& [bytes, glyph] : {std::pair{"\r\n", u8"↵"}, {"\r", u8"←"}, {"\n", u8"↓"}}) {
+        SendMessageW(editor, SCI_SETREPRESENTATION, reinterpret_cast<WPARAM>(bytes),
+                     reinterpret_cast<LPARAM>(glyph));
+        SendMessageW(editor, SCI_SETREPRESENTATIONAPPEARANCE, reinterpret_cast<WPARAM>(bytes),
+                     SC_REPRESENTATION_PLAIN | SC_REPRESENTATION_COLOUR);
+        SendMessageW(editor, SCI_SETREPRESENTATIONCOLOUR, reinterpret_cast<WPARAM>(bytes),
+                     markColor | 0xFF000000);
+    }
+    if (highContrast)
         return;
     if (module == &lmCPP) {
-        Paint(editor, keyword, {SCE_C_WORD, SCE_C_PREPROCESSOR});
+        Paint(editor, keyword, {SCE_C_WORD}, true);
+        Paint(editor, directive, {SCE_C_PREPROCESSOR}, true);
         Paint(editor, comment, {SCE_C_COMMENT, SCE_C_COMMENTLINE, SCE_C_COMMENTDOC,
                                 SCE_C_COMMENTLINEDOC});
         Paint(editor, string, {SCE_C_STRING, SCE_C_CHARACTER, SCE_C_STRINGRAW, SCE_C_ESCAPESEQUENCE});
@@ -117,7 +111,8 @@ void ApplySyntax(HWND editor, const std::filesystem::path& path, bool enabled) {
         Keywords(editor, "False None True and as assert async await break case class continue def del elif else "
                          "except finally for from global if import in is lambda match nonlocal not or pass "
                          "raise return try while with yield");
-        Paint(editor, keyword, {SCE_P_WORD, SCE_P_CLASSNAME, SCE_P_DEFNAME, SCE_P_DECORATOR});
+        Paint(editor, keyword, {SCE_P_WORD, SCE_P_CLASSNAME, SCE_P_DEFNAME}, true);
+        Paint(editor, directive, {SCE_P_DECORATOR});
         Paint(editor, comment, {SCE_P_COMMENTLINE, SCE_P_COMMENTBLOCK});
         Paint(editor, string, {SCE_P_STRING, SCE_P_CHARACTER, SCE_P_TRIPLE, SCE_P_TRIPLEDOUBLE,
                                SCE_P_FSTRING, SCE_P_FCHARACTER, SCE_P_FTRIPLE, SCE_P_FTRIPLEDOUBLE});
@@ -125,13 +120,14 @@ void ApplySyntax(HWND editor, const std::filesystem::path& path, bool enabled) {
     } else if (module == &lmBash) {
         Keywords(editor, "if then else elif fi case esac for select while until do done in function "
                          "break continue declare export local readonly return set shift source unset");
-        Paint(editor, keyword, {SCE_SH_WORD, SCE_SH_SCALAR, SCE_SH_PARAM});
+        Paint(editor, keyword, {SCE_SH_WORD}, true);
+        Paint(editor, directive, {SCE_SH_SCALAR, SCE_SH_PARAM});
         Paint(editor, comment, {SCE_SH_COMMENTLINE});
         Paint(editor, string, {SCE_SH_STRING, SCE_SH_CHARACTER, SCE_SH_HERE_DELIM, SCE_SH_HERE_Q});
         Paint(editor, number, {SCE_SH_NUMBER});
     } else if (module == &lmJSON) {
         Keywords(editor, "true false null");
-        Paint(editor, keyword, {SCE_JSON_PROPERTYNAME, SCE_JSON_KEYWORD});
+        Paint(editor, keyword, {SCE_JSON_PROPERTYNAME, SCE_JSON_KEYWORD}, true);
         Paint(editor, string, {SCE_JSON_STRING, SCE_JSON_ESCAPESEQUENCE});
         Paint(editor, number, {SCE_JSON_NUMBER});
     } else if (module == &lmXML) {

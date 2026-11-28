@@ -12,6 +12,7 @@ enum Command : WORD {
     previousSection, nextSection, documentStart, documentEnd, formatDocument,
     closeTab, nextTab, previousTab, moveTabLeft, moveTabRight, tabsTop, tabsBottom, hideSingleTab,
     toggleWrap, toggleLineNumbers, toggleEol, toggleWhitespace, openHex,
+    showReplace, replaceOne, replaceAll, replacementInput, closeTabButton,
     firstOpenEncoding = 1100, firstReopenEncoding = 1120
 };
 

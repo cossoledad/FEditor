@@ -433,9 +433,10 @@ FormatResult FormatDocument(Language language, const Path& path, std::string tex
         }
         std::wstring_view tool;
         std::error_code pathError;
-        auto filename = std::filesystem::absolute(path, pathError);
+        const Path source = path.empty() ? Path(L"Untitled") : path;
+        auto filename = std::filesystem::absolute(source, pathError);
         if (pathError)
-            filename = path;
+            filename = source;
         std::vector<std::wstring> arguments;
         switch (language) {
         case Language::c:
@@ -444,15 +445,21 @@ FormatResult FormatDocument(Language language, const Path& path, std::string tex
             tool = L"clang-format.exe";
             if (language == Language::javascript)
                 filename.replace_extension(L".js");
+            else if (DetectLanguage(source) != language)
+                filename.replace_extension(language == Language::c ? L".c" : L".cpp");
             arguments = {ClangStyle(filename, language), L"--fail-on-incomplete-format",
                          L"--assume-filename=" + filename.wstring()};
             break;
         case Language::python:
             tool = L"ruff.exe";
+            if (DetectLanguage(source) != language)
+                filename.replace_extension(L".py");
             arguments = {L"format", L"--no-cache", L"--stdin-filename", filename.wstring(), L"-"};
             break;
         case Language::bash:
             tool = L"shfmt.exe";
+            if (DetectLanguage(source) != language)
+                filename.replace_extension(L".sh");
             arguments = {L"-filename", filename.wstring()};
             break;
         default:

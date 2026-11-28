@@ -47,7 +47,7 @@ target_include_directories(editor_lexers PUBLIC "${lexilla_SOURCE_DIR}/include"
     PRIVATE "${lexilla_SOURCE_DIR}/lexlib" "${scintilla_SOURCE_DIR}/include")
 
 add_executable(FEditor WIN32 src/workspace.cpp src/editor.cpp src/editor_settings.cpp
-    src/text_io.cpp src/binary_view.cpp src/syntax.cpp src/document_format.cpp
+    src/text_io.cpp src/binary_view.cpp src/language_detection.cpp src/syntax.cpp src/document_format.cpp
     src/editor.rc src/editor.manifest assets/feditor.ico)
 set_source_files_properties(src/editor.rc PROPERTIES OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/assets/feditor.ico")
 target_include_directories(FEditor PRIVATE "${lexilla_SOURCE_DIR}/lexlib" assets)
@@ -63,11 +63,11 @@ if(BUILD_TESTING)
     target_link_libraries(text_io_test PRIVATE scintilla_win)
     add_test(NAME text_io_round_trip COMMAND text_io_test)
 
-    add_executable(document_format_test tests/document_format_test.cpp src/document_format.cpp)
+    add_executable(document_format_test tests/document_format_test.cpp src/document_format.cpp src/language_detection.cpp)
     target_include_directories(document_format_test PRIVATE src)
     target_compile_options(document_format_test PRIVATE /W4)
     target_link_libraries(document_format_test PRIVATE ole32)
-    add_test(NAME document_format COMMAND document_format_test)
+    add_test(NAME document_format COMMAND document_format_test --bundled-clang)
     add_test(NAME bundled_clang_format COMMAND "$<TARGET_FILE_DIR:FEditor>/clang-format.exe" --version)
     set_tests_properties(bundled_clang_format PROPERTIES PASS_REGULAR_EXPRESSION "clang-format version 23[.]1[.]5")
 endif()

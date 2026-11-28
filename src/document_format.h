@@ -5,7 +5,7 @@
 #include <string>
 #include <string_view>
 
-#include "syntax.h"
+#include "language_detection.h"
 
 inline constexpr int jsonIndentWidth = 4;
 

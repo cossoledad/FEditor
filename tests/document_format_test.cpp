@@ -20,9 +20,26 @@ void CheckExternal(Language language, const wchar_t* filename, const char* input
 }
 }
 
-int main(int argc, char**) {
+int main(int argc, char** argv) {
     try {
         const auto input = R"({"z":1E+999,"z":-0.0,"unicode":"中\u6587","items":[true,false,null,{},[]]})";
+        Check(GuessLanguage(input) == Language::json && GuessLanguage("[\n 1, 2]") == Language::json,
+              "JSON content was not detected.");
+        Check(GuessLanguage("#include <iostream> // standard output\nint main(){return 0;}") == Language::cpp,
+              "C++ content was not detected.");
+        Check(GuessLanguage("int sum(int a, int b) { return a + b; }") == Language::cpp,
+              "An untitled C++ function was not detected.");
+        Check(GuessLanguage("#include <stdio.h>\nint main(){return 0;}") == Language::c,
+              "C content was not detected.");
+        Check(GuessLanguage("def greet(name):\n    return name\n") == Language::python &&
+              GuessLanguage("const greet = name => name;\n") == Language::javascript &&
+              GuessLanguage("#!/usr/bin/env bash\necho hi\n") == Language::bash &&
+              GuessLanguage("<root><child/></root>") == Language::xml,
+              "A supported script or markup language was not detected.");
+        Check(GuessLanguage("A note with { braces and [brackets].\n") == Language::plain &&
+              GuessLanguage(" \r\n") == Language::plain, "Plain text was misclassified.");
+        Check(DetectLanguage(L"FILE.CPP") == Language::cpp && DetectLanguage(L"Untitled.txt") == Language::plain,
+              "File extension detection changed.");
         const auto expected = "{\r\n"
                               "    \"z\": 1E+999,\r\n"
                               "    \"z\": -0.0,\r\n"
@@ -59,7 +76,14 @@ int main(int argc, char**) {
         const auto cancelled = FormatDocument(Language::json, {}, input, "\n", stop.get_token());
         Check(cancelled.text.empty(), "Cancelled formatting returned output.");
 
-        if (argc > 1) {
+        if (argc > 1 && std::string_view(argv[1]) == "--bundled-clang") {
+            const auto cpp = "int f( ){return 1;}\n";
+            const auto language = GuessLanguage(cpp);
+            CheckExternal(language, L"file.txt", cpp, "int f()\r\n{\r\n    return 1;\r\n}\r\n");
+            const auto untitled = FormatDocument(language, {}, cpp, "\n", {});
+            Check(untitled.error.empty() && untitled.text == "int f()\n{\n    return 1;\n}\n",
+                  "Bundled clang-format did not format an untitled C++ document.");
+        } else if (argc > 1) {
             CheckExternal(Language::c, L"file.c", "int f( ){return 1;}\n", "int f()\r\n{\r\n    return 1;\r\n}\r\n");
             CheckExternal(Language::cpp, L"file.cpp", "int f( ){return 1;}\n", "int f()\r\n{\r\n    return 1;\r\n}\r\n");
             CheckExternal(Language::javascript, L"file.js", "function f(){\nconst n=1;\nreturn n;\n}\n",

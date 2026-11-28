@@ -1,7 +1,7 @@
 #pragma once
 
 struct EditorSettings {
-    bool wrap = false;
+    bool wrap = true;
     bool lineNumbers = true;
     bool showEol = true;
     bool showWhitespace = true;
