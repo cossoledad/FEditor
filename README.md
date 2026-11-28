@@ -18,15 +18,18 @@ FEditor 是一个 Windows x64 多标签便携文本编辑器。普通源码和�
 | 跳转到行、文件首尾 | `Ctrl+G`、`Ctrl+Home`、`Ctrl+End` |
 | 长行分段浏览 | `Ctrl+Page Up`、`Ctrl+Page Down` |
 
-- 单个文档也显示标签栏。点击末尾的 `+` 新建，点击对应标签上的 `×` 关闭。标签溢出时，`+` 保留在滚动按钮旁。**Tabs** 菜单可调整标签栏位置或移动当前标签。
+- 单个文档也显示标签栏。点击末尾的 `+` 新建，点击对应标签上的 `×` 关闭。过长的标题会省略，完整文件名显示在窗口标题中。标签溢出时，`+` 保留在滚动按钮旁。**Tabs** 菜单可调整标签栏位置或移动当前标签。
 - 再次打开同一文件会切回已有标签。通过 **Open with Encoding** 或 **Open as Hexadecimal** 指定模式时，会在已有标签中重新打开，并先确认未保存的修改。
 - 保存时会核对磁盘上的文件版本。检测到外部修改或删除时，默认可取消并继续编辑，也可重新加载、另存为或明确覆盖。如果确认覆盖后磁盘版本又有变化，编辑器会再次提示。另存为时，请选择未在其他标签中打开的文件。
 - **View** 菜单控制窗口内软折行、行号、行结束符、空格和制表符。默认启用窗口宽度软折行和不可见标记。CRLF 显示为 ↵，CR 显示为 ←，LF 显示为 ↓。软折行只改变显示。标签栏和视图选项按 Windows 用户保存。
-- 自动识别 UTF-8、UTF-8 BOM 和带 BOM 的 UTF-16 LE/BE。**File → Open with Encoding** 和 **Reopen with Encoding** 可指定 UTF-8、UTF-16 LE/BE、GB18030、Big5、Shift-JIS、CP949、Windows-1252 或 Windows-1251。保存保留原编码和 BOM，对旧编码无法表示的字符会报错。
-- 以 **File → Open as Hexadecimal** 打开任意文件。自动模式下，若首个读取块含 NUL 且无 Unicode BOM，也会进入十六进制视图。视图按页显示偏移、字节和 ASCII，可用 `Ctrl+Page Up` / `Ctrl+Page Down` 翻页及复制当前页。视图为只读，查找范围为当前页。
+- 自动识别 UTF-8、UTF-8 BOM 和带 BOM 的 UTF-16 LE/BE。**File → Open with Encoding** 和 **Reopen with Encoding** 可指定 UTF-8、UTF-16 LE/BE、GB18030、Big5、Shift-JIS、CP949、Windows-1252 或 Windows-1251。普通保存保留原编码和 BOM，**Save with Encoding** 可直接转换编码。若目标编码无法表示某个字符，原文件会保留。
+- **Edit → Convert Line Endings** 可将文档统一为 CRLF、LF 或 CR，同时更新新插入行采用的换行格式。可一次撤销。
+- 以 **File → Open as Hexadecimal** 打开任意文件。自动模式下，若首个读取块含 NUL 且无 Unicode BOM，也会进入十六进制只读视图。用 `Ctrl+G` 按十进制或 `0x` 十六进制偏移跳转，或用 `Ctrl+Page Up` / `Ctrl+Page Down` 翻页。查找按 UTF-8 字节匹配，勾选 **Hex bytes** 可输入 `00 FF` 这类字节对。查找和计数覆盖整个文件。
 - 新文档首次保存默认使用 `Untitled.txt`。没有已知扩展名时，编辑器根据文档开头最多 8 KiB 的内容推测 C、C++、Python、Bash、JavaScript、JSON 或 XML，自动选择语法着色和可用的格式器。状态栏会标记推测出的语言。文档达到 16 MiB 或打开的文件有一行达到 256 KiB 时默认关闭语法着色，可从 View 菜单手动启用。
-- 查找支持字面匹配、区分大小写、可见区高亮和可取消的全文件计数。关键词或文档改动后，之前的计数结果会清除。
-- 在编辑区选中单行文字后按 `Ctrl+F` 或 `Ctrl+H`，会将选区带入查找框。替换支持逐项和全部替换，复用大小写选项，全部替换可一次撤销。
+- **View → Language** 可为当前标签手动选择语言，或恢复自动判断。语法高亮和格式化共用这个语言选项。
+- 查找替换支持字面和全词匹配、区分大小写、行内正则，以及仅在选区中查找和替换。正则替换用 `\1` 到 `\9` 引用捕获组，用 `\0` 引用整个匹配。
+- 在编辑区选中单行文字后按 `Ctrl+F` 或 `Ctrl+H`，会将选区带入查找框。全部替换分批准备，可在写入编辑缓冲区前取消，应用后可一次撤销。
+- **File → Recent Files** 可打开最近用过的文件，**Restore Last Session** 会恢复上次正常退出时的文件标签和活动标签。编辑中的草稿约每 5 秒保存在本机 `%LOCALAPPDATA%\FEditor\Session`，每个窗口合计最多 64 MiB。异常退出后，下次启动可将草稿恢复到独立标签。
 - 文件中有一行达到 1 MiB 时，自动进入 32 KiB 分段的只读视图。查找和计数仍覆盖整个文件。
 
 ## 格式化
@@ -65,6 +68,7 @@ FEditor 主程序静态链接 Scintilla、使用到的 Lexilla 词法器和 MSVC
 - `workspace.cpp` 管理主窗口、菜单、标签栏、命令分发和关闭流程。每个标签使用独立的编辑窗口。
 - `editor.cpp` 管理单标签的 Scintilla 文档、查找、状态和异步操作。
 - `document_file.cpp` 管理文件身份、磁盘版本和当前文档的编码等状态。`file_version.cpp` 负责从 Windows 文件句柄读取版本信息。
+- `session_store.cpp` 管理最近文件、窗口会话和可恢复草稿。
 - `text_io.cpp`、`binary_view.cpp` 和 `document_format.cpp` 分别处理文本编码、十六进制分页和格式化。偏好由 `editor_settings.cpp` 读写，工具打包由 `cmake/BundleClangFormat.cmake` 管理。
 
 ## CI 与发布

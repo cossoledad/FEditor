@@ -4,6 +4,22 @@
 #include <array>
 #include <format>
 #include <fstream>
+#include <limits>
+#include <vector>
+
+namespace {
+constexpr std::size_t columnsPerRow = 16;
+constexpr std::size_t renderedRow = 87;
+constexpr std::size_t hexStart = 18;
+constexpr std::size_t asciiStart = 69;
+
+int HexDigit(unsigned int c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+}
 
 bool ReadHexPage(const std::filesystem::path& path, std::uint64_t offset, std::string& output) {
     std::ifstream input(path, std::ios::binary);
@@ -15,12 +31,12 @@ bool ReadHexPage(const std::filesystem::path& path, std::uint64_t offset, std::s
         return false;
     output.clear();
     const auto count = static_cast<std::size_t>(input.gcount());
-    for (std::size_t row = 0; row < count; row += 16) {
+    for (std::size_t row = 0; row < count; row += columnsPerRow) {
         if (row)
             output += '\n';
         output += std::format("{:016X}  ", offset + row);
-        const auto columns = std::min<std::size_t>(16, count - row);
-        for (std::size_t i = 0; i < 16; ++i) {
+        const auto columns = std::min(columnsPerRow, count - row);
+        for (std::size_t i = 0; i < columnsPerRow; ++i) {
             if (i == 8)
                 output += ' ';
             if (i < columns)
@@ -33,8 +49,126 @@ bool ReadHexPage(const std::filesystem::path& path, std::uint64_t offset, std::s
             const auto byte = static_cast<unsigned char>(bytes[row + i]);
             output += byte >= 0x20 && byte < 0x7F ? static_cast<char>(byte) : '.';
         }
-        output.append(16 - columns, ' ');
+        output.append(columnsPerRow - columns, ' ');
         output += '|';
     }
     return true;
+}
+
+std::optional<std::string> ParseHexBytes(std::string_view input) {
+    std::string bytes;
+    int high = -1;
+    for (const auto c : input) {
+        if (c == ' ' || c == '\t')
+            continue;
+        const auto digit = HexDigit(static_cast<unsigned char>(c));
+        if (digit < 0)
+            return std::nullopt;
+        if (high < 0) {
+            high = digit;
+        } else {
+            bytes.push_back(static_cast<char>((high << 4) | digit));
+            high = -1;
+        }
+    }
+    return high >= 0 || bytes.empty() ? std::nullopt : std::optional(std::move(bytes));
+}
+
+std::optional<std::uint64_t> ParseByteOffset(std::wstring_view input) {
+    const unsigned base = input.starts_with(L"0x") || input.starts_with(L"0X") ? 16 : 10;
+    if (base == 16)
+        input.remove_prefix(2);
+    if (input.empty())
+        return std::nullopt;
+    std::uint64_t value = 0;
+    for (const auto c : input) {
+        const int digit = HexDigit(c);
+        if (digit < 0 || static_cast<unsigned>(digit) >= base ||
+            value > (std::numeric_limits<std::uint64_t>::max() - digit) / base)
+            return std::nullopt;
+        value = value * base + digit;
+    }
+    return value;
+}
+
+std::size_t HexCellPosition(std::uint64_t offset) {
+    const auto column = offset % columnsPerRow;
+    return static_cast<std::size_t>(offset / columnsPerRow * renderedRow + hexStart + column * 3 + (column >= 8));
+}
+
+std::uint64_t HexCellOffset(std::size_t position) {
+    const auto column = position % renderedRow;
+    const auto byte = column < hexStart ? 0 : column >= asciiStart ? column - asciiStart :
+        (column - hexStart - (column >= hexStart + 25)) / 3;
+    return position / renderedRow * columnsPerRow + std::min(byte, columnsPerRow - 1);
+}
+
+BinarySearchResult SearchBinary(const std::filesystem::path& path, std::string pattern,
+                                std::uint64_t size, std::uint64_t start, bool backwards,
+                                bool exact, bool countAll, std::stop_token stop) {
+    BinarySearchResult result;
+    if (pattern.empty() || size < pattern.size())
+        return result;
+    const auto fold = [exact](char c) -> char {
+        return !exact && c >= 'A' && c <= 'Z' ? static_cast<char>(c + ('a' - 'A')) : c;
+    };
+    std::ranges::transform(pattern, pattern.begin(), fold);
+    if (backwards)
+        std::ranges::reverse(pattern);
+    std::vector<std::size_t> prefix(pattern.size());
+    for (std::size_t i = 1, matched = 0; i < pattern.size(); ++i) {
+        while (matched && pattern[i] != pattern[matched])
+            matched = prefix[matched - 1];
+        if (pattern[i] == pattern[matched])
+            ++matched;
+        prefix[i] = matched;
+    }
+    std::ifstream input(path, std::ios::binary);
+    std::array<char, 64 * 1024> buffer;
+    const auto scan = [&](std::uint64_t from, std::uint64_t to) {
+        std::size_t matched = 0;
+        while (to > from && !stop.stop_requested()) {
+            const auto length = static_cast<std::size_t>(std::min<std::uint64_t>(buffer.size(), to - from));
+            const auto offset = backwards ? to - length : from;
+            if (!input.seekg(static_cast<std::streamoff>(offset)) ||
+                !input.read(buffer.data(), static_cast<std::streamsize>(length))) {
+                result.failed = true;
+                return;
+            }
+            for (std::size_t i = 0; i < length; ++i) {
+                const auto index = backwards ? length - i - 1 : i;
+                const auto c = fold(buffer[index]);
+                while (matched && c != pattern[matched])
+                    matched = prefix[matched - 1];
+                if (c == pattern[matched])
+                    ++matched;
+                if (matched == pattern.size()) {
+                    ++result.count;
+                    if (!countAll) {
+                        result.offset = backwards ? offset + index : offset + index + 1 - pattern.size();
+                        return;
+                    }
+                    matched = 0;
+                }
+            }
+            if (backwards)
+                to = offset;
+            else
+                from += length;
+        }
+    };
+    start = std::min(start, size);
+    if (countAll) {
+        scan(0, size);
+    } else {
+        if (backwards)
+            scan(0, start);
+        else
+            scan(start, size);
+        if (!result.offset && !result.failed && !stop.stop_requested()) {
+            result.wrapped = true;
+            scan(0, size);
+        }
+    }
+    return stop.stop_requested() ? BinarySearchResult{} : result;
 }

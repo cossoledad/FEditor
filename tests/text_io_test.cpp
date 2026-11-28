@@ -4,10 +4,13 @@
 #include <iostream>
 #include <stdexcept>
 
+#include <objbase.h>
+
 #include "ILoader.h"
 #include "Scintilla.h"
 #include "binary_view.h"
 #include "document_file.h"
+#include "session_store.h"
 #include "text_io.h"
 
 namespace {
@@ -159,12 +162,134 @@ void TestDocumentConflicts() {
     std::filesystem::remove(path);
     std::filesystem::remove(copy);
 }
+
+void TestEncodingConversion() {
+    const std::filesystem::path file = "convert-encoding.txt";
+    std::filesystem::remove(file);
+    DocumentFile document;
+    const auto sample = ToUtf8(L"中国\r\n🙂");
+    const auto target = DocumentPath::Inspect(file);
+    const auto conversion = document.Save(target, sample, nullptr, Encoding::utf16LE);
+    Check(conversion.status == SaveStatus::saved && document.TextEncoding() == Encoding::utf16LE &&
+          document.HasBom(), "Explicit UTF-16 conversion did not update document metadata.");
+    std::string text;
+    const auto loaded = LoadText(file, Loader(new CaptureLoader(text)), {}, {});
+    Check(loaded.loader && loaded.encoding == Encoding::utf16LE && loaded.hasBom && text == sample,
+          "The converted UTF-16 file did not round-trip.");
+    Check(document.Save(DocumentPath::Inspect(file), sample, nullptr, Encoding::windows1252).status ==
+          SaveStatus::failed && document.TextEncoding() == Encoding::utf16LE &&
+          document.Current().snapshot.Matches(SnapshotFile(file)), "A failed conversion changed the target.");
+    Check(document.Save(DocumentPath::Inspect(file), sample, nullptr, Encoding::utf8).status ==
+          SaveStatus::saved && !document.HasBom(), "UTF-8 conversion retained the UTF-16 BOM.");
+    std::ifstream input(file, std::ios::binary);
+    const std::string bytes((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+    Check(bytes == sample, "UTF-8 conversion wrote unexpected bytes.");
+    input.close();
+    std::filesystem::remove(file);
+}
+
+void TestBinaryNavigation() {
+    const std::filesystem::path file = "binary-navigation.bin";
+    std::string bytes(128 * 1024, '\0');
+    bytes.replace(binaryPageSize - 1, 4, "AbCD");
+    bytes.replace(64 * 1024 - 2, 4, "aBcD");
+    {
+        std::ofstream output(file, std::ios::binary | std::ios::trunc);
+        output.write(bytes.data(), bytes.size());
+        Check(static_cast<bool>(output), "Could not create binary search fixture.");
+    }
+    const auto search = [&](std::uint64_t start, bool backwards, bool exact, bool countAll) {
+        return SearchBinary(file, "AbCD", bytes.size(), start, backwards, exact, countAll, {});
+    };
+    Check(search(0, false, true, false).offset == binaryPageSize - 1,
+          "A match crossing a hex page was missed.");
+    Check(search(binaryPageSize, false, false, false).offset == 64 * 1024 - 2,
+          "Search did not continue after the preceding page.");
+    Check(SearchBinary(file, "aBcD", bytes.size(), 0, false, true, false, {}).offset == 64 * 1024 - 2,
+          "A forward match crossing a read block was missed.");
+    Check(search(bytes.size(), true, false, false).offset == 64 * 1024 - 2 &&
+          search(0, true, true, false).wrapped, "Backward binary search or wrap failed.");
+    Check(search(0, false, false, true).count == 2 && search(0, false, true, true).count == 1,
+          "Binary counting or case matching failed.");
+    Check(ParseHexBytes("00 aB FF") == std::string("\x00\xab\xff", 3) && !ParseHexBytes("ABC") &&
+          ParseByteOffset(L"0x1001") == 4097 && ParseByteOffset(L"4097") == 4097 &&
+          !ParseByteOffset(L"18446744073709551616"), "Binary inputs were parsed incorrectly.");
+    for (std::uint64_t offset = 0; offset < binaryPageSize; ++offset)
+        Check(HexCellOffset(HexCellPosition(offset)) == offset, "Hex cursor does not map to the corresponding byte.");
+    std::filesystem::remove(file);
+}
+
+void TestSessionRecovery() {
+    GUID id{};
+    wchar_t name[40]{};
+    Check(SUCCEEDED(CoCreateGuid(&id)) && StringFromGUID2(id, name, 40), "Could not create test directory name.");
+    const auto directory = std::filesystem::current_path() / (std::wstring(L"session-test-") + name);
+    struct Cleanup {
+        std::filesystem::path directory;
+        ~Cleanup() {
+            std::error_code error;
+            for (auto it = std::filesystem::directory_iterator(directory, error);
+                 !error && it != std::filesystem::directory_iterator(); it.increment(error)) {
+                std::error_code ignored;
+                std::filesystem::remove(it->path(), ignored);
+            }
+            std::filesystem::remove(directory, error);
+        }
+    } cleanup{directory};
+    const auto source = directory / L"草稿.cpp";
+    const auto other = directory / L"other.bin";
+    {
+        SessionStore running(directory);
+        const WorkspaceSession state{1, {{source, {Encoding::gb18030}, Language::cpp},
+                                         {other, {{}, true}, {}}}};
+        Check(running.WriteSession(state) && running.WriteRecent({other, source}), "Could not save session metadata.");
+        const std::string draft("x\0y", 3);
+        Check(running.WriteDrafts({{source, Encoding::utf16BE, true, SC_EOL_LF, Language::cpp, draft},
+                                  {{}, Encoding::utf8, false, SC_EOL_CR, {}, ""}}),
+              "Could not save edited and empty drafts.");
+        SessionStore concurrent(directory);
+        const auto session = concurrent.ReadSession();
+        Check(session.active == 1 && session.tabs.size() == 2 && session.tabs[0].path == source &&
+              session.tabs[0].options.encoding == Encoding::gb18030 && session.tabs[0].language == Language::cpp &&
+              session.tabs[1].options.binary && concurrent.ReadRecent() == std::vector{other, source},
+              "Session tab order, mode, recent files, or active tab failed to round-trip.");
+        Check(concurrent.ReadRecoveries().empty(), "A live workspace was offered as a crash recovery.");
+        concurrent.Finish();
+    }
+    SessionStore reopened(directory);
+    auto recovered = reopened.ReadRecoveries();
+    Check(recovered.size() == 1 && recovered[0].drafts.size() == 2 &&
+          recovered[0].drafts[0].source == source && recovered[0].drafts[0].encoding == Encoding::utf16BE &&
+          recovered[0].drafts[0].hasBom && recovered[0].drafts[0].eol == SC_EOL_LF &&
+          recovered[0].drafts[0].language == Language::cpp &&
+          recovered[0].drafts[0].text == std::string("x\0y", 3) && recovered[0].drafts[1].text.empty(),
+          "Draft recovery lost metadata, embedded bytes, or the empty dirty draft.");
+    SessionStore concurrent(directory);
+    Check(concurrent.ReadRecoveries().empty(), "The same recovery was claimed by two live workspaces.");
+    Check(reopened.WriteDrafts(recovered[0].drafts), "Could not persist the claimed drafts.");
+    reopened.RemoveRecovery(recovered[0]);
+    reopened.Finish();
+    Check(concurrent.ReadRecoveries().empty(), "A completed recovery was still offered.");
+    concurrent.Finish();
+}
 }
 
 int main(int argc, char** argv) {
     try {
         if (argc > 1 && std::string_view(argv[1]) == "--document-conflicts") {
             TestDocumentConflicts();
+            return 0;
+        }
+        if (argc > 1 && std::string_view(argv[1]) == "--encoding-conversion") {
+            TestEncodingConversion();
+            return 0;
+        }
+        if (argc > 1 && std::string_view(argv[1]) == "--binary-navigation") {
+            TestBinaryNavigation();
+            return 0;
+        }
+        if (argc > 1 && std::string_view(argv[1]) == "--session-recovery") {
+            TestSessionRecovery();
             return 0;
         }
         constexpr std::size_t block = 256 * 1024;

@@ -13,6 +13,7 @@
 #include <future>
 #include <limits>
 #include <optional>
+#include <regex>
 #include <string>
 #include <utility>
 
@@ -32,6 +33,7 @@ using Path = std::filesystem::path;
 constexpr wchar_t windowClass[] = L"FEditor.EditorTab";
 constexpr UINT_PTR loadTimer = 1, highlightTimer = 2, countTimer = 3, findTimer = 4;
 constexpr UINT_PTR formatTimer = 5, languageTimer = 6;
+constexpr UINT_PTR replaceTimer = 7, binarySearchTimer = 8;
 constexpr int matchIndicator = 8;
 constexpr std::size_t automaticHighlightLimit = 16 * 1024 * 1024;
 constexpr std::size_t longLineHighlightLimit = 256 * 1024;
@@ -42,9 +44,20 @@ constexpr int maxFindTextLength = 1024;
 constexpr Position languageSampleSize = 8192;
 
 struct LineDialog {
-    Position current;
-    Position last;
-    Position result = 0;
+    std::uint64_t current;
+    std::uint64_t last;
+    bool byteOffset = false;
+    std::uint64_t result = 0;
+};
+
+struct ReplaceProgress {
+    Position limit;
+    Position cursor;
+    Position first = -1;
+    Position last = 0;
+    std::uint64_t count = 0;
+    std::string replacement;
+    std::string output;
 };
 
 struct FindProgress {
@@ -52,14 +65,19 @@ struct FindProgress {
     bool forward = true;
     bool wrapped = false;
     bool firstSlice = true;
-    bool canWrap = true;
 };
 
 INT_PTR CALLBACK LineDialogProc(HWND dialog, UINT message, WPARAM wParam, LPARAM lParam) {
     if (message == WM_INITDIALOG) {
         auto& line = *reinterpret_cast<LineDialog*>(lParam);
         SetWindowLongPtrW(dialog, DWLP_USER, lParam);
-        SetDlgItemTextW(dialog, 100, std::to_wstring(line.current).c_str());
+        if (line.byteOffset) {
+            SetWindowTextW(dialog, L"Go to Byte Offset");
+            SetDlgItemTextW(dialog, 101, L"Offset (decimal or 0x):");
+        }
+        const auto current = line.byteOffset ? std::format(L"0x{:X}", line.current) : std::to_wstring(line.current);
+        SetDlgItemTextW(dialog, 100, current.c_str());
+        SendDlgItemMessageW(dialog, 100, EM_SETLIMITTEXT, 30, 0);
         SendDlgItemMessageW(dialog, 100, EM_SETSEL, 0, -1);
         return TRUE;
     }
@@ -69,14 +87,14 @@ INT_PTR CALLBACK LineDialogProc(HWND dialog, UINT message, WPARAM wParam, LPARAM
         auto& line = *reinterpret_cast<LineDialog*>(GetWindowLongPtrW(dialog, DWLP_USER));
         wchar_t text[32]{};
         GetDlgItemTextW(dialog, 100, text, 32);
-        wchar_t* end = nullptr;
-        const auto value = std::wcstoll(text, &end, 10);
-        if (end == text || *end || value < 1 || value > line.last) {
-            const auto hint = L"Enter a line number between 1 and " + std::to_wstring(line.last) + L".";
-            MessageBoxW(dialog, hint.c_str(), L"Go to Line", MB_OK | MB_ICONINFORMATION);
+        const auto value = ParseByteOffset(text);
+        if (!value || *value < (line.byteOffset ? 0u : 1u) || *value > line.last) {
+            const auto hint = line.byteOffset ? std::format(L"Enter an offset between 0 and 0x{:X}.", line.last) :
+                L"Enter a line number between 1 and " + std::to_wstring(line.last) + L".";
+            MessageBoxW(dialog, hint.c_str(), L"FEditor", MB_OK | MB_ICONINFORMATION);
             return TRUE;
         }
-        line.result = static_cast<Position>(value);
+        line.result = *value;
         EndDialog(dialog, IDOK);
         return TRUE;
     }
@@ -95,6 +113,11 @@ public:
     LRESULT Dispatch(UINT message, WPARAM wParam, LPARAM lParam);
     void Open(DocumentPath file, OpenOptions options = {}, bool discardConfirmed = false);
     bool MatchesFile(const DocumentPath& file) const { return document_.Matches(file); }
+    SessionTab Session() const;
+    std::optional<std::size_t> DraftSize() const;
+    std::optional<RecoveryDraft> CaptureDraft(std::size_t limit) const;
+    bool RestoreDraft(RecoveryDraft draft);
+    void SetLanguage(std::optional<Language> language);
     void ApplySettings(const EditorSettings& settings);
     void Activate();
     bool IsEmpty() const;
@@ -110,6 +133,7 @@ private:
     HWND queryBox_ = nullptr;
     HWND findLabel_ = nullptr;
     HWND caseBox_ = nullptr;
+    HWND wholeWordBox_ = nullptr, regexBox_ = nullptr, selectionBox_ = nullptr, hexBox_ = nullptr;
     HWND nextButton_ = nullptr;
     HWND previousButton_ = nullptr;
     HWND countButton_ = nullptr;
@@ -123,12 +147,15 @@ private:
     std::future<FormatResult> formatting_;
     std::stop_source stopFormatting_;
     DocumentFile document_;
+    bool recovered_ = false;
+    Path recoveredSource_;
     bool findVisible_ = false;
     bool replaceVisible_ = false;
     bool highlighted_ = false;
     bool syntaxEnabled_ = false;
     bool automaticSyntax_ = true;
     std::optional<bool> syntaxOverride_;
+    std::optional<Language> languageOverride_;
     Language extensionLanguage_ = Language::plain;
     Language language_ = Language::plain;
     std::optional<std::uint64_t> binarySize_;
@@ -139,9 +166,19 @@ private:
     Position countPosition_ = 0;
     std::uint64_t matchCount_ = 0;
     std::string query_;
+    int searchFlags_ = SCFIND_NONE;
+    bool regexSearchFailed_ = false;
     std::wstring searchStatus_;
     std::wstring formatStatus_;
     std::optional<FindProgress> finding_;
+    std::optional<ReplaceProgress> replacing_;
+    std::optional<std::pair<Position, Position>> searchScope_;
+    std::optional<Position> emptyMatch_;
+    std::future<BinarySearchResult> binarySearch_;
+    std::stop_source stopBinarySearch_;
+    bool binaryCounting_ = false;
+    std::size_t binaryMatchLength_ = 0;
+    std::optional<std::uint64_t> binaryMatch_;
     Position sectionIndex_ = 0;
     Position segmentStart_ = 0;
     Position segmentEnd_ = 0;
@@ -154,7 +191,7 @@ private:
     LRESULT Doc(UINT message, WPARAM wParam = 0, LPARAM lParam = 0) const {
         return SendMessageW(storage_ ? storage_ : editor_, message, wParam, lParam);
     }
-    bool Dirty() const { return Sci(SCI_GETMODIFY) != 0; }
+    bool Dirty() const { return recovered_ || Sci(SCI_GETMODIFY) != 0; }
     bool CreateControls();
     void UpdateDpi();
     void Layout();
@@ -170,7 +207,8 @@ private:
     void InvalidateFormat();
     void RefreshLanguage(bool force = false);
     bool FormatAvailable() const;
-    bool Save(bool as);
+    bool Save(bool as, std::optional<Encoding> conversion = {});
+    void ConvertEol(int mode);
     bool FileInOtherTab(const DocumentPath& file) const;
     bool ConfirmDiscard();
     void Close();
@@ -178,11 +216,28 @@ private:
     void Error(const std::wstring& text) const;
     void ShowFind(bool show, bool useSelection = false, bool replacing = false);
     void ReplaceMatches(bool all);
+    void ReplaceStep();
+    void StopReplace();
+    void ApplyReplacement(Position start, Position end, std::string_view text, std::uint64_t count, bool all);
+    std::string ExpandReplacement(std::string_view replacement);
+    void UpdateSearchControls();
+    void ToggleSearchScope();
+    bool Checked(HWND box) const { return SendMessageW(box, BM_GETCHECK, 0, 0) == BST_CHECKED; }
+    bool Regex() const { return (searchFlags_ & SCFIND_REGEXP) != 0; }
+    std::pair<Position, Position> SearchRange() const;
+    Position SearchEdge(Position cursor, Position limit, bool forward);
+    Position FindForwardSlice(Position cursor, Position limit, Position& edge);
+    Position AfterMatch(Position start, Position end, Position limit) const;
+    void StartBinarySearch(bool backwards, bool countAll);
+    void FinishBinarySearch();
+    std::uint64_t BinaryCaret() const;
+    void GoToByte(std::uint64_t offset, std::size_t length = 1);
     std::wstring SelectedFindText() const;
     void QueryChanged();
     void QueueHighlight();
     void Highlight();
     Position Find(Position start, Position end, bool visible = false);
+    bool ReportRegexFailure();
     void NavigateMatch(bool forward);
     void FindStep();
     void StopFind();
@@ -228,6 +283,10 @@ bool Editor::CreateControls() {
     replacementBox_ = create(L"EDIT", L"", WS_TABSTOP | ES_AUTOHSCROLL, window,
                              replacementInput, WS_EX_CLIENTEDGE);
     caseBox_ = create(L"BUTTON", L"Match case", WS_TABSTOP | BS_AUTOCHECKBOX, window, matchCase);
+    wholeWordBox_ = create(L"BUTTON", L"Whole word", WS_TABSTOP | BS_AUTOCHECKBOX, window, wholeWord);
+    regexBox_ = create(L"BUTTON", L"Regular expression", WS_TABSTOP | BS_AUTOCHECKBOX, window, regexSearch);
+    selectionBox_ = create(L"BUTTON", L"In selection", WS_TABSTOP | BS_AUTOCHECKBOX, window, inSelection);
+    hexBox_ = create(L"BUTTON", L"Hex bytes", WS_TABSTOP | BS_AUTOCHECKBOX, window, hexQuery);
     previousButton_ = create(L"BUTTON", L"Previous", WS_TABSTOP, window, findPrevious);
     nextButton_ = create(L"BUTTON", L"Next", WS_TABSTOP, window, findNext);
     countButton_ = create(L"BUTTON", L"Count", WS_TABSTOP, window, toggleCount);
@@ -236,7 +295,8 @@ bool Editor::CreateControls() {
     replaceAllButton_ = create(L"BUTTON", L"Replace All", WS_TABSTOP, window, replaceAll);
     if (!editor_ || !status_ || !queryBox_ || !findLabel_ || !caseBox_ ||
         !nextButton_ || !previousButton_ || !countButton_ || !closeButton_ ||
-        !replacementLabel_ || !replacementBox_ || !replaceButton_ || !replaceAllButton_)
+        !replacementLabel_ || !replacementBox_ || !replaceButton_ || !replaceAllButton_ ||
+        !wholeWordBox_ || !regexBox_ || !selectionBox_ || !hexBox_)
         return false;
     for (const auto field : {queryBox_, replacementBox_}) {
         SendMessageW(field, EM_SETLIMITTEXT, maxFindTextLength, 0);
@@ -255,7 +315,7 @@ bool Editor::CreateControls() {
     Sci(SCI_SETTABWIDTH, jsonIndentWidth);
     Sci(SCI_SETINDENT, jsonIndentWidth);
     Sci(SCI_SETIDLESTYLING, SC_IDLESTYLING_TOVISIBLE);
-    Sci(SCI_SETMODEVENTMASK, SC_MOD_INSERTTEXT | SC_MOD_DELETETEXT);
+    Sci(SCI_SETMODEVENTMASK, SC_MOD_INSERTTEXT | SC_MOD_DELETETEXT | SC_MOD_CONTAINER);
     Sci(SCI_INDICSETSTYLE, matchIndicator, INDIC_STRAIGHTBOX);
     Sci(SCI_INDICSETFORE, matchIndicator, RGB(222, 139, 18));
     Sci(SCI_INDICSETALPHA, matchIndicator, 70);
@@ -273,7 +333,8 @@ void Editor::UpdateDpi() {
     if (font) {
         for (const auto control : {status_, findLabel_, queryBox_, caseBox_, nextButton_,
                                   previousButton_, countButton_, closeButton_, replacementLabel_,
-                                  replacementBox_, replaceButton_, replaceAllButton_})
+                                  replacementBox_, replaceButton_, replaceAllButton_, wholeWordBox_,
+                                  regexBox_, selectionBox_, hexBox_})
             SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
         if (uiFont_)
             DeleteObject(uiFont_);
@@ -296,7 +357,7 @@ void Editor::Layout() {
     const int parts[]{edge(320), edge(162), edge(70), -1};
     SendMessageW(status_, SB_SETPARTS, std::size(parts), reinterpret_cast<LPARAM>(parts));
     GetWindowRect(status_, &footer);
-    const int top = replaceVisible_ ? px(76) : findVisible_ ? px(42) : 0;
+    const int top = replaceVisible_ ? px(103) : findVisible_ ? px(69) : 0;
     const int bottom = area.bottom - (footer.bottom - footer.top);
     MoveWindow(editor_, 0, top, area.right, std::max(0, bottom - top), TRUE);
     if (findVisible_) {
@@ -309,11 +370,15 @@ void Editor::Layout() {
             MoveWindow(control, x, px(8), px(width), px(26), TRUE);
             x += px(width + 3);
         }
+        MoveWindow(wholeWordBox_, px(50), px(39), px(98), px(22), TRUE);
+        MoveWindow(regexBox_, px(150), px(39), px(145), px(22), TRUE);
+        MoveWindow(selectionBox_, px(300), px(39), px(110), px(22), TRUE);
+        MoveWindow(hexBox_, px(50), px(39), px(115), px(22), TRUE);
         if (replaceVisible_) {
-            MoveWindow(replacementLabel_, px(12), px(42), px(32), px(26), TRUE);
-            MoveWindow(replacementBox_, px(50), px(42), field, px(26), TRUE);
-            MoveWindow(replaceButton_, px(59) + field, px(42), px(83), px(26), TRUE);
-            MoveWindow(replaceAllButton_, px(145) + field, px(42), px(95), px(26), TRUE);
+            MoveWindow(replacementLabel_, px(12), px(69), px(32), px(26), TRUE);
+            MoveWindow(replacementBox_, px(50), px(69), field, px(26), TRUE);
+            MoveWindow(replaceButton_, px(59) + field, px(69), px(83), px(26), TRUE);
+            MoveWindow(replaceAllButton_, px(145) + field, px(69), px(95), px(26), TRUE);
         }
     }
     QueueHighlight();
@@ -322,7 +387,10 @@ void Editor::Layout() {
 void Editor::UpdateTitle() {
     const auto& label = !FilePath().empty() ? FilePath() :
                         loading_.valid() ? document_.PendingPath() : document_.FailedPath();
-    const auto caption = (label.empty() ? std::wstring(L"Untitled") : label.filename().wstring()) +
+    const auto base = label.empty() ? (recovered_ ? L"Recovered — " +
+        (recoveredSource_.empty() ? std::wstring(L"Untitled") : recoveredSource_.filename().wstring()) :
+        std::wstring(L"Untitled")) : label.filename().wstring();
+    const auto caption = base +
                          (Dirty() ? L" *" : L"");
     SetWindowTextW(window, caption.c_str());
     SendMessageW(Owner(), editorTabChanged, reinterpret_cast<WPARAM>(window), 0);
@@ -337,7 +405,7 @@ void Editor::UpdateStatus() {
         location += L", Col " + std::to_wstring(Sci(SCI_GETCOLUMN, position) + 1);
     std::wstring detail;
     if (binarySize_) {
-        location = std::format(L"Offset {:X}", sectionIndex_ * binaryPageSize);
+        location = std::format(L"Offset 0x{:X}", BinaryCaret());
         detail = L"Hexadecimal · Read-only · Page " + std::to_wstring(sectionIndex_ + 1) +
                  L"/" + std::to_wstring(PageCount());
     } else if (storage_) {
@@ -345,7 +413,9 @@ void Editor::UpdateStatus() {
                  L"/" + std::to_wstring(PageCount());
     } else {
         detail = LanguageName(language_);
-        if (language_ != Language::plain && extensionLanguage_ == Language::plain)
+        if (languageOverride_)
+            detail += L" (manual)";
+        else if (language_ != Language::plain && extensionLanguage_ == Language::plain)
             detail += L" (detected)";
         if (language_ != Language::plain && !syntaxEnabled_)
             detail += L" · Syntax off";
@@ -394,6 +464,20 @@ void Editor::UpdateMenu() {
     const bool editable = ready && !storage_ && !binarySize_;
     for (const auto command : {saveFile, saveFileAs, undo, redo, cut, paste, showReplace})
         enable(command, editable);
+    for (std::size_t i = 0; i < std::size(saveEncodings); ++i)
+        enable(static_cast<UINT>(firstSaveEncoding + i), editable);
+    for (const auto command : {eolCrLf, eolLf, eolCr})
+        enable(command, editable);
+    const auto eol = Sci(SCI_GETEOLMODE);
+    CheckMenuRadioItem(menu, eolCrLf, eolCr, eol == SC_EOL_LF ? eolLf : eol == SC_EOL_CR ? eolCr : eolCrLf,
+                       MF_BYCOMMAND);
+    enable(languageAuto, ready && !binarySize_);
+    for (std::size_t i = 0; i < std::size(editorLanguages); ++i) {
+        const auto command = static_cast<UINT>(firstLanguage + i);
+        enable(command, ready && !binarySize_);
+        CheckMenuItem(menu, command, MF_BYCOMMAND | (languageOverride_ == editorLanguages[i] ? MF_CHECKED : MF_UNCHECKED));
+    }
+    CheckMenuItem(menu, languageAuto, MF_BYCOMMAND | (languageOverride_ ? MF_UNCHECKED : MF_CHECKED));
     const auto formatCopy = storage_ && language_ == Language::json;
     ModifyMenuW(menu, formatDocument, MF_BYCOMMAND | MF_STRING, formatDocument,
                 formatCopy ? L"&Format to Copy…\tShift+Alt+F" : L"&Format Document\tShift+Alt+F");
@@ -427,6 +511,55 @@ bool Editor::IsEmpty() const {
 
 bool Editor::ConfirmClose() {
     return loading_.valid() || ConfirmDiscard();
+}
+
+SessionTab Editor::Session() const {
+    return loading_.valid() ? SessionTab{document_.PendingPath(), document_.PendingOptions(), languageOverride_} :
+        SessionTab{FilePath(), document_.CurrentOptions(), languageOverride_};
+}
+
+std::optional<std::size_t> Editor::DraftSize() const {
+    if (!Dirty() || binarySize_ || storage_)
+        return std::nullopt;
+    return static_cast<std::size_t>(Sci(SCI_GETLENGTH));
+}
+
+std::optional<RecoveryDraft> Editor::CaptureDraft(std::size_t limit) const {
+    const auto size = DraftSize();
+    if (!size || *size > limit)
+        return std::nullopt;
+    const auto pointer = reinterpret_cast<const char*>(Sci(SCI_GETCHARACTERPOINTER));
+    if (!pointer && *size)
+        return std::nullopt;
+    return RecoveryDraft{FilePath().empty() ? recoveredSource_ : FilePath(), document_.TextEncoding(),
+        document_.HasBom(), static_cast<int>(Sci(SCI_GETEOLMODE)), languageOverride_,
+        std::string(pointer ? pointer : "", *size)};
+}
+
+bool Editor::RestoreDraft(RecoveryDraft draft) {
+    if (!IsEmpty())
+        return false;
+    recovered_ = true;
+    recoveredSource_ = std::move(draft.source);
+    document_.SetDraftEncoding(draft.encoding, draft.hasBom);
+    languageOverride_ = draft.language;
+    if (!languageOverride_ && !recoveredSource_.empty())
+        extensionLanguage_ = DetectLanguage(recoveredSource_);
+    Sci(SCI_SETEOLMODE, draft.eol);
+    if (!draft.text.empty())
+        Sci(SCI_ADDTEXT, draft.text.size(), reinterpret_cast<LPARAM>(draft.text.data()));
+    Sci(SCI_SETSEL, 0, 0);
+    RefreshLanguage(true);
+    UpdateTitle();
+    return true;
+}
+
+void Editor::SetLanguage(std::optional<Language> language) {
+    InvalidateFormat();
+    languageOverride_ = language;
+    syntaxOverride_.reset();
+    RefreshLanguage(true);
+    SendMessageW(Owner(), editorDraftChanged, 0, 0);
 }
 
 void Editor::ConfigureDocument() {
@@ -511,8 +644,11 @@ void Editor::Open(DocumentPath file, OpenOptions options, bool discardConfirmed)
         Error(L"Could not start the file loading thread.");
         return;
     }
+    if (!document_.Current().SameFile(file))
+        languageOverride_.reset();
     document_.BeginOpen(std::move(file), options);
     InvalidateFormat();
+    stopBinarySearch_.request_stop();
     Sci(SCI_SETREADONLY, 1);
     UpdateTitle();
     UpdateMenu();
@@ -548,6 +684,12 @@ void Editor::FinishOpen() {
     }
     StopCount();
     StopFind();
+    StopReplace();
+    stopBinarySearch_.request_stop();
+    searchScope_.reset();
+    SendMessageW(selectionBox_, BM_SETCHECK, BST_UNCHECKED, 0);
+    emptyMatch_.reset();
+    binaryMatch_.reset();
     const bool sectioned = result.longestLine >= sectionedLineThreshold;
     if (sectioned && !storage_) {
         storage_ = CreateWindowW(L"Scintilla", L"", WS_CHILD, 0, 0, 0, 0,
@@ -563,12 +705,16 @@ void Editor::FinishOpen() {
         LeaveSectionedView();
     }
     document_.Opened(result);
+    recovered_ = false;
+    recoveredSource_.clear();
     loadError_.clear();
     binarySize_ = result.binarySize;
+    QueryChanged();
     sectionIndex_ = segmentStart_ = segmentEnd_ = 0;
     automaticSyntax_ = result.longestLine < longLineHighlightLimit;
     syntaxOverride_.reset();
     extensionLanguage_ = DetectLanguage(FilePath());
+    SendMessageW(Owner(), editorFileOpened, reinterpret_cast<WPARAM>(window), 0);
     if ((binarySize_ || sectioned) && replaceVisible_)
         ShowFind(true);
     highlighted_ = false;
@@ -599,9 +745,9 @@ void Editor::RefreshLanguage(bool force) {
     KillTimer(window, languageTimer);
     if (loading_.valid())
         return;
-    auto detected = binarySize_ ? Language::plain : extensionLanguage_;
+    auto detected = binarySize_ ? Language::plain : languageOverride_.value_or(extensionLanguage_);
     const auto length = Doc(SCI_GETLENGTH);
-    if (detected == Language::plain && length > 0 && !storage_ && !binarySize_) {
+    if (!languageOverride_ && detected == Language::plain && length > 0 && !storage_ && !binarySize_) {
         char sample[languageSampleSize + 1]{};
         const auto end = std::min<Position>(length, languageSampleSize);
         Sci_TextRangeFull range{{0, end}, sample};
@@ -798,10 +944,12 @@ bool Editor::FileInOtherTab(const DocumentPath& file) const {
                         reinterpret_cast<LPARAM>(&file)) != 0;
 }
 
-bool Editor::Save(bool as) {
+bool Editor::Save(bool as, std::optional<Encoding> conversion) {
     if (loading_.valid() || storage_ || binarySize_)
         return false;
-    const auto suggestion = FilePath().empty() ? Path(L"Untitled.txt") : FilePath().filename();
+    const auto suggestion = !FilePath().empty() ? FilePath().filename() :
+        recovered_ && !recoveredSource_.empty() ? Path(L"Recovered " + recoveredSource_.filename().wstring()) :
+        Path(L"Untitled.txt");
     const auto chooseDestination = [&] { return DocumentPath::Inspect(ChoosePath(true, suggestion)); };
     auto destination = as || FilePath().empty() ? chooseDestination() : DocumentPath::Inspect(FilePath());
     std::optional<FileSnapshot> confirmed;
@@ -818,8 +966,10 @@ bool Editor::Save(bool as) {
         }
         const bool pathChanged = FilePath() != destination.path;
         const auto saved = document_.Save(destination, {pointer ? pointer : "", length},
-                                          confirmed ? &*confirmed : nullptr);
+                                          confirmed ? &*confirmed : nullptr, conversion);
         if (saved.status == SaveStatus::saved) {
+            recovered_ = false;
+            recoveredSource_.clear();
             if (pathChanged)
                 InvalidateFormat();
             extensionLanguage_ = DetectLanguage(FilePath());
@@ -828,6 +978,7 @@ bool Editor::Save(bool as) {
             UpdateTitle();
             UpdateMenu();
             UpdateStatus();
+            SendMessageW(Owner(), editorFileOpened, reinterpret_cast<WPARAM>(window), 0);
             return true;
         }
         if (saved.status == SaveStatus::failed) {
@@ -852,6 +1003,21 @@ bool Editor::Save(bool as) {
         }
     }
     return false;
+}
+
+void Editor::ConvertEol(int mode) {
+    if (loading_.valid() || Sci(SCI_GETREADONLY))
+        return;
+    const auto previous = Sci(SCI_GETEOLMODE);
+    Sci(SCI_BEGINUNDOACTION);
+    Sci(SCI_CONVERTEOLS, mode);
+    if (previous != mode)
+        Sci(SCI_ADDUNDOACTION, previous | (mode << 2), 0);
+    Sci(SCI_SETEOLMODE, mode);
+    Sci(SCI_ENDUNDOACTION);
+    UpdateMenu();
+    UpdateStatus();
+    SendMessageW(Owner(), editorDraftChanged, 0, 0);
 }
 
 void Editor::Close() {
@@ -899,11 +1065,17 @@ void Editor::ShowFind(bool show, bool useSelection, bool replacing) {
     }
     findVisible_ = show;
     replaceVisible_ = show && replacing;
+    if (!show) {
+        StopReplace();
+        stopBinarySearch_.request_stop();
+        UpdateStatus();
+    }
     for (const auto control : {findLabel_, queryBox_, caseBox_, previousButton_,
                               nextButton_, countButton_, closeButton_})
         ShowWindow(control, show ? SW_SHOW : SW_HIDE);
     for (const auto control : {replacementLabel_, replacementBox_, replaceButton_, replaceAllButton_})
         ShowWindow(control, replaceVisible_ ? SW_SHOW : SW_HIDE);
+    UpdateSearchControls();
     Layout();
     if (show) {
         SetFocus(queryBox_);
@@ -913,89 +1085,181 @@ void Editor::ShowFind(bool show, bool useSelection, bool replacing) {
     }
 }
 
-void Editor::ReplaceMatches(bool all) {
-    if (!replaceVisible_ || query_.empty() || loading_.valid() || Sci(SCI_GETREADONLY))
+void Editor::StopReplace() {
+    if (!replacing_)
         return;
-    StopCount();
-    StopFind();
-    const Position length = Sci(SCI_GETLENGTH);
-    const Position anchor = Sci(SCI_GETANCHOR), caret = Sci(SCI_GETCURRENTPOS);
-    Position newAnchor = anchor, newCaret = caret;
-    Position start = 0, end = length;
-    std::uint64_t count = 0;
+    replacing_.reset();
+    KillTimer(window, replaceTimer);
+    SetWindowTextW(replaceAllButton_, L"Replace All");
+    if (searchStatus_.starts_with(L"Preparing replacement"))
+        searchStatus_ = L"Replace canceled";
+}
+
+std::string Editor::ExpandReplacement(std::string_view replacement) {
+    if (!Regex())
+        return std::string(replacement);
     std::string output;
-    try {
-        wchar_t text[maxFindTextLength + 1]{};
-        const auto size = GetWindowTextW(replacementBox_, text, static_cast<int>(std::size(text)));
-        const auto replacement = ToUtf8({text, static_cast<std::size_t>(size)});
-        if (all) {
-            const auto bytes = reinterpret_cast<const char*>(Sci(SCI_GETCHARACTERPOINTER));
-            if (!bytes)
-                return;
-            Position cursor = 0;
-            while (cursor < length) {
-                const auto match = Find(cursor, length);
-                if (match < 0)
-                    break;
-                output.append(bytes + cursor, match - cursor);
-                output += replacement;
-                cursor = Sci(SCI_GETTARGETEND);
-                const auto newEnd = static_cast<Position>(output.size());
-                const auto track = [match, cursor, newEnd](Position original, Position& updated) {
-                    if (original >= cursor)
-                        updated = newEnd + (original - cursor);
-                    else if (original > match)
-                        updated = newEnd;
-                };
-                track(anchor, newAnchor);
-                track(caret, newCaret);
-                ++count;
-                if (output.size() >= std::numeric_limits<int>::max())
-                    throw std::length_error("Replacement result too large");
+    while (!replacement.empty()) {
+        auto ch = replacement.front();
+        replacement.remove_prefix(1);
+        if (ch == '\\' && !replacement.empty()) {
+            ch = replacement.front();
+            if (ch == '0') {
+                const auto start = Sci(SCI_GETTARGETSTART);
+                const auto length = Sci(SCI_GETTARGETEND) - start;
+                if (length > 0) {
+                    if (const auto bytes = reinterpret_cast<const char*>(Sci(SCI_GETRANGEPOINTER, start, length)))
+                        output.append(bytes, static_cast<std::size_t>(length));
+                }
+                replacement.remove_prefix(1);
+                continue;
             }
-            if (count)
-                output.append(bytes + cursor, length - cursor);
-        } else {
-            const auto selection = Sci(SCI_GETSELECTIONSTART);
-            start = Find(selection, length);
-            if (start < 0 && selection > 0)
-                start = Find(0, length);
-            if (start >= 0) {
-                end = Sci(SCI_GETTARGETEND);
-                output = replacement;
-                count = 1;
+            if (ch >= '1' && ch <= '9') {
+                const auto tag = ch - '0';
+                const auto length = Sci(SCI_GETTAG, tag);
+                if (length > 0) {
+                    std::string capture(static_cast<std::size_t>(length) + 1, '\0');
+                    Sci(SCI_GETTAG, tag, reinterpret_cast<LPARAM>(capture.data()));
+                    output.append(capture.data(), static_cast<std::size_t>(length));
+                }
+                replacement.remove_prefix(1);
+                continue;
+            }
+            if (ch == '\\') {
+                replacement.remove_prefix(1);
+            } else {
+                ch = '\\';
             }
         }
-        if (output.size() >= std::numeric_limits<int>::max())
-            throw std::length_error("Replacement result too large");
-    } catch (...) {
-        Error(L"Could not prepare the replacement. The document was unchanged.");
-        return;
+        output += ch;
     }
+    return output;
+}
+
+void Editor::ApplyReplacement(Position start, Position end, std::string_view text, std::uint64_t count, bool all) {
     if (count) {
+        const auto originalScope = searchScope_;
         const auto line = Sci(SCI_GETFIRSTVISIBLELINE);
+        const auto caret = Sci(SCI_GETCURRENTPOS);
+        const auto insertionEnd = start + static_cast<Position>(text.size());
         Sci(SCI_BEGINUNDOACTION);
         Sci(SCI_SETTARGETRANGE, start, end);
         Sci(SCI_SETSTATUS, SC_STATUS_OK);
-        Sci(SCI_REPLACETARGETMINIMAL, output.size(), reinterpret_cast<LPARAM>(output.c_str()));
+        Sci(SCI_REPLACETARGETMINIMAL, text.size(), reinterpret_cast<LPARAM>(text.data()));
         Sci(SCI_ENDUNDOACTION);
         if (Sci(SCI_GETSTATUS) != SC_STATUS_OK) {
             Error(L"Could not apply the replacement.");
             return;
         }
-        if (all) {
-            Sci(SCI_SETSEL, newAnchor, newCaret);
-            Sci(SCI_SETFIRSTVISIBLELINE, line);
-        } else {
-            const auto position = start + static_cast<Position>(output.size());
-            Sci(SCI_SETSEL, position, position);
+        if (originalScope) {
+            searchScope_ = {originalScope->first, originalScope->second + insertionEnd - end};
+            SendMessageW(selectionBox_, BM_SETCHECK, BST_CHECKED, 0);
         }
+        const auto next = all ? (caret <= start ? caret : caret >= end ? caret + insertionEnd - end : insertionEnd) :
+            insertionEnd;
+        Sci(SCI_SETSEL, next, next);
+        if (all)
+            Sci(SCI_SETFIRSTVISIBLELINE, line);
         SetFocus(editor_);
     }
     searchStatus_ = count == 0 ? L"No matches" : count == 1 ? L"Replaced 1 match" :
                     L"Replaced " + std::to_wstring(count) + L" matches";
     UpdateStatus();
     QueueHighlight();
+}
+
+void Editor::ReplaceMatches(bool all) {
+    if (replacing_) {
+        StopReplace();
+        searchStatus_ = L"Replace canceled";
+        UpdateStatus();
+        return;
+    }
+    if (!replaceVisible_ || query_.empty() || loading_.valid() || Sci(SCI_GETREADONLY))
+        return;
+    StopCount();
+    StopFind();
+    try {
+        wchar_t text[maxFindTextLength + 1]{};
+        const auto size = GetWindowTextW(replacementBox_, text, static_cast<int>(std::size(text)));
+        auto replacement = ToUtf8({text, static_cast<std::size_t>(size)});
+        const auto [start, end] = SearchRange();
+        if (all) {
+            replacing_.emplace(ReplaceProgress{end, start, -1, 0, 0, std::move(replacement), {}});
+            SetWindowTextW(replaceAllButton_, L"Cancel");
+            SetTimer(window, replaceTimer, 10, nullptr);
+            ReplaceStep();
+            return;
+        }
+        auto selection = std::clamp<Position>(Sci(SCI_GETSELECTIONSTART), start, end);
+        if (emptyMatch_ == selection)
+            selection = AfterMatch(selection, selection, end);
+        auto match = selection <= end ? Find(selection, end) : -1;
+        if (ReportRegexFailure())
+            return;
+        if (match < 0 && selection > start)
+            match = Find(start, end);
+        if (ReportRegexFailure())
+            return;
+        if (match < 0) {
+            ApplyReplacement(0, 0, "", 0, false);
+        } else {
+            const auto matchEnd = Sci(SCI_GETTARGETEND);
+            const auto output = ExpandReplacement(replacement);
+            ApplyReplacement(match, matchEnd, output, 1, false);
+            if (match == matchEnd)
+                emptyMatch_ = match + static_cast<Position>(output.size());
+        }
+    } catch (...) {
+        Error(L"Could not prepare the replacement. The document was unchanged.");
+    }
+}
+
+void Editor::ReplaceStep() {
+    auto& task = *replacing_;
+    const auto deadline = Clock::now() + 8ms;
+    try {
+        while ((task.cursor < task.limit || (Regex() && task.cursor == task.limit)) && Clock::now() < deadline) {
+            Position edge = task.cursor;
+            const auto match = FindForwardSlice(task.cursor, task.limit, edge);
+            if (ReportRegexFailure())
+                return;
+            if (match < 0) {
+                task.cursor = edge == task.limit ? edge + 1 : edge;
+                continue;
+            }
+            const auto end = Sci(SCI_GETTARGETEND);
+            if (task.first < 0) {
+                task.first = match;
+            } else if (match > task.last) {
+                const auto gap = match - task.last;
+                const auto bytes = reinterpret_cast<const char*>(Sci(SCI_GETRANGEPOINTER, task.last, gap));
+                if (!bytes)
+                    throw std::runtime_error("Could not read replacement range");
+                task.output.append(bytes, static_cast<std::size_t>(gap));
+            }
+            if (Regex())
+                task.output += ExpandReplacement(task.replacement);
+            else
+                task.output += task.replacement;
+            if (task.output.size() >= std::numeric_limits<int>::max())
+                throw std::length_error("Replacement result too large");
+            task.last = end;
+            task.cursor = AfterMatch(match, end, task.limit);
+            ++task.count;
+        }
+        if (task.cursor > task.limit || (!Regex() && task.cursor == task.limit)) {
+            auto completed = std::move(task);
+            StopReplace();
+            ApplyReplacement(completed.first, completed.last, completed.output, completed.count, true);
+        } else {
+            searchStatus_ = L"Preparing replacement… " + std::to_wstring(task.count);
+            UpdateStatus();
+        }
+    } catch (...) {
+        StopReplace();
+        Error(L"Could not prepare the replacement. The document was unchanged.");
+    }
 }
 
 void Editor::QueryChanged() {
@@ -1008,9 +1272,86 @@ void Editor::QueryChanged() {
     }
     StopCount();
     StopFind();
+    StopReplace();
+    stopBinarySearch_.request_stop();
+    binaryMatch_.reset();
+    emptyMatch_.reset();
     searchStatus_.clear();
+    searchFlags_ = Checked(caseBox_) ? SCFIND_MATCHCASE : SCFIND_NONE;
+    regexSearchFailed_ = false;
+    if (!binarySize_ && !storage_ && Checked(regexBox_))
+        searchFlags_ |= SCFIND_REGEXP | SCFIND_CXX11REGEX;
+    else if (Checked(wholeWordBox_))
+        searchFlags_ |= SCFIND_WHOLEWORD;
+    if (Regex() && !query_.empty()) {
+        try {
+            const std::wregex pattern(text);
+        } catch (const std::regex_error&) {
+            query_.clear();
+            searchStatus_ = L"Invalid regular expression";
+        }
+    }
+    UpdateSearchControls();
     UpdateStatus();
     QueueHighlight();
+}
+
+void Editor::UpdateSearchControls() {
+    ShowWindow(wholeWordBox_, findVisible_ && !binarySize_ ? SW_SHOW : SW_HIDE);
+    ShowWindow(regexBox_, findVisible_ && !binarySize_ && !storage_ ? SW_SHOW : SW_HIDE);
+    ShowWindow(selectionBox_, findVisible_ && !binarySize_ && !storage_ ? SW_SHOW : SW_HIDE);
+    ShowWindow(hexBox_, findVisible_ && binarySize_ ? SW_SHOW : SW_HIDE);
+    EnableWindow(wholeWordBox_, !Regex());
+    EnableWindow(caseBox_, !(binarySize_ && Checked(hexBox_)));
+}
+
+void Editor::ToggleSearchScope() {
+    const bool wanted = Checked(selectionBox_);
+    searchScope_.reset();
+    if (wanted) {
+        const auto start = Sci(SCI_GETSELECTIONSTART);
+        const auto end = Sci(SCI_GETSELECTIONEND);
+        if (start != end)
+            searchScope_ = {start, end};
+        else
+            SendMessageW(selectionBox_, BM_SETCHECK, BST_UNCHECKED, 0);
+    }
+    QueryChanged();
+    if (wanted && !searchScope_) {
+        searchStatus_ = L"Select some text first";
+        UpdateStatus();
+    }
+}
+
+std::pair<Position, Position> Editor::SearchRange() const {
+    return searchScope_.value_or(std::pair<Position, Position>{0, Doc(SCI_GETLENGTH)});
+}
+
+Position Editor::SearchEdge(Position cursor, Position limit, bool forward) {
+    const auto edge = forward ? std::min(cursor + searchBlock, limit) : std::max(cursor - searchBlock, limit);
+    if (edge == limit)
+        return edge;
+    if (Regex()) {
+        const auto line = Doc(SCI_LINEFROMPOSITION, edge);
+        if (!forward)
+            return std::max<Position>(Doc(SCI_POSITIONFROMLINE, line), limit);
+        const auto following = Doc(SCI_POSITIONFROMLINE, line + 1);
+        return following > edge ? std::min<Position>(following, limit) : limit;
+    }
+    return Doc(SCI_POSITIONAFTER, edge - 1);
+}
+
+Position Editor::FindForwardSlice(Position cursor, Position limit, Position& edge) {
+    edge = SearchEdge(cursor, limit, true);
+    const auto overlap = Regex() ? 0 : static_cast<Position>(query_.size()) * 4;
+    const auto match = Find(cursor, std::min(edge + overlap, limit));
+    return match >= 0 && (match < edge || edge == limit) ? match : -1;
+}
+
+Position Editor::AfterMatch(Position start, Position end, Position limit) const {
+    if (end > start)
+        return end;
+    return end < limit ? Doc(SCI_POSITIONAFTER, end) : limit + 1;
 }
 
 void Editor::QueueHighlight() {
@@ -1020,10 +1361,27 @@ void Editor::QueueHighlight() {
 
 Position Editor::Find(Position start, Position end, bool visible) {
     const auto target = visible || !storage_ ? editor_ : storage_;
-    const bool exact = SendMessageW(caseBox_, BM_GETCHECK, 0, 0) == BST_CHECKED;
-    SendMessageW(target, SCI_SETSEARCHFLAGS, exact ? SCFIND_MATCHCASE : 0, 0);
+    SendMessageW(target, SCI_SETSEARCHFLAGS, searchFlags_, 0);
     SendMessageW(target, SCI_SETTARGETRANGE, start, end);
-    return SendMessageW(target, SCI_SEARCHINTARGET, query_.size(), reinterpret_cast<LPARAM>(query_.data()));
+    if (Regex())
+        SendMessageW(target, SCI_SETSTATUS, SC_STATUS_OK, 0);
+    const auto found = SendMessageW(target, SCI_SEARCHINTARGET, query_.size(), reinterpret_cast<LPARAM>(query_.data()));
+    if (Regex() && found < 0 && SendMessageW(target, SCI_GETSTATUS, 0, 0) != SC_STATUS_OK)
+        regexSearchFailed_ = true;
+    return found;
+}
+
+bool Editor::ReportRegexFailure() {
+    if (!regexSearchFailed_)
+        return false;
+    regexSearchFailed_ = false;
+    query_.clear();
+    StopFind();
+    StopCount();
+    StopReplace();
+    searchStatus_ = L"Regular expression could not be evaluated";
+    UpdateStatus();
+    return true;
 }
 
 void Editor::Highlight() {
@@ -1032,7 +1390,7 @@ void Editor::Highlight() {
     if (highlighted_)
         Sci(SCI_INDICATORCLEARRANGE, 0, length);
     highlighted_ = false;
-    if (query_.empty())
+    if (query_.empty() || binarySize_)
         return;
     RECT area{};
     GetClientRect(editor_, &area);
@@ -1040,13 +1398,22 @@ void Editor::Highlight() {
     const auto deadline = Clock::now() + 12ms;
     int matches = 0;
     const auto highlightRange = [&](Position from, Position to) {
+        if (query_.empty())
+            return;
+        if (searchScope_) {
+            from = std::max(from, searchScope_->first);
+            to = std::min(to, searchScope_->second);
+        }
         to = std::min(to, from + searchBlock);
         while (from >= 0 && from < to && matches < 4096 && Clock::now() < deadline) {
             const auto match = Find(from, to, true);
+            if (ReportRegexFailure())
+                break;
             if (match < 0)
                 break;
-            from = Sci(SCI_GETTARGETEND);
-            Sci(SCI_INDICATORFILLRANGE, match, from - match);
+            const auto end = Sci(SCI_GETTARGETEND);
+            from = AfterMatch(match, end, to);
+            Sci(SCI_INDICATORFILLRANGE, match, end - match);
             highlighted_ = true;
             ++matches;
         }
@@ -1091,10 +1458,20 @@ void Editor::NavigateMatch(bool forward) {
         ShowFind(true);
         return;
     }
+    if (binarySize_) {
+        StartBinarySearch(!forward, false);
+        return;
+    }
+    StopReplace();
     StopCount();
     StopFind();
-    const auto start = segmentStart_ + Sci(forward ? SCI_GETSELECTIONEND : SCI_GETSELECTIONSTART);
-    finding_ = FindProgress{start, forward, false, true, start != (forward ? 0 : Doc(SCI_GETLENGTH))};
+    const auto [lower, upper] = SearchRange();
+    auto start = std::clamp<Position>(segmentStart_ + Sci(forward ? SCI_GETSELECTIONEND : SCI_GETSELECTIONSTART),
+                                      lower, upper);
+    if (emptyMatch_ == start)
+        start = forward ? AfterMatch(start, start, upper) :
+                start > lower ? Doc(SCI_POSITIONBEFORE, start) : lower - 1;
+    finding_ = FindProgress{start, forward, false, true};
     FindStep();
     if (finding_)
         SetTimer(window, findTimer, 10, nullptr);
@@ -1109,30 +1486,33 @@ void Editor::StopFind() {
 
 void Editor::FindStep() {
     auto& search = *finding_;
-    const auto length = Doc(SCI_GETLENGTH);
-    const auto limit = search.forward ? length : 0;
-    const auto overlap = static_cast<Position>(query_.size()) * 4;
+    const auto [lower, upper] = SearchRange();
+    const auto limit = search.forward ? upper : lower;
+    const auto overlap = Regex() ? 0 : static_cast<Position>(query_.size()) * 4;
     const auto deadline = Clock::now() + 8ms;
     do {
-        if (search.cursor == limit) {
-            if (search.wrapped || !search.canWrap || !length) {
+        const bool past = search.forward ? search.cursor > limit : search.cursor < limit;
+        if (past || (!Regex() && search.cursor == limit)) {
+            if (search.wrapped || (lower == upper && !Regex())) {
                 StopFind();
                 searchStatus_ = L"No matches";
                 UpdateStatus();
                 return;
             }
-            search.cursor = search.forward ? 0 : length;
+            search.cursor = search.forward ? lower : upper;
             search.wrapped = true;
             search.firstSlice = true;
         }
-        const auto edge = search.forward ? std::min(search.cursor + searchBlock, length)
-                                         : std::max<Position>(search.cursor - searchBlock, 0);
+        const auto edge = SearchEdge(search.cursor, limit, search.forward);
         const auto start = search.forward || search.firstSlice
-            ? search.cursor : std::min(search.cursor + overlap, length);
-        const auto end = search.forward ? std::min(edge + overlap, length) : edge;
+            ? search.cursor : std::min(search.cursor + overlap, upper);
+        const auto end = search.forward ? std::min(edge + overlap, upper) : edge;
         const auto match = Find(start, end);
+        if (ReportRegexFailure())
+            return;
         if (match >= 0) {
             const auto matchEnd = Doc(SCI_GETTARGETEND);
+            emptyMatch_ = match == matchEnd ? std::optional<Position>(match) : std::nullopt;
             searchStatus_ = search.wrapped ? L"Search wrapped" : L"";
             StopFind();
             ShowRange(match, matchEnd);
@@ -1140,7 +1520,7 @@ void Editor::FindStep() {
             QueueHighlight();
             return;
         }
-        search.cursor = edge;
+        search.cursor = edge == limit ? limit + (search.forward ? 1 : -1) : edge;
         search.firstSlice = false;
     } while (Clock::now() < deadline);
     searchStatus_ = L"Searching…";
@@ -1154,22 +1534,22 @@ void Editor::StopCount() {
 }
 
 void Editor::CountStep() {
-    const auto length = Doc(SCI_GETLENGTH);
+    const auto length = SearchRange().second;
     const auto deadline = Clock::now() + 8ms;
-    while (countPosition_ < length && Clock::now() < deadline) {
-        const auto edge = std::min(countPosition_ + searchBlock, length);
-        const auto overlap = static_cast<Position>(query_.size()) * 4;
-        const auto match = Find(countPosition_, std::min(edge + overlap, length));
-        if (match < 0 || match >= edge) {
-            // Round a slice boundary forward to a UTF-8 character start.
-            countPosition_ = edge == length ? length : Doc(SCI_POSITIONAFTER, edge - 1);
+    while ((countPosition_ < length || (Regex() && countPosition_ == length)) && Clock::now() < deadline) {
+        Position edge = countPosition_;
+        const auto match = FindForwardSlice(countPosition_, length, edge);
+        if (ReportRegexFailure())
+            return;
+        if (match < 0) {
+            countPosition_ = edge == length ? edge + 1 : edge;
         } else {
-            countPosition_ = Doc(SCI_GETTARGETEND);
+            countPosition_ = AfterMatch(match, Doc(SCI_GETTARGETEND), length);
             ++matchCount_;
         }
     }
     const auto count = std::to_wstring(matchCount_);
-    if (countPosition_ >= length) {
+    if (countPosition_ > length || (!Regex() && countPosition_ == length)) {
         StopCount();
         searchStatus_ = count + (matchCount_ == 1 ? L" match" : L" matches");
     } else {
@@ -1179,14 +1559,107 @@ void Editor::CountStep() {
 }
 
 void Editor::GoToLine() {
-    LineDialog line{Doc(SCI_LINEFROMPOSITION, segmentStart_ + Sci(SCI_GETCURRENTPOS)) + 1,
-                    Doc(SCI_GETLINECOUNT)};
+    if (binarySize_ == 0)
+        return;
+    LineDialog line{binarySize_ ? BinaryCaret() : static_cast<std::uint64_t>(
+                        Doc(SCI_LINEFROMPOSITION, segmentStart_ + Sci(SCI_GETCURRENTPOS)) + 1),
+                    binarySize_ ? *binarySize_ - 1 : static_cast<std::uint64_t>(Doc(SCI_GETLINECOUNT)),
+                    binarySize_.has_value()};
     if (DialogBoxParamW(instance, MAKEINTRESOURCEW(2), Owner(), LineDialogProc,
                         reinterpret_cast<LPARAM>(&line)) == IDOK) {
-        const auto position = Doc(SCI_POSITIONFROMLINE, line.result - 1);
-        ShowRange(position, position);
+        if (binarySize_)
+            GoToByte(line.result);
+        else {
+            const auto position = Doc(SCI_POSITIONFROMLINE, line.result - 1);
+            ShowRange(position, position);
+        }
         SetFocus(editor_);
+        binaryMatch_.reset();
     }
+}
+
+std::uint64_t Editor::BinaryCaret() const {
+    if (!binarySize_ || !*binarySize_)
+        return 0;
+    return std::min(*binarySize_ - 1, sectionIndex_ * binaryPageSize +
+        HexCellOffset(static_cast<std::size_t>(Sci(SCI_GETCURRENTPOS))));
+}
+
+void Editor::GoToByte(std::uint64_t offset, std::size_t length) {
+    if (!binarySize_ || offset >= *binarySize_)
+        return;
+    const auto page = static_cast<Position>(offset / binaryPageSize);
+    if (sectionIndex_ != page)
+        ShowSection(page);
+    if (sectionIndex_ != page)
+        return;
+    const auto end = std::min({*binarySize_, (static_cast<std::uint64_t>(page) + 1) * binaryPageSize, offset + length});
+    const auto first = HexCellPosition(offset % binaryPageSize);
+    const auto last = HexCellPosition((end - 1) % binaryPageSize) + 2;
+    Sci(SCI_SETSEL, last, first);
+    Sci(SCI_SCROLLCARET);
+    UpdateStatus();
+}
+
+void Editor::StartBinarySearch(bool backwards, bool countAll) {
+    if (binarySearch_.valid()) {
+        stopBinarySearch_.request_stop();
+        return;
+    }
+    const bool hex = Checked(hexBox_);
+    const auto pattern = hex ? ParseHexBytes(query_) : std::optional(query_);
+    if (!pattern) {
+        searchStatus_ = L"Enter pairs of hexadecimal digits";
+        UpdateStatus();
+        return;
+    }
+    if (pattern->empty() || !binarySize_ || loading_.valid())
+        return;
+    const auto caret = BinaryCaret();
+    const auto start = binaryMatch_ == caret && !backwards ?
+        std::min(*binarySize_, caret + binaryMatchLength_) : caret;
+    try {
+        stopBinarySearch_ = std::stop_source{};
+        binarySearch_ = std::async(std::launch::async, SearchBinary, FilePath(), *pattern, *binarySize_,
+                                   start, backwards, hex || Checked(caseBox_), countAll, stopBinarySearch_.get_token());
+        binaryCounting_ = countAll;
+        binaryMatchLength_ = pattern->size();
+        SetWindowTextW(countButton_, L"Cancel");
+        SetTimer(window, binarySearchTimer, 10, nullptr);
+        searchStatus_ = countAll ? L"Counting bytes…" : L"Searching bytes…";
+        UpdateStatus();
+    } catch (...) {
+        Error(L"Could not start searching the binary file.");
+    }
+}
+
+void Editor::FinishBinarySearch() {
+    if (binarySearch_.wait_for(0ms) != std::future_status::ready)
+        return;
+    KillTimer(window, binarySearchTimer);
+    SetWindowTextW(countButton_, L"Count");
+    const bool canceled = stopBinarySearch_.stop_requested();
+    BinarySearchResult result;
+    try {
+        result = binarySearch_.get();
+    } catch (...) {
+        result.failed = true;
+    }
+    if (canceled) {
+        if (searchStatus_.starts_with(L"Searching bytes") || searchStatus_.starts_with(L"Counting bytes"))
+            searchStatus_ = L"Search canceled";
+    } else if (result.failed) {
+        searchStatus_ = L"Could not read the binary file";
+    } else if (binaryCounting_) {
+        searchStatus_ = std::to_wstring(result.count) + (result.count == 1 ? L" match" : L" matches");
+    } else if (result.offset) {
+        GoToByte(*result.offset, binaryMatchLength_);
+        binaryMatch_ = result.offset;
+        searchStatus_ = std::format(L"Match at 0x{:X}{}", *result.offset, result.wrapped ? L" (wrapped)" : L"");
+    } else {
+        searchStatus_ = L"No matches";
+    }
+    UpdateStatus();
 }
 
 void Editor::ShowRange(Position start, Position end) {
@@ -1210,9 +1683,13 @@ void Editor::ShowSection(Position index, Position through) {
                 loadError_ = L"Could not read this page of the binary file.";
             return;
         }
-        StopCount();
+        if (binarySearch_.valid())
+            stopBinarySearch_.request_stop();
+        else
+            StopCount();
         StopFind();
         searchStatus_.clear();
+        binaryMatch_.reset();
         sectionIndex_ = index;
         PutReadOnlyPage(text);
         return;
@@ -1245,7 +1722,7 @@ void Editor::PutReadOnlyPage(std::string_view bytes) {
         Sci(SCI_ADDTEXT, bytes.size(), reinterpret_cast<LPARAM>(bytes.data()));
     Sci(SCI_SETSAVEPOINT);
     Sci(SCI_SETREADONLY, 1);
-    Sci(SCI_SETMODEVENTMASK, SC_MOD_INSERTTEXT | SC_MOD_DELETETEXT);
+    Sci(SCI_SETMODEVENTMASK, SC_MOD_INSERTTEXT | SC_MOD_DELETETEXT | SC_MOD_CONTAINER);
     Sci(SCI_SETSEL, 0, 0);
     Sci(SCI_SETXOFFSET, 0);
     Sci(SCI_SETSCROLLWIDTH, 1);
@@ -1278,6 +1755,17 @@ void Editor::JumpDocument(bool end) {
 }
 
 void Editor::CommandReceived(WORD command) {
+    if (command >= firstSaveEncoding && command < firstSaveEncoding + std::size(saveEncodings)) {
+        Save(false, saveEncodings[command - firstSaveEncoding]);
+        return;
+    }
+    if (command == languageAuto || (command >= firstLanguage && command < firstLanguage + std::size(editorLanguages))) {
+        if (!loading_.valid() && !binarySize_) {
+            SetLanguage(command == languageAuto ? std::nullopt :
+                std::optional(editorLanguages[command - firstLanguage]));
+        }
+        return;
+    }
     if (command >= firstReopenEncoding && command < firstReopenEncoding + std::size(openEncodings)) {
         const auto& file = document_.FailedPath().empty() ? FilePath() : document_.FailedPath();
         Open(DocumentPath::Inspect(file), OpenOptions{openEncodings[command - firstReopenEncoding]});
@@ -1286,6 +1774,9 @@ void Editor::CommandReceived(WORD command) {
     switch (command) {
     case saveFile: Save(false); break;
     case saveFileAs: Save(true); break;
+    case eolCrLf: ConvertEol(SC_EOL_CRLF); break;
+    case eolLf: ConvertEol(SC_EOL_LF); break;
+    case eolCr: ConvertEol(SC_EOL_CR); break;
     case formatDocument: BeginFormat(); break;
     case exitApp: Close(); break;
     case undo: Sci(SCI_UNDO); break;
@@ -1315,15 +1806,24 @@ void Editor::CommandReceived(WORD command) {
             RefreshLanguage();
         }
         break;
-    case matchCase: QueryChanged(); break;
+    case matchCase:
+    case wholeWord:
+    case regexSearch:
+    case hexQuery: QueryChanged(); break;
+    case inSelection: ToggleSearchScope(); break;
     case toggleCount:
+        if (binarySize_) {
+            StartBinarySearch(false, true);
+            break;
+        }
         StopFind();
+        StopReplace();
         if (counting_) {
             StopCount();
             searchStatus_ = L"Count canceled";
             UpdateStatus();
         } else if (!query_.empty()) {
-            countPosition_ = 0;
+            countPosition_ = SearchRange().first;
             matchCount_ = 0;
             counting_ = true;
             SetWindowTextW(countButton_, L"Cancel");
@@ -1363,7 +1863,10 @@ LRESULT Editor::Dispatch(UINT message, WPARAM wParam, LPARAM lParam) {
     case WM_COMMAND:
         if (LOWORD(wParam) == findInput && HIWORD(wParam) == EN_CHANGE)
             QueryChanged();
-        else
+        else if (LOWORD(wParam) == replacementInput && HIWORD(wParam) == EN_CHANGE) {
+            StopReplace();
+            UpdateStatus();
+        } else
             CommandReceived(LOWORD(wParam));
         return 0;
     case WM_NOTIFY: {
@@ -1379,10 +1882,23 @@ LRESULT Editor::Dispatch(UINT message, WPARAM wParam, LPARAM lParam) {
                 QueueHighlight();
             break;
         case SCN_MODIFIED:
+            if (notification.modificationType & SC_MOD_CONTAINER) {
+                const auto mode = notification.modificationType & SC_PERFORMED_UNDO ?
+                    notification.token & 3 : notification.token >> 2;
+                Sci(SCI_SETEOLMODE, mode);
+                UpdateMenu();
+                UpdateStatus();
+                SendMessageW(Owner(), editorDraftChanged, 0, 0);
+            }
             if (notification.modificationType & (SC_MOD_INSERTTEXT | SC_MOD_DELETETEXT)) {
                 InvalidateFormat();
                 StopCount();
                 StopFind();
+                StopReplace();
+                searchScope_.reset();
+                emptyMatch_.reset();
+                SendMessageW(selectionBox_, BM_SETCHECK, BST_UNCHECKED, 0);
+                SendMessageW(Owner(), editorDraftChanged, 0, 0);
                 searchStatus_.clear();
                 UpdateMargin();
                 QueueHighlight();
@@ -1411,6 +1927,10 @@ LRESULT Editor::Dispatch(UINT message, WPARAM wParam, LPARAM lParam) {
             CountStep();
         } else if (wParam == findTimer && finding_) {
             FindStep();
+        } else if (wParam == replaceTimer && replacing_) {
+            ReplaceStep();
+        } else if (wParam == binarySearchTimer && binarySearch_.valid()) {
+            FinishBinarySearch();
         }
         return 0;
     case WM_DROPFILES:
@@ -1421,6 +1941,7 @@ LRESULT Editor::Dispatch(UINT message, WPARAM wParam, LPARAM lParam) {
     case WM_DESTROY:
         stopLoading_.request_stop();
         stopFormatting_.request_stop();
+        stopBinarySearch_.request_stop();
         if (uiFont_)
             DeleteObject(uiFont_);
         return 0;
@@ -1483,6 +2004,31 @@ void OpenInEditorTab(HWND tab, const DocumentPath& file, OpenOptions options) {
 bool EditorTabMatchesFile(HWND tab, const DocumentPath& file) {
     const auto editor = TabController(tab);
     return editor && editor->MatchesFile(file);
+}
+
+SessionTab EditorTabSession(HWND tab) {
+    const auto editor = TabController(tab);
+    return editor ? editor->Session() : SessionTab{};
+}
+
+std::optional<std::size_t> EditorDraftSize(HWND tab) {
+    const auto editor = TabController(tab);
+    return editor ? editor->DraftSize() : std::nullopt;
+}
+
+std::optional<RecoveryDraft> CaptureEditorDraft(HWND tab, std::size_t limit) {
+    const auto editor = TabController(tab);
+    return editor ? editor->CaptureDraft(limit) : std::nullopt;
+}
+
+bool RestoreEditorDraft(HWND tab, RecoveryDraft draft) {
+    const auto editor = TabController(tab);
+    return editor && editor->RestoreDraft(std::move(draft));
+}
+
+void SetEditorTabLanguage(HWND tab, std::optional<Language> language) {
+    if (const auto editor = TabController(tab))
+        editor->SetLanguage(language);
 }
 
 void ApplyEditorTabSettings(HWND tab, const EditorSettings& settings) {

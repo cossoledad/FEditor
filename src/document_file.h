@@ -18,13 +18,15 @@ public:
     Encoding TextEncoding() const { return encoding_; }
     bool HasBom() const { return hasBom_; }
     OpenOptions CurrentOptions() const { return options_; }
+    OpenOptions PendingOptions() const { return pendingOptions_; }
+    void SetDraftEncoding(Encoding encoding, bool hasBom);
 
     bool Matches(const DocumentPath& candidate) const;
     void BeginOpen(DocumentPath file, OpenOptions options);
     void OpenFailed();
     void Opened(const LoadResult& result);
     SaveResult Save(const DocumentPath& destination, std::string_view text,
-                    const FileSnapshot* confirmed = nullptr);
+                    const FileSnapshot* confirmed = nullptr, std::optional<Encoding> conversion = {});
 
 private:
     DocumentPath current_;

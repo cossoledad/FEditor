@@ -51,14 +51,28 @@ void DocumentFile::Opened(const LoadResult& result) {
     hasBom_ = result.hasBom;
 }
 
+void DocumentFile::SetDraftEncoding(Encoding encoding, bool hasBom) {
+    encoding_ = encoding;
+    hasBom_ = hasBom;
+    options_ = OpenOptions{encoding};
+}
+
 SaveResult DocumentFile::Save(const DocumentPath& destination, std::string_view text,
-                              const FileSnapshot* confirmed) {
+                              const FileSnapshot* confirmed, std::optional<Encoding> conversion) {
     const auto& expected = confirmed ? *confirmed :
         current_.SameFile(destination) ? current_.snapshot : destination.snapshot;
-    auto result = SaveText(destination.path, text, encoding_, hasBom_, &expected);
+    const auto encoding = conversion.value_or(encoding_);
+    const bool bom = conversion ? encoding == Encoding::utf8Bom || encoding == Encoding::utf16LE ||
+                                   encoding == Encoding::utf16BE : hasBom_;
+    auto result = SaveText(destination.path, text, encoding, bom, &expected);
     if (result.status == SaveStatus::saved) {
         current_ = {destination.path, result.snapshot};
         failed_.clear();
+        if (conversion) {
+            encoding_ = encoding;
+            hasBom_ = bom;
+            options_ = OpenOptions{encoding};
+        }
     }
     return result;
 }

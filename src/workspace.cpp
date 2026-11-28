@@ -9,17 +9,20 @@
 #include <array>
 #include <cwchar>
 #include <iterator>
+#include <span>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 
 #include "Scintilla.h"
 #include "resource.h"
+#include "syntax.h"
 
 namespace {
 using Path = std::filesystem::path;
 constexpr wchar_t workspaceClass[] = L"FEditor.Workspace";
 constexpr UINT updateTabButtons = WM_APP + 3;
+constexpr UINT_PTR draftTimer = 1;
 
 void AddItems(HMENU menu, std::initializer_list<std::pair<UINT, const wchar_t*>> items) {
     for (const auto& [id, name] : items)
@@ -30,22 +33,26 @@ void AddPopup(HMENU menu, HMENU child, const wchar_t* name) {
     AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(child), name);
 }
 
-HMENU EncodingMenu(UINT first) {
+HMENU EncodingMenu(UINT first, std::span<const Encoding> encodings = openEncodings) {
     const auto menu = CreatePopupMenu();
-    for (std::size_t i = 0; i < std::size(openEncodings); ++i)
-        AppendMenuW(menu, MF_STRING, first + i, EncodingName(openEncodings[i]));
+    for (std::size_t i = 0; i < encodings.size(); ++i)
+        AppendMenuW(menu, MF_STRING, first + i, EncodingName(encodings[i]));
     return menu;
 }
 
-HMENU WorkspaceMenu() {
+HMENU WorkspaceMenu(HMENU& recent) {
     const auto menu = CreateMenu();
     const auto file = CreatePopupMenu();
     AddItems(file, {{newFile, L"&New Tab\tCtrl+N"}, {openFile, L"&Open…\tCtrl+O"}});
+    recent = CreatePopupMenu();
+    AddPopup(file, recent, L"Recent Files");
+    AddItems(file, {{restoreSession, L"Restore Last Session"}});
     AddPopup(file, EncodingMenu(firstOpenEncoding), L"Open with &Encoding");
     AddPopup(file, EncodingMenu(firstReopenEncoding), L"&Reopen with Encoding");
     AddItems(file, {{openHex, L"Open as &Hexadecimal…"}, {0, nullptr},
-                    {saveFile, L"&Save\tCtrl+S"}, {saveFileAs, L"Save &As…\tCtrl+Shift+S"},
-                    {closeTab, L"&Close Tab\tCtrl+W"}, {0, nullptr}, {exitApp, L"E&xit"}});
+                    {saveFile, L"&Save\tCtrl+S"}, {saveFileAs, L"Save &As…\tCtrl+Shift+S"}});
+    AddPopup(file, EncodingMenu(firstSaveEncoding, saveEncodings), L"Save with Encoding");
+    AddItems(file, {{closeTab, L"&Close Tab\tCtrl+W"}, {0, nullptr}, {exitApp, L"E&xit"}});
     AddPopup(menu, file, L"&File");
 
     const auto edit = CreatePopupMenu();
@@ -53,12 +60,15 @@ HMENU WorkspaceMenu() {
                     {cut, L"Cu&t\tCtrl+X"}, {copy, L"&Copy\tCtrl+C"},
                     {paste, L"&Paste\tCtrl+V"}, {selectAll, L"Select &All\tCtrl+A"},
                     {0, nullptr}, {formatDocument, L"&Format Document\tShift+Alt+F"}});
+    const auto endings = CreatePopupMenu();
+    AddItems(endings, {{eolCrLf, L"Windows (CRLF)"}, {eolLf, L"Unix (LF)"}, {eolCr, L"Classic Mac (CR)"}});
+    AddPopup(edit, endings, L"Convert Line Endings");
     AddPopup(menu, edit, L"&Edit");
 
     const auto search = CreatePopupMenu();
     AddItems(search, {{showFind, L"&Find…\tCtrl+F"}, {showReplace, L"&Replace…\tCtrl+H"},
                       {findNext, L"Find &Next\tF3"},
-                      {findPrevious, L"Find &Previous\tShift+F3"}, {goToLine, L"&Go to Line…\tCtrl+G"}});
+                      {findPrevious, L"Find &Previous\tShift+F3"}, {goToLine, L"&Go to Line / Byte Offset…\tCtrl+G"}});
     AddPopup(menu, search, L"&Search");
 
     const auto view = CreatePopupMenu();
@@ -67,6 +77,11 @@ HMENU WorkspaceMenu() {
                     {toggleSyntax, L"&Syntax Highlighting"}, {0, nullptr},
                     {previousSection, L"Previous File Section\tCtrl+Page Up"},
                     {nextSection, L"Next File Section\tCtrl+Page Down"}});
+    const auto languages = CreatePopupMenu();
+    AppendMenuW(languages, MF_STRING, languageAuto, L"Automatic");
+    for (std::size_t i = 0; i < std::size(editorLanguages); ++i)
+        AppendMenuW(languages, MF_STRING, firstLanguage + i, LanguageName(editorLanguages[i]));
+    AddPopup(view, languages, L"&Language");
     AddPopup(menu, view, L"&View");
 
     const auto tabs = CreatePopupMenu();
@@ -199,7 +214,9 @@ public:
     HWND window = nullptr;
     HWND Active() const { return active_; }
     LRESULT Dispatch(UINT message, WPARAM wParam, LPARAM lParam);
-    void Open(const Path& path, OpenOptions options = {});
+    HWND Open(const Path& path, OpenOptions options = {});
+    HMENU BuildMenu() { return WorkspaceMenu(recentMenu_); }
+    void RecoverDrafts();
 
 private:
     HWND tabBar_ = nullptr;
@@ -209,6 +226,10 @@ private:
     std::vector<HWND> tabs_;
     std::unordered_map<HWND, HWND> closeButtons_;
     EditorSettings settings_ = ReadEditorSettings();
+    SessionStore session_{DefaultSessionDirectory()};
+    std::vector<Path> recent_ = session_.ReadRecent();
+    HMENU recentMenu_ = nullptr;
+    bool draftsDirty_ = false;
     bool shuttingDown_ = false;
 
     bool Create();
@@ -226,6 +247,12 @@ private:
     void Drop(HDROP drop);
     void ShowTabMenu();
     void Close();
+    HWND FindOpenTab(const DocumentPath& file) const;
+    void Remember(const Path& path);
+    void FillRecentMenu();
+    void RestoreSession();
+    void SaveSession(HWND selected);
+    bool WriteDrafts();
 };
 
 bool Workspace::Create() {
@@ -236,6 +263,8 @@ bool Workspace::Create() {
     if (!tabBar_ || !addButton_ || !SetWindowSubclass(tabBar_, TabBarProc, 1, 0))
         return false;
     DragAcceptFiles(window, TRUE);
+    FillRecentMenu();
+    SetTimer(window, draftTimer, 5000, nullptr);
     UpdateDpi();
     return AddTab() != nullptr;
 }
@@ -264,20 +293,28 @@ HWND Workspace::AddTab() {
     return tab;
 }
 
-void Workspace::Open(const Path& path, OpenOptions options) {
-    const auto file = DocumentPath::Inspect(path);
+HWND Workspace::FindOpenTab(const DocumentPath& file) const {
     const auto existing = std::ranges::find_if(tabs_, [&](HWND tab) { return EditorTabMatchesFile(tab, file); });
-    if (existing != tabs_.end()) {
-        Activate(*existing);
+    return existing == tabs_.end() ? nullptr : *existing;
+}
+
+HWND Workspace::Open(const Path& path, OpenOptions options) {
+    const auto file = DocumentPath::Inspect(path);
+    if (file.path.empty())
+        return nullptr;
+    if (const auto existing = FindOpenTab(file)) {
+        Activate(existing);
         if (options.encoding || options.binary)
-            OpenInEditorTab(*existing, file, options);
-        return;
+            OpenInEditorTab(existing, file, options);
+        Remember(EditorTabSession(existing).path);
+        return existing;
     }
     auto tab = active_;
     if (!tab || !EditorTabIsEmpty(tab))
         tab = AddTab();
     if (tab)
         OpenInEditorTab(tab, file, options);
+    return tab;
 }
 
 void Workspace::Activate(HWND tab) {
@@ -305,6 +342,7 @@ void Workspace::RemoveTab(HWND tab) {
     closeButtons_.erase(tab);
     TabCtrl_DeleteItem(tabBar_, static_cast<int>(index));
     tabs_.erase(it);
+    draftsDirty_ = true;
     if (!wasActive) {
         Activate(active_);
         return;
@@ -387,6 +425,8 @@ void Workspace::UpdateDpi() {
         font_ = font;
     }
     TabCtrl_SetPadding(tabBar_, MulDiv(24, dpi, 96), MulDiv(4, dpi, 96));
+    for (const auto tab : tabs_)
+        UpdateTab(tab);
     Layout();
 }
 
@@ -398,9 +438,30 @@ void Workspace::UpdateTab(HWND tab) {
     caption.resize(GetWindowTextW(tab, caption.data(), static_cast<int>(caption.size())));
     if (caption.empty())
         caption = L"Untitled";
+    auto tabCaption = caption;
+    if (const auto dc = GetDC(tabBar_)) {
+        const auto oldFont = font_ ? SelectObject(dc, font_) : nullptr;
+        const auto suffix = caption.ends_with(L" *") ? std::wstring_view(L"… *") : std::wstring_view(L"…");
+        const auto documentLength = static_cast<int>(caption.size() - (caption.ends_with(L" *") ? 2 : 0));
+        const auto limit = MulDiv(230, GetDpiForWindow(window), 96);
+        SIZE size{};
+        if (GetTextExtentPoint32W(dc, caption.data(), static_cast<int>(caption.size()), &size) && size.cx > limit) {
+            int fit = 0;
+            if (GetTextExtentPoint32W(dc, suffix.data(), static_cast<int>(suffix.size()), &size) &&
+                GetTextExtentExPointW(dc, caption.data(), documentLength, limit - size.cx, &fit, nullptr, &size)) {
+                if (fit > 0 && caption[fit - 1] >= 0xD800 && caption[fit - 1] <= 0xDBFF)
+                    --fit;
+                tabCaption.resize(fit);
+                tabCaption += suffix;
+            }
+        }
+        if (oldFont)
+            SelectObject(dc, oldFont);
+        ReleaseDC(tabBar_, dc);
+    }
     TCITEMW item{};
     item.mask = TCIF_TEXT;
-    item.pszText = caption.data();
+    item.pszText = tabCaption.data();
     TabCtrl_SetItem(tabBar_, static_cast<int>(it - tabs_.begin()), &item);
     SetWindowTextW(closeButtons_.at(tab), (L"Close " + caption).c_str());
     if (IsWindowVisible(tabBar_))
@@ -445,6 +506,11 @@ void Workspace::MoveTab(bool left) {
 }
 
 void Workspace::CommandReceived(WORD command) {
+    if (command >= firstRecentFile && command < firstRecentFile + recent_.size()) {
+        const auto path = recent_[command - firstRecentFile];
+        Open(path);
+        return;
+    }
     bool preferences = false;
     switch (command) {
     case newFile: AddTab(); return;
@@ -454,6 +520,7 @@ void Workspace::CommandReceived(WORD command) {
     case moveTabLeft: MoveTab(true); return;
     case moveTabRight: MoveTab(false); return;
     case exitApp: Close(); return;
+    case restoreSession: RestoreSession(); return;
     case tabsTop: settings_.tabsAtBottom = false; preferences = true; break;
     case tabsBottom: settings_.tabsAtBottom = true; preferences = true; break;
     case toggleWrap: settings_.wrap = !settings_.wrap; preferences = true; break;
@@ -519,13 +586,137 @@ void Workspace::ShowTabMenu() {
 
 void Workspace::Close() {
     const auto tabs = tabs_;
+    const auto selected = active_;
     for (const auto tab : tabs) {
         Activate(tab);
         if (!ConfirmEditorTabClose(tab))
             return;
     }
+    SaveSession(selected);
+    session_.Finish();
     shuttingDown_ = true;
     DestroyWindow(window);
+}
+
+void Workspace::FillRecentMenu() {
+    while (GetMenuItemCount(recentMenu_) > 0)
+        DeleteMenu(recentMenu_, 0, MF_BYPOSITION);
+    if (recent_.empty()) {
+        AppendMenuW(recentMenu_, MF_STRING | MF_GRAYED, firstRecentFile, L"No recent files");
+        return;
+    }
+    for (std::size_t i = 0; i < recent_.size(); ++i) {
+        const auto label = recent_[i].filename().wstring() + L" — " + recent_[i].parent_path().filename().wstring();
+        std::wstring escaped;
+        for (const auto c : label) {
+            escaped += c;
+            if (c == L'&')
+                escaped += c;
+        }
+        AppendMenuW(recentMenu_, MF_STRING, firstRecentFile + i, escaped.c_str());
+    }
+}
+
+void Workspace::Remember(const Path& path) {
+    if (path.empty() || (!recent_.empty() && recent_.front() == path))
+        return;
+    std::erase_if(recent_, [&](const Path& entry) {
+        return CompareStringOrdinal(entry.c_str(), -1, path.c_str(), -1, TRUE) == CSTR_EQUAL;
+    });
+    recent_.insert(recent_.begin(), path);
+    if (recent_.size() > recentFileLimit)
+        recent_.resize(recentFileLimit);
+    session_.WriteRecent(recent_);
+    FillRecentMenu();
+}
+
+void Workspace::SaveSession(HWND selected) {
+    WorkspaceSession session;
+    for (const auto windowTab : tabs_) {
+        auto tab = EditorTabSession(windowTab);
+        if (tab.path.empty())
+            continue;
+        if (selected == windowTab)
+            session.active = session.tabs.size();
+        session.tabs.push_back(std::move(tab));
+    }
+    session_.WriteSession(session);
+}
+
+void Workspace::RestoreSession() {
+    const auto session = session_.ReadSession();
+    HWND selected = nullptr;
+    std::size_t opened = 0;
+    for (std::size_t i = 0; i < session.tabs.size(); ++i) {
+        const auto& tab = session.tabs[i];
+        const auto file = DocumentPath::Inspect(tab.path);
+        if (const auto existing = FindOpenTab(file)) {
+            ++opened;
+            if (i == session.active)
+                selected = existing;
+            continue;
+        }
+        if (file.snapshot.status != FileStatus::present)
+            continue;
+        if (const auto restored = Open(tab.path, tab.options)) {
+            ++opened;
+            if (tab.language)
+                SetEditorTabLanguage(restored, tab.language);
+            if (i == session.active)
+                selected = restored;
+        }
+    }
+    if (selected)
+        Activate(selected);
+    if (!opened)
+        MessageBoxW(window, L"No files from the last session are available.", L"FEditor", MB_OK | MB_ICONINFORMATION);
+}
+
+bool Workspace::WriteDrafts() {
+    std::vector<RecoveryDraft> drafts;
+    auto remaining = maxDraftBytes;
+    for (const auto tab : tabs_) {
+        if (const auto size = EditorDraftSize(tab)) {
+            if (*size > remaining)
+                return false;
+            remaining -= *size;
+        }
+    }
+    for (const auto tab : tabs_) {
+        if (!EditorDraftSize(tab))
+            continue;
+        if (auto draft = CaptureEditorDraft(tab, maxDraftBytes))
+            drafts.push_back(std::move(*draft));
+        else
+            return false;
+    }
+    const bool written = session_.WriteDrafts(drafts);
+    draftsDirty_ = !written;
+    return written;
+}
+
+void Workspace::RecoverDrafts() {
+    auto recoveries = session_.ReadRecoveries();
+    if (recoveries.empty())
+        return;
+    if (MessageBoxW(window, L"Restore unsaved drafts from a previous FEditor session as separate tabs?",
+                    L"FEditor — Draft Recovery", MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES)
+        return;
+    draftsDirty_ = true;
+    std::vector<SessionStore::Recovery*> restored;
+    for (auto& recovery : recoveries) {
+        bool complete = true;
+        for (auto& draft : recovery.drafts) {
+            const auto tab = active_ && EditorTabIsEmpty(active_) ? active_ : AddTab();
+            complete = tab && RestoreEditorDraft(tab, std::move(draft)) && complete;
+        }
+        if (complete)
+            restored.push_back(&recovery);
+    }
+    if (WriteDrafts()) {
+        for (const auto recovery : restored)
+            session_.RemoveRecovery(*recovery);
+    }
 }
 
 LRESULT Workspace::Dispatch(UINT message, WPARAM wParam, LPARAM lParam) {
@@ -579,6 +770,11 @@ LRESULT Workspace::Dispatch(UINT message, WPARAM wParam, LPARAM lParam) {
     }
     case WM_DROPFILES: Drop(reinterpret_cast<HDROP>(wParam)); return 0;
     case editorTabChanged: UpdateTab(reinterpret_cast<HWND>(wParam)); return 0;
+    case editorDraftChanged: draftsDirty_ = true; return 0;
+    case editorFileOpened:
+        Remember(EditorTabSession(reinterpret_cast<HWND>(wParam)).path);
+        draftsDirty_ = true;
+        return 0;
     case updateTabButtons: LayoutTabButtons(); return 0;
     case editorTabClosed:
         if (!shuttingDown_)
@@ -592,6 +788,16 @@ LRESULT Workspace::Dispatch(UINT message, WPARAM wParam, LPARAM lParam) {
         });
     }
     case WM_CLOSE: Close(); return 0;
+    case WM_TIMER:
+        if (wParam == draftTimer && draftsDirty_)
+            WriteDrafts();
+        return 0;
+    case WM_ENDSESSION:
+        if (wParam) {
+            SaveSession(active_);
+            WriteDrafts();
+        }
+        return 0;
     case WM_DESTROY:
         if (font_)
             DeleteObject(font_);
@@ -627,7 +833,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     Workspace app;
     app.instance = instance;
     const auto window = CreateWindowW(workspaceClass, L"FEditor", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
-                                      CW_USEDEFAULT, CW_USEDEFAULT, 1000, 720, nullptr, WorkspaceMenu(),
+                                      CW_USEDEFAULT, CW_USEDEFAULT, 1000, 720, nullptr, app.BuildMenu(),
                                       instance, &app);
     if (!window)
         return 1;
@@ -641,6 +847,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
             app.Open(argv[i]);
         LocalFree(argv);
     }
+    app.RecoverDrafts();
 
     ACCEL shortcuts[] = {
         {FVIRTKEY | FCONTROL, 'N', newFile}, {FVIRTKEY | FCONTROL, 'T', newFile},

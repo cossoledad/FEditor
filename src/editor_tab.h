@@ -4,6 +4,7 @@
 
 #include "editor_settings.h"
 #include "document_file.h"
+#include "session_store.h"
 
 enum Command : WORD {
     newFile = 1001, openFile, saveFile, saveFileAs, exitApp, undo, redo,
@@ -13,22 +14,38 @@ enum Command : WORD {
     closeTab, nextTab, previousTab, moveTabLeft, moveTabRight, tabsTop, tabsBottom,
     toggleWrap, toggleLineNumbers, toggleEol, toggleWhitespace, openHex,
     showReplace, replaceOne, replaceAll, replacementInput, closeTabButton,
-    firstOpenEncoding = 1100, firstReopenEncoding = 1120
+    wholeWord, regexSearch, inSelection, hexQuery, restoreSession,
+    firstOpenEncoding = 1100, firstReopenEncoding = 1120, firstSaveEncoding = 1140,
+    eolCrLf = 1160, eolLf, eolCr, languageAuto = 1170, firstLanguage,
+    firstRecentFile = 1200
 };
 
 inline constexpr Encoding openEncodings[]{
     Encoding::utf8, Encoding::utf16LE, Encoding::utf16BE, Encoding::gb18030, Encoding::big5,
     Encoding::shiftJis, Encoding::korean, Encoding::windows1252, Encoding::windows1251
 };
+inline constexpr Encoding saveEncodings[]{
+    Encoding::utf8, Encoding::utf8Bom, Encoding::utf16LE, Encoding::utf16BE, Encoding::gb18030,
+    Encoding::big5, Encoding::shiftJis, Encoding::korean, Encoding::windows1252, Encoding::windows1251
+};
+inline constexpr Language editorLanguages[]{Language::plain, Language::c, Language::cpp,
+    Language::javascript, Language::python, Language::bash, Language::json, Language::xml};
 
 inline constexpr UINT editorTabChanged = WM_APP + 1;
 inline constexpr UINT editorTabClosed = WM_APP + 2;
 inline constexpr UINT editorFileInUse = WM_APP + 4;
+inline constexpr UINT editorFileOpened = WM_APP + 5;
+inline constexpr UINT editorDraftChanged = WM_APP + 6;
 
 bool RegisterEditorTab(HINSTANCE instance);
 HWND CreateEditorTab(HWND parent, HINSTANCE instance, const EditorSettings& settings);
 void OpenInEditorTab(HWND tab, const DocumentPath& file, OpenOptions options = {});
 bool EditorTabMatchesFile(HWND tab, const DocumentPath& file);
+SessionTab EditorTabSession(HWND tab);
+std::optional<std::size_t> EditorDraftSize(HWND tab);
+std::optional<RecoveryDraft> CaptureEditorDraft(HWND tab, std::size_t limit);
+bool RestoreEditorDraft(HWND tab, RecoveryDraft draft);
+void SetEditorTabLanguage(HWND tab, std::optional<Language> language);
 void ApplyEditorTabSettings(HWND tab, const EditorSettings& settings);
 void ActivateEditorTab(HWND tab);
 bool EditorTabIsEmpty(HWND tab);
