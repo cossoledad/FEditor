@@ -3,6 +3,7 @@
 #include <array>
 #include <memory>
 #include <optional>
+#include <stop_token>
 #include <string>
 #include <string_view>
 
@@ -22,7 +23,7 @@ public:
     ~MultilineRegex();
     std::string Compile(std::string_view pattern, bool matchCase);
     std::optional<RegexMatch> Find(std::string_view text, std::size_t lower, std::size_t lastStart,
-                                   std::size_t upper, bool backwards);
+                                   std::size_t upper, bool backwards, std::stop_token stop = {});
 
 private:
     struct Engine;

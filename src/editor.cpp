@@ -17,6 +17,7 @@
 #include <limits>
 #include <optional>
 #include <string>
+#include <thread>
 #include <utility>
 
 #include "ILoader.h"
@@ -26,7 +27,10 @@
 #include "editor_tab.h"
 #include "editor_fonts.h"
 #include "utf8_unit.h"
+#include "match_list.h"
 #include "multiline_regex.h"
+#include "scroll_range.h"
+#include "search_matches.h"
 #include "localization.h"
 #include "portable.h"
 #include "print_document.h"
@@ -80,7 +84,6 @@ constexpr std::size_t sectionedLineThreshold = 1024 * 1024;
 constexpr std::size_t sectionedDocumentThreshold = 8 * 1024 * 1024;
 constexpr std::size_t sectionedLineCount = 100'000;
 constexpr Position maxViewportRowBytes = 8192;
-constexpr std::uint64_t maxScrollRange = 1'000'000'000;
 constexpr Position searchBlock = 64 * 1024;
 constexpr int maxFindTextLength = 1024;
 constexpr Position languageSampleSize = 8192;
@@ -91,41 +94,6 @@ struct LineDialog {
     bool byteOffset = false;
     std::uint64_t result = 0;
 };
-
-constexpr std::size_t resultLimit = 1000;
-
-struct MatchList {
-    std::wstring summary;
-    std::vector<std::wstring> rows;
-};
-
-INT_PTR CALLBACK MatchListProc(HWND dialog, UINT message, WPARAM wParam, LPARAM lParam) {
-    if (message == WM_INITDIALOG) {
-        const auto& matches = *reinterpret_cast<const MatchList*>(lParam);
-        SetWindowTextW(dialog, Tr(L"Matches"));
-        SetDlgItemTextW(dialog, IDC_MATCH_SUMMARY, matches.summary.c_str());
-        SetDlgItemTextW(dialog, IDOK, Tr(L"Go"));
-        SetDlgItemTextW(dialog, IDCANCEL, Tr(L"Close"));
-        const auto list = GetDlgItem(dialog, IDC_MATCH_ROWS);
-        for (const auto& row : matches.rows)
-            SendMessageW(list, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(row.c_str()));
-        SendMessageW(list, LB_SETCURSEL, 0, 0);
-        return TRUE;
-    }
-    if (message == WM_COMMAND) {
-        if (LOWORD(wParam) == IDCANCEL) {
-            EndDialog(dialog, 0);
-            return TRUE;
-        }
-        if (LOWORD(wParam) == IDOK || (LOWORD(wParam) == IDC_MATCH_ROWS && HIWORD(wParam) == LBN_DBLCLK)) {
-            const auto row = SendDlgItemMessageW(dialog, IDC_MATCH_ROWS, LB_GETCURSEL, 0, 0);
-            if (row != LB_ERR)
-                EndDialog(dialog, row + 1);
-            return TRUE;
-        }
-    }
-    return FALSE;
-}
 
 struct ReplaceProgress {
     Position limit;
@@ -149,12 +117,6 @@ struct ViewportLine {
     std::size_t number;
     const char* eol;
 };
-
-std::uint64_t ScaleScroll(std::uint64_t position, std::uint64_t from, std::uint64_t to) {
-    if (position >= from)
-        return position ? to : 0;
-    return static_cast<std::uint64_t>(static_cast<long double>(position) * to / from + 0.5);
-}
 
 std::wstring DisplayBytes(std::uint64_t bytes) {
     if (bytes >= 1024ull * 1024 * 1024)
@@ -303,14 +265,20 @@ private:
     bool closing_ = false;
     bool counting_ = false;
     Position countPosition_ = 0;
-    std::uint64_t matchCount_ = 0;
-    bool matchIndexReady_ = false, resultsRequested_ = false, matchWrapped_ = false;
+
+    bool matchIndexReady_ = false, matchWrapped_ = false;
     std::optional<Position> rankedMatch_;
     struct IndexedNavigation { Position boundary; bool forward; };
     std::optional<IndexedNavigation> pendingPatternNavigation_;
-    struct MatchCheckpoint { Position cursor; std::uint64_t count; };
-    std::vector<MatchCheckpoint> matchCheckpoints_;
-    std::vector<std::pair<Position, Position>> matchResults_;
+    std::shared_ptr<SearchMatches> matches_;
+    std::future<PatternScanState> patternWorker_;
+    std::stop_source stopPattern_;
+    std::string patternSnapshot_;
+    std::uint64_t highlightedPatternCount_ = 0;
+    bool highlightQueued_ = false;
+    MatchListWindow matchList_{
+        [this](std::uint64_t row) { return MatchExcerpt(row); },
+        [this](std::uint64_t row) { JumpToMatch(row); }};
     std::string query_;
     SearchMode searchMode_ = SearchMode::literal;
     MultilineRegex multilineRegex_;
@@ -430,7 +398,9 @@ private:
     void ResetMatchIndex();
     void UpdateMatchStatus();
     void NavigateIndexedPattern();
-    void ShowMatchList();
+    std::wstring MatchExcerpt(std::uint64_t row) const;
+    void JumpToMatch(std::uint64_t row);
+    void PatternCountStep();
     void CountStep();
     Position MatchCountAdvance(Position start, Position end, Position limit) const;
     void GoToLine();
@@ -929,6 +899,7 @@ void Editor::UpdateStatus() {
     }
     const auto encoding = binarySize_ ? std::wstring{} : std::wstring(EncodingName(document_.TextEncoding())) +
         L"  ·  " + (eol == SC_EOL_LF ? L"LF" : eol == SC_EOL_CR ? L"CR" : L"CRLF");
+    matchList_.Update(matches_ ? matches_->Size() : 0, searchStatus_);
     if (findVisible_ && displayedFindStatus_ != searchStatus_) {
         displayedFindStatus_ = searchStatus_;
         SetWindowTextW(findStatus_, displayedFindStatus_.c_str());
@@ -1042,6 +1013,7 @@ void Editor::ApplySettings(const EditorSettings& settings) {
 }
 
 void Editor::Relocalize() {
+    matchList_.Relocalize();
     const auto selection = std::max<LRESULT>(0, SendMessageW(modeBox_, CB_GETCURSEL, 0, 0));
     SendMessageW(modeBox_, CB_RESETCONTENT, 0, 0);
     for (const auto label : {Tr(L"Literal"), Tr(L"Wildcards"), Tr(L"Regular expression")})
@@ -1690,6 +1662,7 @@ void Editor::ShowFind(bool show, bool useSelection, bool replacing) {
         stopBinarySearch_.request_stop();
         searchStatus_.clear();
         ClearSearchHighlight();
+        matchList_.Close();
         const auto selected = viewport_ ? viewportSelection_ :
             std::optional(std::pair<Position, Position>{Sci(SCI_GETSELECTIONSTART), Sci(SCI_GETSELECTIONEND)});
         if (lastSearchSelection_ && lastSearchSelection_ == selected) {
@@ -1912,7 +1885,7 @@ void Editor::QueryChanged() {
     emptyMatch_.reset();
     searchStatus_.clear();
     const auto selection = SendMessageW(modeBox_, CB_GETCURSEL, 0, 0);
-    searchMode_ = !binarySize_ && !storage_ && document_.TextEncoding() != Encoding::mixedUtf8 && selection >= 0 && selection <= static_cast<int>(SearchMode::regex) ?
+    searchMode_ = !binarySize_ && document_.TextEncoding() != Encoding::mixedUtf8 && selection >= 0 && selection <= static_cast<int>(SearchMode::regex) ?
         static_cast<SearchMode>(selection) : SearchMode::literal;
     searchFlags_ = Checked(caseBox_) ? SCFIND_MATCHCASE : SCFIND_NONE;
     regexSearchFailed_ = false;
@@ -1923,13 +1896,14 @@ void Editor::QueryChanged() {
     query_.clear();
     regexMatch_.reset();
     try {
-        if (const auto pattern = PrepareSearchPattern(searchMode_, ReadSearchField(queryBox_))) {
+        if (const auto pattern = PrepareSearchPattern(searchMode_, ReadSearchField(queryBox_), storage_ != nullptr)) {
             query_ = ToUtf8(*pattern);
-            if (MultilineSearch() && !query_.empty()) {
+            if ((MultilineSearch() || (storage_ && PatternSearch())) && !query_.empty()) {
                 const auto error = multilineRegex_.Compile(query_, Checked(caseBox_));
                 if (!error.empty()) {
                     query_.clear();
-                    searchStatus_ = Tr(L"Invalid regular expression: ") + ToWide(error);
+                    searchStatus_ = searchMode_ == SearchMode::wildcards ? Tr(L"Invalid wildcard pattern") :
+                        Tr(L"Invalid regular expression: ") + ToWide(error);
                 }
             }
         } else {
@@ -1946,12 +1920,12 @@ void Editor::QueryChanged() {
 }
 
 void Editor::UpdateSearchControls() {
-    const bool textOptions = findVisible_ && !binarySize_ && !storage_;
+    const bool textOptions = findVisible_ && !binarySize_;
     const bool showMode = textOptions && document_.TextEncoding() != Encoding::mixedUtf8;
     ShowWindow(modeLabel_, showMode ? SW_SHOW : SW_HIDE);
     ShowWindow(modeBox_, showMode ? SW_SHOW : SW_HIDE);
     ShowWindow(wholeWordBox_, findVisible_ && !binarySize_ ? SW_SHOW : SW_HIDE);
-    ShowWindow(selectionBox_, textOptions ? SW_SHOW : SW_HIDE);
+    ShowWindow(selectionBox_, textOptions && !storage_ ? SW_SHOW : SW_HIDE);
     ShowWindow(escapesBox_, findVisible_ && !binarySize_ && searchMode_ == SearchMode::literal ? SW_SHOW : SW_HIDE);
     ShowWindow(hexBox_, findVisible_ && binarySize_ ? SW_SHOW : SW_HIDE);
     EnableWindow(resultButton_, !binarySize_ && !query_.empty());
@@ -2009,12 +1983,13 @@ Position Editor::AfterMatch(Position start, Position end, Position limit) const 
 }
 
 void Editor::QueueHighlight() {
-    if (editor_ && findVisible_ && (highlighted_ || !query_.empty()))
-        SetTimer(window, highlightTimer, 24, nullptr);
+    if (editor_ && findVisible_ && (highlighted_ || !query_.empty()) && !highlightQueued_)
+        highlightQueued_ = SetTimer(window, highlightTimer, 24, nullptr) != 0;
 }
 
 void Editor::ClearSearchHighlight() {
     KillTimer(window, highlightTimer);
+    highlightQueued_ = false;
     if (highlighted_) {
         Sci(SCI_SETINDICATORCURRENT, matchIndicator);
         Sci(SCI_INDICATORCLEARRANGE, 0, Sci(SCI_GETLENGTH));
@@ -2081,6 +2056,25 @@ void Editor::Highlight() {
         return;
     if (viewport_) {
         const auto deadline = Clock::now() + 8ms;
+        if (PatternSearch()) {
+            if (!matches_)
+                return;
+            for (const auto& line : displayed_) {
+                const auto first = matches_->LowerBound(line.begin);
+                for (auto index = first ? first - 1 : 0; Clock::now() < deadline; ++index) {
+                    const auto hit = matches_->At(index);
+                    if (!hit || hit->begin >= static_cast<std::size_t>(line.end))
+                        break;
+                    const auto begin = std::max<Position>(line.begin, hit->begin);
+                    const auto end = std::min<Position>(line.end, hit->end);
+                    if (end > begin) {
+                        Sci(SCI_INDICATORFILLRANGE, line.local + begin - line.begin, end - begin);
+                        highlighted_ = true;
+                    }
+                }
+            }
+            return;
+        }
         const auto offset = static_cast<Position>(query_.size()) * 4;
         for (const auto& line : displayed_) {
             if (line.begin == line.end)
@@ -2201,9 +2195,8 @@ void Editor::NavigateMatch(bool forward) {
             start = AfterMatch(start, start, upper);
         pendingPatternNavigation_ = IndexedNavigation{start, forward};
         BeginMatchScan();
-        if (matchIndexReady_)
-            NavigateIndexedPattern();
-        else
+        NavigateIndexedPattern();
+        if (matches_)
             UpdateMatchStatus();
         return;
     }
@@ -2257,7 +2250,8 @@ void Editor::FindStep() {
                 std::pair{Sci(SCI_GETSELECTIONSTART), Sci(SCI_GETSELECTIONEND)};
             rankedMatch_ = match;
             BeginMatchScan();
-            UpdateMatchStatus();
+            if (matches_)
+                UpdateMatchStatus();
             QueueHighlight();
             return;
         }
@@ -2271,6 +2265,7 @@ void Editor::FindStep() {
 void Editor::StopCount() {
     KillTimer(window, countTimer);
     counting_ = false;
+    stopPattern_.request_stop();
     SetWindowTextW(countButton_, Tr(L"Count"));
 }
 
@@ -2278,12 +2273,13 @@ void Editor::ResetMatchIndex() {
     StopCount();
     matchIndexReady_ = false;
     matchWrapped_ = false;
-    resultsRequested_ = false;
     pendingPatternNavigation_.reset();
     rankedMatch_.reset();
     lastSearchSelection_.reset();
-    matchCheckpoints_.clear();
-    matchResults_.clear();
+    matches_.reset();
+    highlightedPatternCount_ = 0;
+    std::string{}.swap(patternSnapshot_);
+    matchList_.Update(0, L"");
     stopBinaryIndex_.request_stop();
     binaryIndex_.reset();
 }
@@ -2291,185 +2287,203 @@ void Editor::ResetMatchIndex() {
 void Editor::BeginMatchScan() {
     if (counting_ || matchIndexReady_ || query_.empty() || loading_.valid())
         return;
+    try {
+        matches_ = std::make_shared<SearchMatches>();
+    } catch (...) {
+        searchStatus_ = Tr(L"Could not allocate search results.");
+        UpdateStatus();
+        return;
+    }
     countPosition_ = SearchRange().first;
-    matchCount_ = 0;
-    matchCheckpoints_ = {{countPosition_, 0}};
-    matchResults_.clear();
     counting_ = true;
     SetWindowTextW(countButton_, Tr(L"Cancel"));
     SetTimer(window, countTimer, 10, nullptr);
 }
 
 void Editor::UpdateMatchStatus() {
-    if (!matchIndexReady_) {
-        searchStatus_ = Tr(L"Counting… ") + std::to_wstring(matchCount_);
-    } else if (!matchCount_) {
-        searchStatus_ = Tr(L"No matches");
-    } else {
-        searchStatus_ = std::to_wstring(matchCount_) + (matchCount_ == 1 ? Tr(L" match") : Tr(L" matches"));
-        if (rankedMatch_) {
-            const auto at = std::upper_bound(matchCheckpoints_.begin(), matchCheckpoints_.end(), *rankedMatch_,
-                [](Position position, const MatchCheckpoint& point) { return position < point.cursor; });
-            auto [cursor, ordinal] = *std::prev(at);
-            const auto limit = SearchRange().second;
-            while (cursor <= *rankedMatch_) {
-                Position edge = cursor;
-                const auto match = FindForwardSlice(cursor, limit, edge);
-                if (ReportRegexFailure())
-                    return;
-                if (match < 0) {
-                    if (edge <= cursor)
-                        break;
-                    cursor = edge;
-                } else {
-                    ++ordinal;
-                    if (match == *rankedMatch_) {
-                        searchStatus_ = TrFormat(L"Match {} / {}", ordinal, matchCount_);
-                        if (matchWrapped_)
-                            searchStatus_ += Tr(L" (wrapped)");
-                        break;
-                    }
-                    cursor = MatchCountAdvance(match, Doc(SCI_GETTARGETEND), limit);
-                }
-            }
+    const auto count = matches_ ? matches_->Size() : 0;
+    if (rankedMatch_ && matches_) {
+        const auto index = matches_->LowerBound(*rankedMatch_);
+        const auto hit = matches_->At(index);
+        if (hit && hit->begin == static_cast<std::size_t>(*rankedMatch_)) {
+            searchStatus_ = matchIndexReady_ ? TrFormat(L"Match {} / {}", index + 1, count) :
+                                              TrFormat(L"Match {} / …", index + 1);
+            if (matchWrapped_)
+                searchStatus_ += Tr(L" (wrapped)");
+            UpdateStatus();
+            return;
         }
     }
+    searchStatus_ = !matchIndexReady_ ? Tr(L"Counting… ") + std::to_wstring(count) :
+        count ? std::to_wstring(count) + (count == 1 ? Tr(L" match") : Tr(L" matches")) : Tr(L"No matches");
     UpdateStatus();
 }
 
 void Editor::NavigateIndexedPattern() {
-    const auto navigation = std::exchange(pendingPatternNavigation_, std::nullopt);
-    if (!navigation || !matchCount_)
+    if (!pendingPatternNavigation_ || !matches_)
         return;
-    const auto [boundary, forward] = *navigation;
-    const auto limit = SearchRange().second;
-    const auto checkpoint = std::upper_bound(matchCheckpoints_.begin(), matchCheckpoints_.end(), boundary,
-        [](Position value, const MatchCheckpoint& point) { return value < point.cursor; });
-    auto [cursor, preceding] = *std::prev(checkpoint);
-    while (cursor < boundary && cursor <= limit) {
-        Position edge = cursor;
-        const auto match = FindForwardSlice(cursor, limit, edge);
-        if (ReportRegexFailure())
-            return;
-        if (match >= boundary || (match < 0 && edge >= boundary))
-            break;
-        if (match < 0) {
-            cursor = edge < limit ? edge : limit + 1;
-        } else {
-            ++preceding;
-            cursor = AfterMatch(match, Doc(SCI_GETTARGETEND), limit);
-        }
-    }
-    const auto ordinal = forward ? preceding % matchCount_ + 1 : (preceding ? preceding : matchCount_);
-    const auto block = std::lower_bound(matchCheckpoints_.begin(), matchCheckpoints_.end(), ordinal,
-        [](const MatchCheckpoint& point, std::uint64_t value) { return point.count < value; });
-    auto [position, count] = *std::prev(block);
-    while (position <= limit) {
-        Position edge = position;
-        const auto match = FindForwardSlice(position, limit, edge);
-        if (ReportRegexFailure())
-            return;
-        if (match < 0) {
-            position = edge < limit ? edge : limit + 1;
-            continue;
-        }
-        const auto end = Doc(SCI_GETTARGETEND);
-        if (++count == ordinal) {
-            emptyMatch_ = match == end ? std::optional(match) : std::nullopt;
-            ShowRange(match, end);
-            lastSearchSelection_ = {match, end};
-            rankedMatch_ = match;
-            matchWrapped_ = forward ? preceding == matchCount_ : preceding == 0;
-            searchStatus_ = TrFormat(L"Match {} / {}", ordinal, matchCount_);
-            if (matchWrapped_)
-                searchStatus_ += Tr(L" (wrapped)");
-            UpdateStatus();
-            QueueHighlight();
-            return;
-        }
-        position = AfterMatch(match, end, limit);
-    }
+    const auto [boundary, forward] = *pendingPatternNavigation_;
+    const auto count = matches_->Size();
+    const auto preceding = matches_->LowerBound(boundary);
+    const bool wrapped = forward ? preceding >= count : preceding == 0;
+    if (!matchIndexReady_ && (wrapped || (!forward && preceding >= count)))
+        return;
+    pendingPatternNavigation_.reset();
+    if (!count)
+        return;
+    const auto index = forward ? (wrapped ? 0 : preceding) : (wrapped ? count - 1 : preceding - 1);
+    JumpToMatch(index);
+    matchWrapped_ = wrapped;
 }
 
-void Editor::ShowMatchList() {
-    if (!matchIndexReady_ || matchResults_.empty() || !IsWindowVisible(window))
-        return;
-    MatchList results{TrFormat(L"{} of {} matches", matchResults_.size(), matchCount_), {}};
-    results.rows.reserve(matchResults_.size());
-    for (const auto& match : matchResults_) {
-        const auto start = match.first;
-        const auto line = Doc(SCI_LINEFROMPOSITION, start);
-        const auto begin = std::max(Doc(SCI_POSITIONFROMLINE, line), start - 48);
-        const auto finish = std::min(Doc(SCI_GETLINEENDPOSITION, line), begin + 180);
-        std::wstring excerpt;
-        const auto length = static_cast<int>(finish - begin);
-        if (length > 0) {
-            const auto bytes = reinterpret_cast<const char*>(Doc(SCI_GETRANGEPOINTER, begin, length));
-            if (bytes) {
-                excerpt.resize(length);
-                excerpt.resize(MultiByteToWideChar(CP_UTF8, 0, bytes, length, excerpt.data(), length));
-                for (auto& character : excerpt)
-                    if (character < L' ')
-                        character = L' ';
-            }
-        }
-        results.rows.push_back(TrFormat(L"Line {}    {}", line + 1, excerpt));
+std::wstring Editor::MatchExcerpt(std::uint64_t row) const {
+    const auto hit = matches_ ? matches_->At(row) : std::nullopt;
+    if (!hit)
+        return {};
+    const auto start = static_cast<Position>(hit->begin);
+    const auto line = Doc(SCI_LINEFROMPOSITION, start);
+    const auto before = std::max(Doc(SCI_POSITIONFROMLINE, line), start - 48);
+    const auto begin = before ? Doc(SCI_POSITIONAFTER, before - 1) : 0;
+    const auto finish = std::min(Doc(SCI_GETLINEENDPOSITION, line), begin + 180);
+    const auto length = static_cast<int>(finish - begin);
+    std::wstring excerpt;
+    if (length > 0) {
+        char bytes[181]{};
+        Sci_TextRangeFull range{{begin, finish}, bytes};
+        Doc(SCI_GETTEXTRANGEFULL, 0, reinterpret_cast<LPARAM>(&range));
+        excerpt.resize(length);
+        excerpt.resize(MultiByteToWideChar(CP_UTF8, 0, bytes, length, excerpt.data(), length));
+        for (auto& character : excerpt)
+            if (character < L' ')
+                character = L' ';
     }
-    if (!IsWindowEnabled(Owner()))
+    return TrFormat(L"{}   Line {}    {}", row + 1, line + 1, excerpt);
+}
+
+void Editor::JumpToMatch(std::uint64_t row) {
+    const auto hit = matches_ ? matches_->At(row) : std::nullopt;
+    if (!hit)
         return;
-    const bool disableFind = findHost_ && IsWindowEnabled(findHost_);
-    if (disableFind)
-        EnableWindow(findHost_, FALSE);
-    const auto selected = DialogBoxParamW(instance, MAKEINTRESOURCEW(IDD_MATCH_LIST), Owner(), MatchListProc,
-                                          reinterpret_cast<LPARAM>(&results));
-    if (disableFind)
-        EnableWindow(findHost_, TRUE);
-    if (selected > 0 && static_cast<std::size_t>(selected) <= matchResults_.size()) {
-        const auto [start, end] = matchResults_[selected - 1];
-        ShowRange(start, end);
-        lastSearchSelection_ = {start, end};
-        emptyMatch_ = start == end ? std::optional(start) : std::nullopt;
-        rankedMatch_ = start;
-        matchWrapped_ = false;
-        UpdateMatchStatus();
-    }
+    const auto start = static_cast<Position>(hit->begin), end = static_cast<Position>(hit->end);
+    ShowRange(start, end);
+    lastSearchSelection_ = {start, end};
+    emptyMatch_ = start == end ? std::optional(start) : std::nullopt;
+    rankedMatch_ = start;
+    matchWrapped_ = false;
+    UpdateMatchStatus();
+    QueueHighlight();
 }
 
 Position Editor::MatchCountAdvance(Position start, Position end, Position limit) const {
     return AfterMatch(start, PatternSearch() ? end : start, limit);
 }
 
-void Editor::CountStep() {
-    const auto length = SearchRange().second;
-    const auto deadline = Clock::now() + 8ms;
-    while ((countPosition_ < length || (PatternSearch() && countPosition_ == length)) && Clock::now() < deadline) {
-        Position edge = countPosition_;
-        const auto match = FindForwardSlice(countPosition_, length, edge);
-        if (ReportRegexFailure())
-            return;
-        if (match < 0) {
-            countPosition_ = edge == length ? edge + 1 : edge;
-        } else {
-            const auto end = Doc(SCI_GETTARGETEND);
-            if (matchResults_.size() < resultLimit)
-                matchResults_.emplace_back(match, end);
-            countPosition_ = MatchCountAdvance(match, end, length);
-            ++matchCount_;
+void Editor::PatternCountStep() {
+    using namespace std::chrono_literals;
+    try {
+        // Read Scintilla on its GUI thread. The worker only sees the completed snapshot.
+        if (countPosition_ >= 0) {
+            if (patternWorker_.valid()) {
+                if (patternWorker_.wait_for(0ms) != std::future_status::ready)
+                    return;
+                patternWorker_ = {};
+            }
+            const auto length = static_cast<std::size_t>(Doc(SCI_GETLENGTH));
+            const auto deadline = Clock::now() + 4ms;
+            if (patternSnapshot_.empty())
+                patternSnapshot_.reserve(length);
+            while (patternSnapshot_.size() < length && Clock::now() < deadline) {
+                const auto offset = patternSnapshot_.size();
+                const auto size = std::min<std::size_t>(1024 * 1024, length - offset);
+                const auto bytes = reinterpret_cast<const char*>(Doc(SCI_GETRANGEPOINTER, offset, size));
+                if (!bytes)
+                    throw std::bad_alloc();
+                patternSnapshot_.append(bytes, size);
+            }
+            if (patternSnapshot_.size() < length)
+                return;
+            stopPattern_ = std::stop_source{};
+            std::packaged_task<PatternScanState()> scan(
+                [text = std::move(patternSnapshot_), query = query_, matchCase = Checked(caseBox_),
+                 results = matches_, stop = stopPattern_.get_token()] {
+                    return ScanPattern(text, query, matchCase, *results, stop);
+                });
+            auto completion = scan.get_future();
+            // The task owns the snapshot and index. Closing the tab cancels without joining it on the GUI thread.
+            std::thread(std::move(scan)).detach();
+            patternWorker_ = std::move(completion);
+            countPosition_ = -1;
         }
-        const auto& last = matchCheckpoints_.back();
-        if (countPosition_ - last.cursor >= searchBlock || matchCount_ - last.count >= 128)
-            matchCheckpoints_.push_back({countPosition_, matchCount_});
+        if (patternWorker_.wait_for(0ms) == std::future_status::ready) {
+            bool complete = false;
+            try {
+                complete = patternWorker_.get() == PatternScanState::complete;
+            } catch (...) {
+                // Match limits and allocation errors also propagate through the worker.
+            }
+            if (!complete) {
+                regexSearchFailed_ = true;
+                ReportRegexFailure();
+                return;
+            }
+            StopCount();
+            matchIndexReady_ = true;
+        }
+    } catch (...) {
+        ResetMatchIndex();
+        searchStatus_ = Tr(L"Could not allocate search results.");
+        UpdateStatus();
     }
-    if (countPosition_ > length || (!PatternSearch() && countPosition_ == length)) {
-        StopCount();
-        matchIndexReady_ = true;
+}
+
+void Editor::CountStep() {
+    if (storage_ && PatternSearch()) {
+        PatternCountStep();
+        if (!matches_)
+            return;
+        const auto count = matches_->Size();
+        if (highlightedPatternCount_ != count) {
+            highlightedPatternCount_ = count;
+            QueueHighlight();
+        }
+    } else {
+        const auto length = SearchRange().second;
+        const auto deadline = Clock::now() + 6ms;
+        std::array<RegexSpan, 256> batch;
+        std::size_t used = 0;
+        try {
+            while ((countPosition_ < length || (PatternSearch() && countPosition_ == length)) &&
+                    Clock::now() < deadline) {
+                Position edge = countPosition_;
+                const auto match = FindForwardSlice(countPosition_, length, edge);
+                if (ReportRegexFailure())
+                    return;
+                if (match < 0) {
+                    countPosition_ = edge == length ? edge + 1 : edge;
+                } else {
+                    const auto end = Doc(SCI_GETTARGETEND);
+                    batch[used++] = {static_cast<std::size_t>(match), static_cast<std::size_t>(end)};
+                    countPosition_ = MatchCountAdvance(match, end, length);
+                    if (used == batch.size()) {
+                        matches_->Append(batch);
+                        used = 0;
+                    }
+                }
+            }
+            matches_->Append(std::span(batch).first(used));
+        } catch (...) {
+            ResetMatchIndex();
+            searchStatus_ = Tr(L"Could not allocate search results.");
+            UpdateStatus();
+            return;
+        }
+        if (countPosition_ > length || (!PatternSearch() && countPosition_ == length)) {
+            StopCount();
+            matchIndexReady_ = true;
+        }
     }
+    NavigateIndexedPattern();
     UpdateMatchStatus();
-    if (matchIndexReady_) {
-        NavigateIndexedPattern();
-        if (std::exchange(resultsRequested_, false))
-            ShowMatchList();
-    }
 }
 
 void Editor::GoToLine() {
@@ -3209,12 +3223,12 @@ void Editor::CommandReceived(WORD command) {
     case searchResults:
         if (!binarySize_ && !query_.empty() && !loading_.valid()) {
             RecordSearch();
-            if (matchIndexReady_)
-                ShowMatchList();
-            else {
-                resultsRequested_ = true;
-                BeginMatchScan();
-            }
+            BeginMatchScan();
+            if (matches_)
+                UpdateMatchStatus();
+            else
+                UpdateStatus();
+            matchList_.Open(instance, Owner());
         }
         break;
     case toggleReplacePane:
@@ -3259,21 +3273,22 @@ void Editor::CommandReceived(WORD command) {
             break;
         }
         if (counting_) {
-            resultsRequested_ = false;
-            pendingPatternNavigation_.reset();
-            StopCount();
+            ResetMatchIndex();
             searchStatus_ = Tr(L"Count canceled");
             UpdateStatus();
         } else if (!query_.empty() && !loading_.valid()) {
             RecordSearch();
             BeginMatchScan();
-            UpdateMatchStatus();
+            if (matches_)
+                UpdateMatchStatus();
         }
         break;
     }
 }
 
 bool Editor::NavigateFindControls(const MSG& message) {
+    if (matchList_.Translate(message))
+        return true;
     if (!findVisible_ || message.message != WM_KEYDOWN)
         return false;
     if (message.wParam == VK_F6) {
@@ -3310,6 +3325,7 @@ LRESULT Editor::Dispatch(UINT message, WPARAM wParam, LPARAM lParam) {
         }
         return 0;
     case WM_SHOWWINDOW:
+        matchList_.SetTabVisible(wParam != 0);
         if (findHost_) {
             if (!wParam)
                 ShowWindow(findHost_, SW_HIDE);
@@ -3413,6 +3429,7 @@ LRESULT Editor::Dispatch(UINT message, WPARAM wParam, LPARAM lParam) {
             FinishFormat();
         else if (wParam == highlightTimer) {
             KillTimer(window, highlightTimer);
+            highlightQueued_ = false;
             Highlight();
         } else if (wParam == languageTimer) {
             RefreshLanguage();
@@ -3447,6 +3464,8 @@ LRESULT Editor::Dispatch(UINT message, WPARAM wParam, LPARAM lParam) {
             DestroyWindow(findHost_);
         stopLoading_.request_stop();
         stopFormatting_.request_stop();
+        stopPattern_.request_stop();
+        matchList_.Close();
         stopBinaryIndex_.request_stop();
         stopBinarySearch_.request_stop();
         if (uiFont_)

@@ -1,8 +1,11 @@
 #include <iostream>
 #include <regex>
 #include <stdexcept>
+#include <vector>
 
 #include "multiline_regex.h"
+#include "scroll_range.h"
+#include "search_matches.h"
 #include "search_pattern.h"
 #include "undo_grouping.h"
 
@@ -87,6 +90,81 @@ void TestMultilineSearch() {
     Check(!regex.Compile("(", true).empty(), "An invalid regex was accepted.");
 }
 
+void TestLargePatternResults() {
+    std::string log;
+    std::vector<std::size_t> firstLines;
+    for (std::size_t row = 0; row < 125'000; ++row) {
+        if (row % 79 == 0) {
+            firstLines.push_back(log.size());
+            log += "ERROR job-42\r\nTrace 🙂\n";
+        }
+        log += "INFO connection established and response delivered to the caller without errors\r\n";
+    }
+    log += "END";
+    Check(log.size() > 8 * 1024 * 1024, "The search fixture is not a large document.");
+
+    const auto ascii = [](std::wstring_view pattern) {
+        std::string bytes;
+        for (const auto ch : pattern) {
+            Check(ch <= 127, "The test wildcard must be ASCII.");
+            bytes += static_cast<char>(ch);
+        }
+        return bytes;
+    };
+    const auto wildcard = PrepareSearchPattern(SearchMode::wildcards, L"ERROR job-[0-9]?", true);
+    Check(wildcard.has_value(), "The UTF-8 wildcard expression could not be prepared.");
+    SearchMatches wildcardHits;
+    Check(ScanPattern(log, ascii(*wildcard), true, wildcardHits) ==
+              PatternScanState::complete && wildcardHits.Size() == firstLines.size(),
+          "The background wildcard search lost matches.");
+
+    SearchMatches unicodeHits;
+    const auto scalar = PrepareSearchPattern(SearchMode::wildcards, L"Trace ?", true);
+    Check(scalar.has_value(), "The Unicode wildcard could not be prepared.");
+    ScanPattern(log, ascii(*scalar), true, unicodeHits);
+    const auto unicode = unicodeHits.At(1001);
+    Check(unicodeHits.Size() == firstLines.size() && unicode &&
+          std::string_view(log).substr(unicode->begin, unicode->end - unicode->begin) == "Trace 🙂",
+          "A wildcard question mark split a supplementary character.");
+
+    SearchMatches matches;
+    Check(ScanPattern(log, R"(^error job-\d+\RTrace 🙂$)", false, matches) == PatternScanState::complete &&
+          matches.Size() == firstLines.size() && matches.Size() > 1000,
+          "Cross-line search truncated the result list.");
+    for (const auto ordinal : {0u, 63u, 64u, 1000u, static_cast<unsigned>(firstLines.size() - 1)}) {
+        const auto hit = matches.At(ordinal);
+        Check(hit && hit->begin == firstLines[ordinal] &&
+              matches.LowerBound(hit->begin) == ordinal &&
+              matches.LowerBound(hit->begin + 1) == ordinal + 1,
+              "Seeking or ranking a match returned the wrong line.");
+    }
+    Check(!matches.At(matches.Size()), "Seeking past the last result succeeded.");
+
+    SearchMatches longMatch;
+    const std::string longText = "BEGIN\r\n" + std::string(256 * 1024, 'x') + "\nEND";
+    ScanPattern(longText, R"((?s)BEGIN.*END)", true, longMatch);
+    const auto whole = longMatch.At(0);
+    Check(whole && whole->begin == 0 && whole->end == longText.size(),
+          "The worker truncated a long multiline match.");
+
+    SearchMatches anchors;
+    ScanPattern(log, "$", true, anchors);
+    const auto lastAnchor = anchors.At(anchors.Size() - 1);
+    Check(anchors.Size() == 125'001 + firstLines.size() * 2 && lastAnchor && lastAnchor->begin == log.size(),
+          "Zero-width matches missed CRLF or the end of the document.");
+
+    std::stop_source stop;
+    stop.request_stop();
+    SearchMatches canceled;
+    ScanPattern(log, "[[:ascii:]]", false, canceled, stop.get_token());
+    Check(canceled.Size() == 0, "A canceled search published results.");
+    const auto limit = 9'000'000'000ull;
+    Check(ScaleScroll(0, maxScrollRange, limit) == 0 &&
+          ScaleScroll(maxScrollRange, maxScrollRange, limit) == limit &&
+          ScaleScroll(maxScrollRange / 2, maxScrollRange, limit) == limit / 2,
+          "The virtual scrollbar lost rows beyond the native range.");
+}
+
 void TestUndoGrouping() {
     using namespace std::chrono_literals;
     UndoGrouping groups;
@@ -108,6 +186,7 @@ int main() {
     try {
         TestSearchPatterns();
         TestMultilineSearch();
+        TestLargePatternResults();
         TestUndoGrouping();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

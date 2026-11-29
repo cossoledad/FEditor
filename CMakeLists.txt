@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(FEditor VERSION 0.8.0 LANGUAGES C CXX RC)
+project(FEditor VERSION 0.9.0 LANGUAGES C CXX RC)
 
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "Windows" OR NOT MSVC OR
    NOT CMAKE_CXX_COMPILER_ARCHITECTURE_ID STREQUAL "x64")
@@ -63,9 +63,9 @@ target_include_directories(editor_lexers PUBLIC "${lexilla_SOURCE_DIR}/include"
     PRIVATE "${lexilla_SOURCE_DIR}/lexlib" "${scintilla_SOURCE_DIR}/include")
 
 add_library(editor_localization STATIC src/localization.cpp)
-add_executable(FEditor WIN32 src/workspace.cpp src/editor.cpp src/editor_settings.cpp
+add_executable(FEditor WIN32 src/workspace.cpp src/editor.cpp src/match_list.cpp src/editor_settings.cpp
     src/document_file.cpp src/file_version.cpp src/text_io.cpp src/binary_view.cpp src/session_store.cpp
-    src/language_detection.cpp src/syntax.cpp src/document_format.cpp src/search_pattern.cpp src/multiline_regex.cpp
+    src/language_detection.cpp src/syntax.cpp src/document_format.cpp src/search_pattern.cpp src/multiline_regex.cpp src/search_matches.cpp
     src/portable.cpp src/print_document.cpp src/shell_integration.cpp src/text_viewport.cpp
     src/editor.rc src/editor.manifest assets/feditor.ico)
 set_source_files_properties(src/editor.rc PROPERTIES OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/assets/feditor.ico")
@@ -93,7 +93,7 @@ if(BUILD_TESTING)
     add_test(NAME portable_preferences_and_shell_integration COMMAND text_io_test --portable-preferences)
     add_test(NAME large_text_viewport COMMAND text_io_test --large-viewport)
 
-    add_executable(search_editing_test tests/search_editing_test.cpp src/search_pattern.cpp src/multiline_regex.cpp)
+    add_executable(search_editing_test tests/search_editing_test.cpp src/search_pattern.cpp src/multiline_regex.cpp src/search_matches.cpp)
     target_include_directories(search_editing_test PRIVATE src)
     target_compile_options(search_editing_test PRIVATE /W4)
     target_link_libraries(search_editing_test PRIVATE pcre2-8-static)

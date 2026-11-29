@@ -256,5 +256,6 @@
     {L"Matches…", L"匹配列表…"},
     {L"Matches", L"匹配列表"},
     {L"Match {} / {}", L"第 {} 项，共 {} 项"},
-    {L"{} of {} matches", L"显示前 {} 项，共 {} 项"},
-    {L"Line {}    {}", L"第 {} 行    {}"},
+    {L"Match {} / …", L"第 {} 项，正在统计总数…"},
+    {L"Could not allocate search results.", L"无法为搜索结果分配内存。"},
+    {L"{}   Line {}    {}", L"{}   第 {} 行    {}"},

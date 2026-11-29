@@ -22,13 +22,15 @@ std::string ErrorMessage(int error) {
 }
 
 struct SearchBudget {
-    Clock::time_point deadline = Clock::now() + std::chrono::milliseconds(180);
+    std::stop_token stop;
+    Clock::time_point deadline;
     unsigned calls = 0;
 };
 
 int CheckBudget(pcre2_callout_block*, void* context) {
     auto& budget = *static_cast<SearchBudget*>(context);
-    return (++budget.calls & 1023) == 0 && Clock::now() >= budget.deadline ? PCRE2_ERROR_CALLOUT : 0;
+    const bool check = (++budget.calls & 1023) == 0;
+    return check && (budget.stop.stop_requested() || Clock::now() >= budget.deadline) ? PCRE2_ERROR_CALLOUT : 0;
 }
 
 bool Continuation(char c) {
@@ -71,7 +73,7 @@ std::string MultilineRegex::Compile(std::string_view pattern, bool matchCase) {
 }
 
 std::optional<RegexMatch> MultilineRegex::Find(std::string_view text, std::size_t lower, std::size_t lastStart,
-                                               std::size_t upper, bool backwards) {
+                                               std::size_t upper, bool backwards, std::stop_token stop) {
     if (!engine_ || lower > lastStart || upper > text.size() || lastStart > upper)
         return {};
     while (lower < upper && Continuation(text[lower]))
@@ -81,19 +83,20 @@ std::optional<RegexMatch> MultilineRegex::Find(std::string_view text, std::size_
     // The editor supplies valid UTF-8 and positions at character boundaries.
     const auto flags = PCRE2_NO_UTF_CHECK | (actualLineEnd ? 0u : PCRE2_NOTEOL);
     pcre2_set_offset_limit(engine_->context.get(), lastStart);
-    SearchBudget budget;
+    SearchBudget budget{stop, stop.stop_possible() ? Clock::time_point::max() :
+                        Clock::now() + std::chrono::milliseconds(180)};
     pcre2_set_callout(engine_->context.get(), CheckBudget, &budget);
     struct RestoreCallout {
         pcre2_match_context* context;
         ~RestoreCallout() { pcre2_set_callout(context, nullptr, nullptr); }
     } restore{engine_->context.get()};
     std::optional<RegexMatch> latest;
-    while (lower <= lastStart) {
+    while (lower <= lastStart && !stop.stop_requested()) {
         if (backwards && Clock::now() >= budget.deadline)
             throw std::runtime_error("Regular expression took too long to evaluate.");
         const auto count = pcre2_match(engine_->code.get(), reinterpret_cast<PCRE2_SPTR>(text.data()), upper,
                                        lower, flags, engine_->data.get(), engine_->context.get());
-        if (count == PCRE2_ERROR_NOMATCH)
+        if (count == PCRE2_ERROR_NOMATCH || stop.stop_requested())
             break;
         if (count < 0)
             throw std::runtime_error(count == PCRE2_ERROR_CALLOUT ? "Regular expression took too long to evaluate." :

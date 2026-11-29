@@ -40,7 +40,7 @@ bool AppendClass(std::wstring& regex, std::wstring_view& remaining) {
     return false;
 }
 
-std::optional<std::wstring> WildcardExpression(std::wstring_view input) {
+std::optional<std::wstring> WildcardExpression(std::wstring_view input, bool utf8Regex) {
     if (input.find_first_not_of(L'*') == input.npos)
         return input.empty() ? L"" : L".+";
     std::wstring regex;
@@ -55,9 +55,12 @@ std::optional<std::wstring> WildcardExpression(std::wstring_view input) {
             break;
         case L'?':
             // Scintilla's Windows regex iterator yields UTF-16 code units.
-            regex += LR"((?:[\uD800-\uDBFF][\uDC00-\uDFFF]|[^\uD800-\uDFFF\r\n]))";
+            regex += utf8Regex ? LR"([^\r\n])" :
+                LR"((?:[\uD800-\uDBFF][\uDC00-\uDFFF]|[^\uD800-\uDFFF\r\n]))";
             break;
         case L'[':
+            if (utf8Regex)
+                regex += LR"((?=[^\r\n]))";
             if (!AppendClass(regex, input))
                 return std::nullopt;
             break;
@@ -77,9 +80,9 @@ std::optional<std::wstring> WildcardExpression(std::wstring_view input) {
 }
 }
 
-std::optional<std::wstring> PrepareSearchPattern(SearchMode mode, std::wstring_view input) {
-    auto pattern = mode == SearchMode::wildcards ? WildcardExpression(input) : std::optional(std::wstring(input));
-    if (pattern && mode == SearchMode::wildcards && !pattern->empty()) {
+std::optional<std::wstring> PrepareSearchPattern(SearchMode mode, std::wstring_view input, bool utf8Regex) {
+    auto pattern = mode == SearchMode::wildcards ? WildcardExpression(input, utf8Regex) : std::optional(std::wstring(input));
+    if (pattern && mode == SearchMode::wildcards && !pattern->empty() && !utf8Regex) {
         try {
             const std::wregex validated(*pattern);
         } catch (const std::regex_error&) {
