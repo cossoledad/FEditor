@@ -19,6 +19,7 @@
 #include "resource.h"
 #include "syntax.h"
 #include "localization.h"
+#include "owned_window_chrome.h"
 #include "portable.h"
 #include "shell_integration.h"
 
@@ -1070,6 +1071,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
                                       instance, &app);
     if (!window)
         return 1;
+    const OwnedWindowChrome popupChrome(window);
     ShowWindow(window, show);
     UpdateWindow(window);
     ActivateEditorTab(app.Active());
