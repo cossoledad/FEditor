@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(FEditor VERSION 0.7.0 LANGUAGES C CXX RC)
+project(FEditor VERSION 0.8.0 LANGUAGES C CXX RC)
 
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "Windows" OR NOT MSVC OR
    NOT CMAKE_CXX_COMPILER_ARCHITECTURE_ID STREQUAL "x64")
@@ -43,12 +43,15 @@ FetchContent_MakeAvailable(scintilla lexilla pcre2)
 add_subdirectory("${pcre2_SOURCE_DIR}" "${pcre2_BINARY_DIR}" EXCLUDE_FROM_ALL)
 
 file(GLOB scintilla_core CONFIGURE_DEPENDS "${scintilla_SOURCE_DIR}/src/*.cxx")
-set(scintilla_win32 HanjaDic ListBox PlatWin ScintillaWin SurfaceD2D SurfaceGDI)
+list(REMOVE_ITEM scintilla_core "${scintilla_SOURCE_DIR}/src/Editor.cxx")
+set(scintilla_win32 HanjaDic ListBox PlatWin ScintillaWin SurfaceGDI)
 list(TRANSFORM scintilla_win32 PREPEND "${scintilla_SOURCE_DIR}/win32/")
 list(TRANSFORM scintilla_win32 APPEND ".cxx")
-add_library(scintilla_win STATIC ${scintilla_core} ${scintilla_win32})
+include(cmake/ScintillaIntegration.cmake)
+add_library(scintilla_win STATIC ${scintilla_core} ${scintilla_win32} "${scintilla_d2d}" "${scintilla_editor}"
+    src/editor_fonts.cpp)
 target_include_directories(scintilla_win PUBLIC "${scintilla_SOURCE_DIR}/include"
-    PRIVATE "${scintilla_SOURCE_DIR}/src")
+    PRIVATE "${scintilla_SOURCE_DIR}/src" "${scintilla_SOURCE_DIR}/win32" src)
 target_link_libraries(scintilla_win PUBLIC gdi32 imm32 ole32 oleaut32 advapi32)
 
 file(GLOB lexilla_support CONFIGURE_DEPENDS "${lexilla_SOURCE_DIR}/lexlib/*.cxx")

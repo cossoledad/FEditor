@@ -13,6 +13,7 @@ struct EditorSettings {
     bool tabsAtBottom = false;
     UiLanguage uiLanguage = UiLanguage::system;
     std::wstring fontFace = L"Consolas";
+    std::wstring chineseFontFace;
     int fontSize = 11;
 };
 

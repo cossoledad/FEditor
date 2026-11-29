@@ -37,7 +37,12 @@ void TextViewportIndex::EndLine() {
     if (column_ >= wideLine)
         wideLines_.emplace_back(widths_.size(), column_);
     widths_.push_back(static_cast<std::uint32_t>(std::min<std::uint64_t>(column_, wideLine)));
-    maxWidth_ = std::max(maxWidth_, column_);
+    if (column_ > maxWidth_) {
+        maxWidth_ = column_;
+        maxWidthCount_ = 0;
+    }
+    if (column_ == maxWidth_)
+        ++maxWidthCount_;
     column_ = 0;
     checkpointByte_ = byte_;
 }
@@ -69,6 +74,62 @@ void TextViewportIndex::Append(std::string_view utf8) {
 
 void TextViewportIndex::Finish() { EndLine(); }
 
+void TextViewportIndex::ReplaceLines(std::size_t first, std::size_t last, std::size_t begin, std::size_t end,
+                                     std::string_view utf8) {
+    TextViewportIndex inserted;
+    inserted.Append(utf8);
+    if (last == Lines())
+        inserted.Finish();
+    const auto removed = last - first;
+    const auto added = inserted.Lines();
+    const auto lineDelta = static_cast<std::ptrdiff_t>(added) - static_cast<std::ptrdiff_t>(removed);
+    const auto byteDelta = static_cast<std::ptrdiff_t>(utf8.size()) - static_cast<std::ptrdiff_t>(end - begin);
+    if (inserted.maxWidth_ <= maxWidth_) {
+        for (auto line = first; line < last; ++line)
+            if (Width(line) == maxWidth_)
+                --maxWidthCount_;
+        if (inserted.maxWidth_ == maxWidth_)
+            maxWidthCount_ += inserted.maxWidthCount_;
+    } else {
+        maxWidth_ = inserted.maxWidth_;
+        maxWidthCount_ = inserted.maxWidthCount_;
+    }
+    if (removed == added) {
+        std::copy(inserted.widths_.begin(), inserted.widths_.end(), widths_.begin() + first);
+    } else {
+        widths_.erase(widths_.begin() + first, widths_.begin() + last);
+        widths_.insert(widths_.begin() + first, inserted.widths_.begin(), inserted.widths_.end());
+    }
+    const auto splice = [&](auto& entries, auto& incoming, auto lineOf, auto offset) {
+        const auto byLine = [&](const auto& entry, std::size_t line) { return lineOf(entry) < line; };
+        const auto from = std::lower_bound(entries.begin(), entries.end(), first, byLine);
+        const auto to = std::lower_bound(from, entries.end(), last, byLine);
+        if (lineDelta || byteDelta) {
+            for (auto at = to; at != entries.end(); ++at)
+                offset(*at, lineDelta, byteDelta);
+        }
+        for (auto& entry : incoming)
+            offset(entry, first, begin);
+        entries.insert(entries.erase(from, to), incoming.begin(), incoming.end());
+    };
+    splice(checkpoints_, inserted.checkpoints_, [](const Checkpoint& entry) { return entry.line; },
+           [](Checkpoint& entry, auto lines, auto bytes) { entry.line += lines; entry.byte += bytes; });
+    splice(wideLines_, inserted.wideLines_, [](const auto& entry) { return entry.first; },
+           [](auto& entry, auto lines, auto) { entry.first += lines; });
+    if (!maxWidthCount_) {
+        maxWidth_ = 0;
+        for (std::size_t line = 0; line < Lines(); ++line) {
+            const auto width = Width(line);
+            if (width > maxWidth_) {
+                maxWidth_ = width;
+                maxWidthCount_ = 0;
+            }
+            if (width == maxWidth_)
+                ++maxWidthCount_;
+        }
+    }
+}
+
 std::uint64_t TextViewportIndex::Width(std::size_t line) const {
     const auto width = widths_[line];
     if (width != wideLine)
@@ -79,6 +140,11 @@ std::uint64_t TextViewportIndex::Width(std::size_t line) const {
 }
 
 std::size_t TextViewportIndex::ByteAtColumn(std::string_view text, std::size_t line, std::size_t begin,
+                                            std::size_t end, std::uint64_t column) const {
+    return ByteAtColumn([&](auto from, auto count) { return text.substr(from, count); }, line, begin, end, column);
+}
+
+std::size_t TextViewportIndex::ByteAtColumn(const Read& read, std::size_t line, std::size_t begin,
                                             std::size_t end, std::uint64_t column) const {
     if (!column)
         return begin;
@@ -92,14 +158,27 @@ std::size_t TextViewportIndex::ByteAtColumn(std::string_view text, std::size_t l
         cells = at->column;
     }
     while (begin < end && cells < column) {
-        const auto [size, advance] = Glyph(text, begin, cells);
-        begin += size;
-        cells += advance;
+        const auto requested = std::min(end - begin, checkpointStride + 4);
+        const auto chunk = read(begin, requested);
+        if (chunk.size() != requested)
+            break;
+        const auto stop = chunk.size() == end - begin ? chunk.size() : chunk.size() - 4;
+        std::size_t i = 0;
+        while (i < stop && cells < column) {
+            const auto [size, advance] = Glyph(chunk, i, cells);
+            i += size;
+            cells += advance;
+        }
+        begin += i;
     }
     return begin;
 }
 
 std::uint64_t TextViewportIndex::ColumnAtByte(std::string_view text, std::size_t begin, std::size_t byte) const {
+    return ColumnAtByte([&](auto from, auto count) { return text.substr(from, count); }, begin, byte);
+}
+
+std::uint64_t TextViewportIndex::ColumnAtByte(const Read& read, std::size_t begin, std::size_t byte) const {
     auto at = std::upper_bound(checkpoints_.begin(), checkpoints_.end(), byte,
                                [](auto key, const Checkpoint& p) { return key < p.byte; });
     std::uint64_t column = 0;
@@ -107,9 +186,10 @@ std::uint64_t TextViewportIndex::ColumnAtByte(std::string_view text, std::size_t
         begin = at->byte;
         column = at->column;
     }
-    while (begin < byte) {
-        const auto [size, advance] = Glyph(text, begin, column);
-        begin += size;
+    const auto chunk = read(begin, byte - begin);
+    for (std::size_t i = 0; i < chunk.size();) {
+        const auto [size, advance] = Glyph(chunk, i, column);
+        i += size;
         column += advance;
     }
     return column;
@@ -129,6 +209,27 @@ ViewportRows::ViewportRows(const TextViewportIndex& index, int wrapColumns) : wr
             blocks_.push_back(total_);
         total_ += RowsFor(index.Width(line));
     }
+}
+
+void ViewportRows::Update(const TextViewportIndex& index, std::size_t first, std::size_t oldCount,
+                          std::size_t newCount) {
+    if (!wrapColumns_ || oldCount != newCount || !oldCount) {
+        *this = ViewportRows(index, wrapColumns_);
+        return;
+    }
+    const auto firstBlock = first / lineBlock;
+    const auto lastBlock = (first + newCount - 1) / lineBlock + 1;
+    const auto previous = lastBlock < blocks_.size() ? blocks_[lastBlock] : total_;
+    auto rows = blocks_[firstBlock];
+    for (auto line = firstBlock * lineBlock; line < std::min(lastBlock * lineBlock, index.Lines()); ++line) {
+        if (line % lineBlock == 0)
+            blocks_[line / lineBlock] = rows;
+        rows += RowsFor(index.Width(line));
+    }
+    const auto delta = static_cast<std::int64_t>(rows) - static_cast<std::int64_t>(previous);
+    for (auto block = lastBlock; block < blocks_.size(); ++block)
+        blocks_[block] += delta;
+    total_ += delta;
 }
 
 ViewportRows::Location ViewportRows::Locate(const TextViewportIndex& index, std::uint64_t row) const {

@@ -36,6 +36,9 @@ EditorSettings ReadEditorSettings(const std::filesystem::path& directory) {
     if (GetPrivateProfileStringW(section, L"FontFace", settings.fontFace.c_str(), face.data(),
                                  static_cast<DWORD>(face.size()), path.c_str()))
         settings.fontFace = face.data();
+    if (GetPrivateProfileStringW(section, L"ChineseFontFace", L"", face.data(),
+                                 static_cast<DWORD>(face.size()), path.c_str()))
+        settings.chineseFontFace = face.data();
     return settings;
 }
 
@@ -50,8 +53,9 @@ bool SaveEditorSettings(const std::filesystem::path& directory, const EditorSett
         std::wstring contents = L"[Editor]\r\n";
         for (const auto& setting : settingsList)
             contents += std::format(L"{}={}\r\n", setting.key, settings.*setting.value ? 1 : 0);
-        contents += std::format(L"Language={}\r\nFontFace={}\r\nFontSize={}\r\n",
-                                static_cast<unsigned>(settings.uiLanguage), settings.fontFace, settings.fontSize);
+        contents += std::format(L"Language={}\r\nFontFace={}\r\nFontSize={}\r\nChineseFontFace={}\r\n",
+                                static_cast<unsigned>(settings.uiLanguage), settings.fontFace, settings.fontSize,
+                                settings.chineseFontFace);
         return SaveText(directory / L"settings.ini", ToUtf8(contents), Encoding::utf16LE, true).status ==
             SaveStatus::saved;
     } catch (...) {

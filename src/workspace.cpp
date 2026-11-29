@@ -1,4 +1,5 @@
 #include "editor_tab.h"
+#include "editor_fonts.h"
 
 #include <commctrl.h>
 #include <commdlg.h>
@@ -61,12 +62,14 @@ HMENU WorkspaceMenu(HMENU& recent) {
     AddItems(file, {{newFile, Tr(L"&New Tab\tCtrl+N")}, {openFile, Tr(L"&Open…\tCtrl+O")}});
     recent = CreatePopupMenu();
     AddPopup(file, recent, Tr(L"Recent Files"));
-    AddItems(file, {{restoreSession, Tr(L"Restore Last Session")}});
+    AddItems(file, {{openHistory, Tr(L"Open History…")}, {restoreSession, Tr(L"Restore Last Session")}});
     AddPopup(file, EncodingMenu(firstOpenEncoding), Tr(L"Open with &Encoding"));
     AddPopup(file, EncodingMenu(firstReopenEncoding), Tr(L"&Reopen with Encoding"));
     AddItems(file, {{openHex, Tr(L"Open as &Hexadecimal…")}, {0, nullptr},
                     {saveFile, Tr(L"&Save\tCtrl+S")}, {saveFileAs, Tr(L"Save &As…\tCtrl+Shift+S")}});
     AddPopup(file, EncodingMenu(firstSaveEncoding, saveEncodings), Tr(L"Save with Encoding"));
+    AddItems(file, {{0, nullptr}, {fileInformation, Tr(L"File Information…")},
+                    {openFolder, Tr(L"Open Containing Folder")}, {copyPath, Tr(L"Copy Full Path")}});
     AddItems(file, {{printDocument, Tr(L"&Print…\tCtrl+P")}, {printPreview, Tr(L"Print Pre&view…")}, {0, nullptr}});
     AddItems(file, {{closeTab, Tr(L"&Close Tab\tCtrl+W")}, {0, nullptr}, {exitApp, Tr(L"E&xit")}});
     AddPopup(menu, file, Tr(L"&File"));
@@ -107,7 +110,7 @@ HMENU WorkspaceMenu(HMENU& recent) {
                     {tabsTop, Tr(L"Tabs at Top")}, {tabsBottom, Tr(L"Tabs at Bottom")}});
     AddPopup(menu, tabs, Tr(L"&Tabs"));
     const auto preferences = CreatePopupMenu();
-    AddItems(preferences, {{chooseEditorFont, Tr(L"Editor &Font…")}, {0, nullptr},
+    AddItems(preferences, {{chooseEditorFont, Tr(L"English Font…")}, {chooseChineseFont, Tr(L"Chinese Font…")}, {0, nullptr},
                            {shellRegister, Tr(L"Add Explorer Menu")},
                            {shellUnregister, Tr(L"Remove Explorer Menu")}, {0, nullptr}});
     const auto uiLanguages = CreatePopupMenu();
@@ -238,7 +241,7 @@ void DrawTabButton(const DRAWITEMSTRUCT& item) {
 
 class Workspace {
 public:
-    Workspace() { SetUiLanguage(settings_.uiLanguage); }
+    Workspace() { SetUiLanguage(settings_.uiLanguage); SetChineseEditorFace(settings_.chineseFontFace); }
     HINSTANCE instance = nullptr;
     HWND window = nullptr;
     HWND Active() const { return active_; }
@@ -279,7 +282,8 @@ private:
     void ShowTabMenu();
     void Close();
     void PersistSettings();
-    void ChooseEditorFont();
+    void ChooseEditorFont(bool chinese);
+    void ShowOpenHistory();
     void SetLanguagePreference(UiLanguage language);
     void RememberSearch(const SearchHistoryEntry& entry);
     bool PickSearch(HWND button, SearchHistoryEntry& entry);
@@ -550,7 +554,9 @@ void Workspace::CommandReceived(WORD command) {
     }
     bool preferences = false;
     switch (command) {
-    case chooseEditorFont: ChooseEditorFont(); return;
+    case chooseEditorFont: ChooseEditorFont(false); return;
+    case chooseChineseFont: ChooseEditorFont(true); return;
+    case openHistory: ShowOpenHistory(); return;
     case uiSystem:
     case uiEnglish:
     case uiChinese: SetLanguagePreference(static_cast<UiLanguage>(command - uiSystem)); return;
@@ -625,20 +631,25 @@ void Workspace::PersistSettings() {
                     L"FEditor", MB_OK | MB_ICONWARNING);
 }
 
-void Workspace::ChooseEditorFont() {
+void Workspace::ChooseEditorFont(bool chinese) {
     LOGFONTW font{};
     font.lfHeight = -MulDiv(settings_.fontSize, GetDpiForWindow(window), 72);
-    lstrcpynW(font.lfFaceName, settings_.fontFace.c_str(), LF_FACESIZE);
+    auto& face = chinese ? settings_.chineseFontFace : settings_.fontFace;
+    lstrcpynW(font.lfFaceName, chinese && face.empty() ? L"Microsoft YaHei UI" : face.c_str(), LF_FACESIZE);
     CHOOSEFONTW dialog{sizeof(dialog)};
     dialog.hwndOwner = window;
     dialog.lpLogFont = &font;
-    dialog.Flags = CF_SCREENFONTS | CF_FIXEDPITCHONLY | CF_INITTOLOGFONTSTRUCT | CF_LIMITSIZE;
+    dialog.Flags = CF_SCREENFONTS | CF_INITTOLOGFONTSTRUCT | CF_LIMITSIZE |
+                   (chinese ? CF_NOSIZESEL : CF_FIXEDPITCHONLY);
     dialog.nSizeMin = 6;
     dialog.nSizeMax = 72;
     if (!ChooseFontW(&dialog))
         return;
-    settings_.fontFace = font.lfFaceName;
-    settings_.fontSize = (dialog.iPointSize + 5) / 10;
+    face = font.lfFaceName;
+    if (chinese)
+        SetChineseEditorFace(face);
+    else
+        settings_.fontSize = (dialog.iPointSize + 5) / 10;
     PersistSettings();
     for (const auto tab : tabs_)
         ApplyEditorTabSettings(tab, settings_);
@@ -733,6 +744,11 @@ void Workspace::ShowTabMenu() {
     if (index >= 0) {
         Activate(tabs_[index]);
         AddItems(menu, {{closeTab, Tr(L"Close Tab")}, {moveTabLeft, Tr(L"Move Tab Left")}, {moveTabRight, Tr(L"Move Tab Right")}});
+        const auto saved = !EditorTabSession(active_).path.empty();
+        AddItems(menu, {{0, nullptr}, {fileInformation, Tr(L"File Information…")},
+                        {openFolder, Tr(L"Open Containing Folder")}, {copyPath, Tr(L"Copy Full Path")}});
+        for (const auto command : {openFolder, copyPath})
+            EnableMenuItem(menu, command, MF_BYCOMMAND | (saved ? MF_ENABLED : MF_GRAYED));
         EnableMenuItem(menu, moveTabLeft, MF_BYCOMMAND | (index > 0 ? MF_ENABLED : MF_GRAYED));
         EnableMenuItem(menu, moveTabRight, MF_BYCOMMAND |
                        (static_cast<std::size_t>(index + 1) < tabs_.size() ? MF_ENABLED : MF_GRAYED));
@@ -741,6 +757,54 @@ void Workspace::ShowTabMenu() {
     DestroyMenu(menu);
     if (command)
         CommandReceived(static_cast<WORD>(command));
+}
+
+INT_PTR CALLBACK OpenHistoryProc(HWND dialog, UINT message, WPARAM wParam, LPARAM lParam) {
+    if (message == WM_INITDIALOG) {
+        const auto& paths = *reinterpret_cast<const std::vector<Path>*>(lParam);
+        SetWindowTextW(dialog, Tr(L"Open History"));
+        SetDlgItemTextW(dialog, IDOK, Tr(L"Open"));
+        SetDlgItemTextW(dialog, IDCANCEL, Tr(L"Close"));
+        int longest = 0;
+        const auto list = GetDlgItem(dialog, IDC_HISTORY_FILES);
+        const auto dc = GetDC(list);
+        const auto font = reinterpret_cast<HFONT>(SendMessageW(list, WM_GETFONT, 0, 0));
+        const auto old = font ? SelectObject(dc, font) : nullptr;
+        for (const auto& path : paths) {
+            SendMessageW(list, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(path.c_str()));
+            SIZE width{};
+            GetTextExtentPoint32W(dc, path.c_str(), static_cast<int>(path.native().size()), &width);
+            longest = std::max(longest, static_cast<int>(width.cx));
+        }
+        if (old)
+            SelectObject(dc, old);
+        ReleaseDC(list, dc);
+        SendMessageW(list, LB_SETHORIZONTALEXTENT, longest + 8, 0);
+        SendMessageW(list, LB_SETCURSEL, 0, 0);
+        EnableWindow(GetDlgItem(dialog, IDOK), !paths.empty());
+        return TRUE;
+    }
+    if (message != WM_COMMAND)
+        return FALSE;
+    if (LOWORD(wParam) == IDCANCEL) {
+        EndDialog(dialog, 0);
+        return TRUE;
+    }
+    if (LOWORD(wParam) == IDOK || (LOWORD(wParam) == IDC_HISTORY_FILES && HIWORD(wParam) == LBN_DBLCLK)) {
+        const auto selected = SendDlgItemMessageW(dialog, IDC_HISTORY_FILES, LB_GETCURSEL, 0, 0);
+        if (selected != LB_ERR)
+            EndDialog(dialog, selected + 1);
+        return TRUE;
+    }
+    return FALSE;
+}
+
+void Workspace::ShowOpenHistory() {
+    const auto paths = session_.ReadRecent();
+    const auto selected = DialogBoxParamW(instance, MAKEINTRESOURCEW(IDD_OPEN_HISTORY), window,
+                                          OpenHistoryProc, reinterpret_cast<LPARAM>(&paths));
+    if (selected > 0 && static_cast<std::size_t>(selected) <= paths.size())
+        Open(paths[selected - 1]);
 }
 
 void Workspace::Close() {

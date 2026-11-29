@@ -108,6 +108,29 @@ void TestLargeViewport() {
     }
     Check(narrow.Total() > wide.Total() && wide.Total() > unwrapped.Total(),
           "Changing the width did not reflow the long line.");
+
+    auto reflow = wide;
+    const auto edited = text.find("row\n", text.find("row\n") + 1);
+    const std::string replacement = "a\r\nb\n";
+    index.ReplaceLines(3, 4, edited, edited + 4, replacement);
+    text.replace(edited, 4, replacement);
+    reflow.Update(index, 3, 1, 2);
+    Check(index.Lines() == last + 2 && index.Width(3) == 1 && index.Width(4) == 1,
+          "Editing a line did not update the source map.");
+    Check(index.ColumnAtByte(text, begin + 1, begin + 200'009) == 200'005,
+          "A line edit left a stale checkpoint in the following text.");
+    Check(reflow.Total() == wide.Total() + 1, "Split line did not extend the scrollbar.");
+    const std::string expanded(400, 'z');
+    const auto finalBegin = begin + 1;
+    text.replace(finalBegin, 200'001, expanded);
+    const auto finalLine = index.Lines() - 1;
+    index.ReplaceLines(finalLine, index.Lines(), finalBegin, finalBegin + 200'001 + std::string("中🙂TAIL").size(),
+                       std::string_view(text).substr(finalBegin));
+    reflow.Update(index, finalLine, 1, 1);
+    const ViewportRows rebuilt(index, 80);
+    Check(reflow.Total() == rebuilt.Total() && index.MaxWidth() == 408 &&
+          reflow.Locate(index, reflow.Total() - 1).line == finalLine,
+          "Replacing the longest line left stale dimensions.");
 }
 
 void TestDocumentConflicts() {
@@ -345,11 +368,13 @@ void TestPortablePreferences() {
     settings.wrap = false;
     settings.tabsAtBottom = true;
     settings.fontFace = L"测试字体";
+    settings.chineseFontFace = L"微软雅黑";
     settings.fontSize = 15;
     settings.uiLanguage = UiLanguage::simplifiedChinese;
     Check(SaveEditorSettings(directory, settings), "Could not write portable settings.");
     const auto restored = ReadEditorSettings(directory);
     Check(!restored.wrap && restored.tabsAtBottom && restored.fontFace == settings.fontFace &&
+          restored.chineseFontFace == settings.chineseFontFace &&
           restored.fontSize == 15 && restored.uiLanguage == UiLanguage::simplifiedChinese,
           "Portable settings lost font, language or view preferences.");
     SetUiLanguage(restored.uiLanguage);
