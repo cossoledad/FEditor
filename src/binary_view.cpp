@@ -8,7 +8,8 @@
 #include <vector>
 
 namespace {
-constexpr std::size_t columnsPerRow = 16;
+constexpr auto columnsPerRow = hexRowBytes;
+constexpr std::uint64_t matchBlock = 64 * 1024;
 constexpr std::size_t renderedRow = 87;
 constexpr std::size_t hexStart = 18;
 constexpr std::size_t asciiStart = 69;
@@ -21,12 +22,12 @@ int HexDigit(unsigned int c) {
 }
 }
 
-bool ReadHexPage(const std::filesystem::path& path, std::uint64_t offset, std::string& output) {
+bool ReadHexPage(const std::filesystem::path& path, std::uint64_t offset, std::string& output, std::size_t limit) {
     std::ifstream input(path, std::ios::binary);
     if (!input.seekg(static_cast<std::streamoff>(offset)))
         return false;
-    std::array<char, binaryPageSize> bytes{};
-    input.read(bytes.data(), bytes.size());
+    std::vector<char> bytes(limit);
+    input.read(bytes.data(), static_cast<std::streamsize>(bytes.size()));
     if (input.bad() || (input.fail() && !input.eof()))
         return false;
     output.clear();
@@ -103,9 +104,11 @@ std::uint64_t HexCellOffset(std::size_t position) {
     return position / renderedRow * columnsPerRow + std::min(byte, columnsPerRow - 1);
 }
 
-BinarySearchResult SearchBinary(const std::filesystem::path& path, std::string pattern,
+namespace {
+BinarySearchResult ScanBinary(const std::filesystem::path& path, std::string pattern,
                                 std::uint64_t size, std::uint64_t start, bool backwards,
-                                bool exact, bool countAll, std::stop_token stop) {
+                                bool exact, bool countAll, std::stop_token stop, BinaryMatchIndex* totals,
+                                std::uint64_t countStart = 0, std::optional<std::uint64_t> countEnd = {}) {
     BinarySearchResult result;
     if (pattern.empty() || size < pattern.size())
         return result;
@@ -124,7 +127,7 @@ BinarySearchResult SearchBinary(const std::filesystem::path& path, std::string p
         prefix[i] = matched;
     }
     std::ifstream input(path, std::ios::binary);
-    std::array<char, 64 * 1024> buffer;
+    std::array<char, matchBlock> buffer;
     const auto scan = [&](std::uint64_t from, std::uint64_t to) {
         std::size_t matched = 0;
         while (to > from && !stop.stop_requested()) {
@@ -143,12 +146,17 @@ BinarySearchResult SearchBinary(const std::filesystem::path& path, std::string p
                 if (c == pattern[matched])
                     ++matched;
                 if (matched == pattern.size()) {
-                    ++result.count;
+                    const auto hit = backwards ? offset + index : offset + index + 1 - pattern.size();
                     if (!countAll) {
-                        result.offset = backwards ? offset + index : offset + index + 1 - pattern.size();
+                        result.offset = hit;
+                        result.count = 1;
                         return;
                     }
-                    matched = 0;
+                    if (totals)
+                        while (totals->prefix.size() <= hit / matchBlock)
+                            totals->prefix.push_back(result.count);
+                    ++result.count;
+                    matched = prefix[matched - 1];
                 }
             }
             if (backwards)
@@ -159,7 +167,11 @@ BinarySearchResult SearchBinary(const std::filesystem::path& path, std::string p
     };
     start = std::min(start, size);
     if (countAll) {
-        scan(0, size);
+        scan(countStart, countEnd ? std::min(size, *countEnd + pattern.size() - 1) : size);
+        if (totals && !result.failed && !stop.stop_requested()) {
+            totals->prefix.resize(size / matchBlock + 1, result.count);
+            totals->total = result.count;
+        }
     } else {
         if (backwards)
             scan(0, start);
@@ -171,4 +183,29 @@ BinarySearchResult SearchBinary(const std::filesystem::path& path, std::string p
         }
     }
     return stop.stop_requested() ? BinarySearchResult{} : result;
+}
+}
+
+BinarySearchResult SearchBinary(const std::filesystem::path& path, std::string pattern,
+                                std::uint64_t size, std::uint64_t start, bool backwards,
+                                bool exact, bool countAll, std::stop_token stop) {
+    return ScanBinary(path, std::move(pattern), size, start, backwards, exact, countAll, stop, nullptr);
+}
+
+BinaryMatchIndex IndexBinaryMatches(const std::filesystem::path& path, std::string pattern,
+                                   std::uint64_t size, bool exact, std::stop_token stop) {
+    BinaryMatchIndex index;
+    const auto result = ScanBinary(path, std::move(pattern), size, 0, false, exact, true, stop, &index);
+    index.failed = result.failed || stop.stop_requested();
+    return index;
+}
+
+std::optional<std::uint64_t> RankBinaryMatch(const std::filesystem::path& path, std::string pattern,
+    std::uint64_t size, bool exact, std::uint64_t offset, const BinaryMatchIndex& index) {
+    const auto block = offset / matchBlock;
+    if (block >= index.prefix.size())
+        return {};
+    const auto result = ScanBinary(path, std::move(pattern), size, 0, false, exact, true, {}, nullptr,
+                                   block * matchBlock, offset + 1);
+    return result.failed ? std::nullopt : std::optional(index.prefix[block] + result.count);
 }

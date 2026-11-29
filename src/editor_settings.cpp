@@ -15,7 +15,7 @@ struct Setting {
 constexpr Setting settingsList[]{
     {L"Wrap", &EditorSettings::wrap}, {L"LineNumbers", &EditorSettings::lineNumbers},
     {L"ShowEol", &EditorSettings::showEol}, {L"ShowWhitespace", &EditorSettings::showWhitespace},
-    {L"TabsAtBottom", &EditorSettings::tabsAtBottom}
+    {L"TabsAtBottom", &EditorSettings::tabsAtBottom}, {L"FloatingSearch", &EditorSettings::floatingSearch}
 };
 }
 

@@ -97,7 +97,7 @@ std::vector<RecoveryDraft> ParseDrafts(const std::string& bytes) {
     for (std::size_t i = 0; i < count; ++i) {
         RecoveryDraft draft;
         draft.source = input.FilePath();
-        draft.encoding = static_cast<Encoding>(input.Number(static_cast<std::size_t>(Encoding::windows1251)));
+        draft.encoding = static_cast<Encoding>(input.Number(static_cast<std::size_t>(Encoding::mixedUtf8)));
         draft.hasBom = input.Number(1) != 0;
         draft.eol = static_cast<int>(input.Number(2));
         draft.language = input.LanguageOverride();
@@ -142,7 +142,7 @@ WorkspaceSession SessionStore::ReadSession() const {
         for (std::size_t i = 0; i < count; ++i) {
             SessionTab tab;
             tab.path = input.FilePath();
-            const auto encoding = input.Number(static_cast<std::size_t>(Encoding::windows1251) + 1);
+            const auto encoding = input.Number(static_cast<std::size_t>(Encoding::mixedUtf8) + 1);
             if (encoding)
                 tab.options.encoding = static_cast<Encoding>(encoding - 1);
             tab.options.binary = input.Number(1) != 0;

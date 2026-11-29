@@ -13,7 +13,7 @@
 
 namespace Scintilla { class ILoader; }
 
-enum class Encoding { utf8, utf8Bom, utf16LE, utf16BE, gb18030, big5, shiftJis, korean, windows1252, windows1251 };
+enum class Encoding { utf8, utf8Bom, utf16LE, utf16BE, gb18030, big5, shiftJis, korean, windows1252, windows1251, mixedUtf8 };
 
 struct OpenOptions {
     std::optional<Encoding> encoding;

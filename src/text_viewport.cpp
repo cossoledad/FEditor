@@ -1,4 +1,5 @@
 #include "text_viewport.h"
+#include "utf8_unit.h"
 
 #include <algorithm>
 #include <limits>
@@ -13,8 +14,8 @@ std::pair<std::size_t, unsigned> Glyph(std::string_view text, std::size_t i, std
     const auto first = static_cast<unsigned char>(text[i]);
     if (first < 0x80)
         return {1, first == '\t' ? 4 - static_cast<unsigned>(column % 4) : 1};
-    const std::size_t length = first < 0xe0 ? 2 : first < 0xf0 ? 3 : 4;
-    if (length > text.size() - i)
+    const auto length = Utf8Unit(text, i);
+    if (length == 1)
         return {1, 1};
     unsigned ch = first & (0x7f >> length);
     for (std::size_t j = 1; j < length; ++j)

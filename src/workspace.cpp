@@ -94,8 +94,8 @@ HMENU WorkspaceMenu(HMENU& recent) {
     AddItems(view, {{toggleWrap, Tr(L"&Wrap to Window")}, {toggleLineNumbers, Tr(L"&Line Numbers")},
                     {toggleEol, Tr(L"Show Line &Endings")}, {toggleWhitespace, Tr(L"Show Spaces and &Tabs")},
                     {toggleSyntax, Tr(L"&Syntax Highlighting")}, {0, nullptr},
-                    {previousSection, Tr(L"Previous Hex Page\tCtrl+Page Up")},
-                    {nextSection, Tr(L"Next Hex Page\tCtrl+Page Down")}});
+                    {previousSection, Tr(L"Scroll Up\tCtrl+Page Up")},
+                    {nextSection, Tr(L"Scroll Down\tCtrl+Page Down")}});
     const auto languages = CreatePopupMenu();
     AppendMenuW(languages, MF_STRING, languageAuto, Tr(L"Automatic"));
     for (std::size_t i = 0; i < std::size(editorLanguages); ++i)
@@ -111,6 +111,7 @@ HMENU WorkspaceMenu(HMENU& recent) {
     AddPopup(menu, tabs, Tr(L"&Tabs"));
     const auto preferences = CreatePopupMenu();
     AddItems(preferences, {{chooseEditorFont, Tr(L"English Font…")}, {chooseChineseFont, Tr(L"Chinese Font…")}, {0, nullptr},
+                           {toggleFloatingSearch, Tr(L"Find in Separate Window")}, {0, nullptr},
                            {shellRegister, Tr(L"Add Explorer Menu")},
                            {shellUnregister, Tr(L"Remove Explorer Menu")}, {0, nullptr}});
     const auto uiLanguages = CreatePopupMenu();
@@ -516,6 +517,7 @@ void Workspace::UpdateMenu() {
     };
     check(tabsTop, !settings_.tabsAtBottom);
     check(tabsBottom, settings_.tabsAtBottom);
+    check(toggleFloatingSearch, settings_.floatingSearch);
     check(toggleWrap, settings_.wrap);
     check(toggleLineNumbers, settings_.lineNumbers);
     check(toggleEol, settings_.showEol);
@@ -601,6 +603,7 @@ void Workspace::CommandReceived(WORD command) {
     case restoreSession: RestoreSession(); return;
     case tabsTop: settings_.tabsAtBottom = false; preferences = true; break;
     case tabsBottom: settings_.tabsAtBottom = true; preferences = true; break;
+    case toggleFloatingSearch: settings_.floatingSearch = !settings_.floatingSearch; preferences = true; break;
     case toggleWrap: settings_.wrap = !settings_.wrap; preferences = true; break;
     case toggleLineNumbers: settings_.lineNumbers = !settings_.lineNumbers; preferences = true; break;
     case toggleEol: settings_.showEol = !settings_.showEol; preferences = true; break;

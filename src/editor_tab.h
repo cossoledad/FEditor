@@ -18,6 +18,7 @@ enum Command : WORD {
     printDocument, aboutApp, chooseEditorFont, shellRegister, shellUnregister,
     uiSystem, uiEnglish, uiChinese, showSearchHistory, toggleReplacePane, printPreview,
     openHistory, openFolder, copyPath, fileInformation, chooseChineseFont,
+    toggleFloatingSearch, searchResults,
     firstOpenEncoding = 1100, firstReopenEncoding = 1120, firstSaveEncoding = 1140,
     eolCrLf = 1160, eolLf, eolCr, languageAuto = 1170, firstLanguage,
     firstRecentFile = 1200
@@ -25,7 +26,7 @@ enum Command : WORD {
 
 inline constexpr Encoding openEncodings[]{
     Encoding::utf8, Encoding::utf16LE, Encoding::utf16BE, Encoding::gb18030, Encoding::big5,
-    Encoding::shiftJis, Encoding::korean, Encoding::windows1252, Encoding::windows1251
+    Encoding::shiftJis, Encoding::korean, Encoding::windows1252, Encoding::windows1251, Encoding::mixedUtf8
 };
 inline constexpr Encoding saveEncodings[]{
     Encoding::utf8, Encoding::utf8Bom, Encoding::utf16LE, Encoding::utf16BE, Encoding::gb18030,

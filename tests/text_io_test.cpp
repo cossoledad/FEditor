@@ -282,6 +282,19 @@ void TestBinaryNavigation() {
     Check(ParseHexBytes("00 aB FF") == std::string("\x00\xab\xff", 3) && !ParseHexBytes("ABC") &&
           ParseByteOffset(L"0x1001") == 4097 && ParseByteOffset(L"4097") == 4097 &&
           !ParseByteOffset(L"18446744073709551616"), "Binary inputs were parsed incorrectly.");
+    const auto index = IndexBinaryMatches(file, "AbCD", bytes.size(), false, {});
+    Check(!index.failed && index.total == 2 &&
+          RankBinaryMatch(file, "AbCD", bytes.size(), false, 64 * 1024 - 2, index) == 2,
+          "Binary match ordinal is incorrect across blocks.");
+    const auto dense = IndexBinaryMatches(file, std::string(2, '\0'), bytes.size(), true, {});
+    const auto offsetAfterBlock = 64 * 1024 + 10;
+    Check(RankBinaryMatch(file, std::string(2, '\0'), bytes.size(), true, offsetAfterBlock, dense) ==
+              offsetAfterBlock + 1 - 10,
+          "Binary match ordinal missed overlapping matches across blocks.");
+    std::string lastRows;
+    Check(ReadHexPage(file, bytes.size() - 32, lastRows, 32) &&
+          lastRows.starts_with("000000000001FFE0") && lastRows.find("\n000000000001FFF0") != std::string::npos,
+          "A bounded hex viewport missed the last rows.");
     for (std::uint64_t offset = 0; offset < binaryPageSize; ++offset)
         Check(HexCellOffset(HexCellPosition(offset)) == offset, "Hex cursor does not map to the corresponding byte.");
     std::filesystem::remove(file);
@@ -367,13 +380,14 @@ void TestPortablePreferences() {
     EditorSettings settings;
     settings.wrap = false;
     settings.tabsAtBottom = true;
+    settings.floatingSearch = false;
     settings.fontFace = L"测试字体";
     settings.chineseFontFace = L"微软雅黑";
     settings.fontSize = 15;
     settings.uiLanguage = UiLanguage::simplifiedChinese;
     Check(SaveEditorSettings(directory, settings), "Could not write portable settings.");
     const auto restored = ReadEditorSettings(directory);
-    Check(!restored.wrap && restored.tabsAtBottom && restored.fontFace == settings.fontFace &&
+    Check(!restored.wrap && restored.tabsAtBottom && !restored.floatingSearch && restored.fontFace == settings.fontFace &&
           restored.chineseFontFace == settings.chineseFontFace &&
           restored.fontSize == 15 && restored.uiLanguage == UiLanguage::simplifiedChinese,
           "Portable settings lost font, language or view preferences.");
@@ -451,6 +465,9 @@ int main(int argc, char** argv) {
         RoundTrip("cp949.txt", ToUtf8(L"한글"), Encoding::korean, 6, SC_EOL_CRLF);
         RoundTrip("cp1252.txt", ToUtf8(L"Café €"), Encoding::windows1252, 9, SC_EOL_CRLF);
         RoundTrip("cp1251.txt", ToUtf8(L"Привет"), Encoding::windows1251, 12, SC_EOL_CRLF);
+        const auto opaque = std::string("\xef\xbb\xbf\0", 4) + std::string(block * 2, '\x80') +
+                            "\xff" + emoji;
+        RoundTrip("mixed-bytes.txt", opaque + "\nname=edited", Encoding::mixedUtf8, opaque.size(), SC_EOL_LF);
         RoundTrip("empty.txt", {}, Encoding::utf8, 0, SC_EOL_CRLF);
 
         const auto binary = std::filesystem::path("binary.bin");

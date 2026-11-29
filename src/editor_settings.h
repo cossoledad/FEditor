@@ -10,6 +10,7 @@ struct EditorSettings {
     bool lineNumbers = true;
     bool showEol = true;
     bool showWhitespace = true;
+    bool floatingSearch = true;
     bool tabsAtBottom = false;
     UiLanguage uiLanguage = UiLanguage::system;
     std::wstring fontFace = L"Consolas";

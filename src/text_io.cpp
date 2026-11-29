@@ -203,6 +203,7 @@ const wchar_t* EncodingName(Encoding encoding) {
     case Encoding::korean: return Tr(L"Korean (CP949)");
     case Encoding::windows1252: return L"Windows-1252";
     case Encoding::windows1251: return L"Windows-1251";
+    case Encoding::mixedUtf8: return Tr(L"UTF-8 (mixed bytes)");
     }
     return L"";
 }
@@ -263,7 +264,8 @@ LoadResult LoadText(const std::filesystem::path& path, Loader loader,
                 first = false;
             }
             const auto complete = CompleteBytes(bytes, result.encoding, eof);
-            const auto text = DecodeChunk(bytes.substr(0, complete), result.encoding);
+            const auto text = result.encoding == Encoding::mixedUtf8 ? std::string(bytes.substr(0, complete)) :
+                              DecodeChunk(bytes.substr(0, complete), result.encoding);
             lines.Scan(text, result);
             if (result.viewport)
                 result.viewport->Append(text);
@@ -314,12 +316,12 @@ SaveResult SaveText(const std::filesystem::path& path, std::string_view text, En
 
         while (!text.empty()) {
             auto length = std::min(chunkSize, text.size());
-            while (length < text.size() && length > 0 && IsContinuation(text[length]))
+            while (encoding != Encoding::mixedUtf8 && length < text.size() && length > 0 && IsContinuation(text[length]))
                 --length;
             if (!length)
                 throw TextError{Tr(L"The document contains invalid Unicode text.")};
             const auto bytes = text.substr(0, length);
-            if (encoding == Encoding::utf8 || encoding == Encoding::utf8Bom) {
+            if (encoding == Encoding::utf8 || encoding == Encoding::utf8Bom || encoding == Encoding::mixedUtf8) {
                 file.Write(bytes);
             } else {
                 const auto wide = ToWide(bytes);
