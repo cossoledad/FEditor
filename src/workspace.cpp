@@ -71,7 +71,7 @@ HMENU WorkspaceMenu(HMENU& recent) {
     AddPopup(file, EncodingMenu(firstSaveEncoding, saveEncodings), Tr(L"Save with Encoding"));
     AddItems(file, {{0, nullptr}, {fileInformation, Tr(L"File Information…")},
                     {openFolder, Tr(L"Open Containing Folder")}, {copyPath, Tr(L"Copy Full Path")}});
-    AddItems(file, {{printDocument, Tr(L"&Print…\tCtrl+P")}, {printPreview, Tr(L"Print Pre&view…")}, {printSelectedText, Tr(L"Print Selection…")}, {0, nullptr}});
+    AddItems(file, {{printDocument, Tr(L"&Print…\tCtrl+P")}, {printSelectedText, Tr(L"Print Selection…")}, {0, nullptr}});
     AddItems(file, {{closeTab, Tr(L"&Close Tab\tCtrl+W")}, {0, nullptr}, {exitApp, Tr(L"E&xit")}});
     AddPopup(menu, file, Tr(L"&File"));
 

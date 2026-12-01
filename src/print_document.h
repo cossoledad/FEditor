@@ -29,4 +29,3 @@ struct PrintContent {
 
 bool ShowSystemPrint(HWND owner, PrintContent content);
 void PrintEditorDocument(HWND owner, HWND document, const wchar_t* title, bool printSelection, bool selectByDefault = false);
-bool PreviewEditorDocument(HWND owner, HWND document);

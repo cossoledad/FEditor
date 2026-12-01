@@ -124,6 +124,19 @@ std::wstring NormalizeSearchFieldBreaks(std::wstring_view input, std::wstring_vi
     return output;
 }
 
+std::wstring EscapeSearchFieldBreaks(std::wstring_view input, std::wstring_view eol) {
+    std::wstring output;
+    for (const auto ch : NormalizeSearchFieldBreaks(input, eol)) {
+        if (ch == L'\r')
+            output += LR"(\r)";
+        else if (ch == L'\n')
+            output += LR"(\n)";
+        else
+            output += ch;
+    }
+    return output;
+}
+
 std::wstring EscapeSearchText(std::wstring_view input) {
     std::wstring output;
     for (const auto ch : input) {

@@ -59,6 +59,10 @@ void TestMultilineSearch() {
     Check(DecodeSearchEscapes(EscapeSearchText(selected)) == selected, "Escaped literals lost mixed line endings.");
     Check(NormalizeSearchFieldBreaks(selected, L"\n") == L"A\nB\nC\nD\\n",
           "Search field line breaks did not adopt the document's editing EOL.");
+    Check(EscapeSearchFieldBreaks(L"a\\d\r\nb\nc", L"\r\n") == LR"(a\d\r\nb\r\nc)",
+          "A multiline regex paste changed the pattern or introduced physical line breaks.");
+    Check(DecodeSearchEscapes(EscapeSearchFieldBreaks(L"a\r\nb", L"\n")) == L"a\nb",
+          "A single-line field did not recover the original multiline query with the document's EOL.");
     Check(QuoteSearchSelection(SearchMode::regex, L"a.*\r\nb") == LR"(a\.\*\r\nb)",
           "Regex quoting lost punctuation or line endings from a selection.");
 
