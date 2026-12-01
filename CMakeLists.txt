@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(FEditor VERSION 0.9.2 LANGUAGES C CXX RC)
+project(FEditor VERSION 0.9.3 LANGUAGES C CXX RC)
 
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "Windows" OR NOT MSVC OR
    NOT CMAKE_CXX_COMPILER_ARCHITECTURE_ID STREQUAL "x64")
@@ -66,7 +66,7 @@ add_library(editor_localization STATIC src/localization.cpp)
 add_executable(FEditor WIN32 src/workspace.cpp src/editor.cpp src/match_list.cpp src/editor_settings.cpp src/owned_window_chrome.cpp
     src/document_file.cpp src/file_version.cpp src/text_io.cpp src/binary_view.cpp src/session_store.cpp
     src/language_detection.cpp src/syntax.cpp src/document_format.cpp src/search_pattern.cpp src/multiline_regex.cpp src/search_matches.cpp
-    src/portable.cpp src/print_document.cpp src/shell_integration.cpp src/text_viewport.cpp
+    src/portable.cpp src/print_document.cpp src/system_print.cpp src/shell_integration.cpp src/text_viewport.cpp
     src/editor.rc src/editor.manifest assets/feditor.ico)
 set_source_files_properties(src/editor.rc PROPERTIES OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/assets/feditor.ico")
 target_include_directories(FEditor PRIVATE "${lexilla_SOURCE_DIR}/lexlib" assets)
@@ -75,11 +75,16 @@ target_compile_definitions(FEditor PRIVATE FEDITOR_VERSION="${PROJECT_VERSION}"
     FEDITOR_VERSION_MAJOR=${PROJECT_VERSION_MAJOR} FEDITOR_VERSION_MINOR=${PROJECT_VERSION_MINOR}
     FEDITOR_VERSION_PATCH=${PROJECT_VERSION_PATCH})
 target_link_libraries(FEditor PRIVATE scintilla_win editor_lexers editor_localization pcre2-8-static
-    comdlg32 comctl32 shell32 uxtheme)
+    comdlg32 comctl32 shell32 uxtheme d2d1 d3d11 dwrite windowscodecs runtimeobject)
 include(cmake/BundleClangFormat.cmake)
 
 include(CTest)
 if(BUILD_TESTING)
+    add_executable(print_layout_test tests/print_layout_test.cpp)
+    target_include_directories(print_layout_test PRIVATE src)
+    target_compile_options(print_layout_test PRIVATE /W4)
+    add_test(NAME print_layout COMMAND print_layout_test)
+
     add_executable(text_io_test tests/text_io_test.cpp src/text_io.cpp src/file_version.cpp src/document_file.cpp
         src/binary_view.cpp src/session_store.cpp src/editor_settings.cpp src/shell_integration.cpp src/text_viewport.cpp)
     target_include_directories(text_io_test PRIVATE src)

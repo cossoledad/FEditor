@@ -349,6 +349,7 @@ private:
     void ConfigureDocument();
     void CommandReceived(WORD command);
     void ShowFileInformation();
+    PrintContent CapturePrintContent(std::wstring title, bool selectionOnly);
     void FinishOpen();
     void BeginFormat();
     void FinishFormat();
@@ -983,6 +984,9 @@ void Editor::UpdateMenu() {
     const bool ready = !loading_.valid();
     enable(printDocument, ready);
     enable(printPreview, ready);
+    const auto selected = viewport_ ? viewportSelection_.value_or(std::pair<Position, Position>{}) :
+        std::pair{Sci(SCI_GETSELECTIONSTART), Sci(SCI_GETSELECTIONEND)};
+    enable(printSelectedText, ready && selected.first < selected.second);
     enable(fileInformation, ready);
     enable(openFolder, ready && !FilePath().empty());
     enable(copyPath, ready && !FilePath().empty());
@@ -3188,6 +3192,102 @@ void Editor::JumpDocument(bool end) {
     }
 }
 
+PrintContent Editor::CapturePrintContent(std::wstring title, bool selectionOnly) {
+    PrintContent content;
+    content.title = std::move(title);
+    content.font = settings_.fontFace;
+    content.chineseFont = settings_.chineseFontFace;
+    const auto dip = [dpi = GetDpiForWindow(editor_)](LRESULT pixels) {
+        return static_cast<float>(pixels) * 96 / (dpi ? dpi : 96);
+    };
+    RECT client{};
+    GetClientRect(editor_, &client);
+    content.gutter = dip(Sci(SCI_GETMARGINWIDTHN, 0) + Sci(SCI_GETMARGINLEFT));
+    content.width = std::max(1.0f, dip(client.right));
+    content.lineHeight = std::max(1.0f, dip(Sci(SCI_TEXTHEIGHT, 0)));
+    content.fontSize = (settings_.fontSize + static_cast<int>(Sci(SCI_GETZOOM))) * (96.0f / 72);
+    content.tabWidth = dip(Sci(SCI_TEXTWIDTH, STYLE_DEFAULT, reinterpret_cast<LPARAM>("    ")));
+    content.whitespace = settings_.showWhitespace && !binarySize_;
+
+    const auto length = Doc(SCI_GETLENGTH);
+    auto selection = viewport_ ? viewportSelection_.value_or(std::pair<Position, Position>{}) :
+        std::pair{Doc(SCI_GETSELECTIONSTART), Doc(SCI_GETSELECTIONEND)};
+    if (!selectionOnly || selection.first == selection.second)
+        selection = {0, length};
+    const auto [begin, end] = selection;
+    const auto bytes = reinterpret_cast<const char*>(Doc(SCI_GETRANGEPOINTER, begin, end - begin));
+    if (end > begin && !bytes)
+        throw std::bad_alloc();
+    content.utf8.assign(bytes ? bytes : "", static_cast<std::size_t>(end - begin));
+    if (syntaxEnabled_ && !storage_ && !binarySize_ && end > begin) {
+        Sci(SCI_COLOURISE, begin, end);
+        std::vector<char> interleaved(content.utf8.size() * 2 + 2);
+        Sci_TextRangeFull range{{begin, end}, interleaved.data()};
+        Sci(SCI_GETSTYLEDTEXTFULL, 0, reinterpret_cast<LPARAM>(&range));
+        content.byteStyles.resize(content.utf8.size());
+        for (std::size_t i = 0; i < content.byteStyles.size(); ++i)
+            content.byteStyles[i] = interleaved[i * 2 + 1];
+        for (std::size_t style = 0; style < content.styles.size(); ++style) {
+            const auto fore = static_cast<COLORREF>(Sci(SCI_STYLEGETFORE, style));
+            content.styles[style] = {fore == GetSysColor(COLOR_WINDOW) ? RGB(0, 0, 0) : fore,
+                                     Sci(SCI_STYLEGETBOLD, style) != 0};
+        }
+    }
+    const auto add = [&](Position from, Position to, std::size_t line, wchar_t ending) {
+        content.rows.push_back({static_cast<std::size_t>(from - begin), static_cast<std::size_t>(to - begin),
+                                settings_.lineNumbers && !binarySize_ ? line : 0, ending});
+    };
+    const auto firstLine = Doc(SCI_LINEFROMPOSITION, begin);
+    const auto lastLine = Doc(SCI_LINEFROMPOSITION, end);
+    for (auto line = firstLine; line <= lastLine; ++line) {
+        const auto lineBegin = Doc(SCI_POSITIONFROMLINE, line);
+        if (selectionOnly && lineBegin == end && line > firstLine)
+            break;
+        const auto lineEnd = Doc(SCI_GETLINEENDPOSITION, line);
+        auto from = std::min(end, std::max(begin, lineBegin));
+        const auto to = std::max(from, std::min(end, lineEnd));
+        const auto beforeBreaks = content.rows.size();
+        if (settings_.wrap && !binarySize_ && viewport_) {
+            const auto columns = std::max(1, viewportRows_.WrapColumns());
+            for (std::uint64_t col = columns; col < viewport_->Width(line); col += columns) {
+                const auto boundary = static_cast<Position>(viewport_->ByteAtColumn(
+                    viewportRead_, line, lineBegin, lineEnd, col));
+                if (boundary >= to)
+                    break;
+                if (boundary > from) {
+                    add(from, boundary, from == lineBegin ? line + 1 : 0, 0);
+                    from = boundary;
+                }
+            }
+        } else if (settings_.wrap && !binarySize_ && from < to) {
+            const auto y = [&](Position pos) { return Sci(SCI_POINTYFROMPOSITION, 0, pos); };
+            const auto lastY = y(to - 1);
+            while (from < to && y(from) < lastY) {
+                const auto rowY = y(from);
+                auto lo = from + 1, hi = to;
+                while (lo < hi) {
+                    const auto middle = lo + (hi - lo) / 2;
+                    if (y(middle) > rowY)
+                        hi = middle;
+                    else
+                        lo = middle + 1;
+                }
+                if (lo == to)
+                    break;
+                add(from, lo, from == lineBegin ? line + 1 : 0, 0);
+                from = lo;
+            }
+        }
+        wchar_t ending = 0;
+        if (settings_.showEol && !binarySize_ && lineEnd < end) {
+            const auto first = Doc(SCI_GETCHARAT, lineEnd);
+            ending = first == '\r' ? (lineEnd + 1 < end && Doc(SCI_GETCHARAT, lineEnd + 1) == '\n' ? L'↵' : L'←') : L'↓';
+        }
+        add(from, to, content.rows.size() == beforeBreaks ? line + 1 : 0, ending);
+    }
+    return content;
+}
+
 void Editor::ShowFileInformation() {
     const auto snapshot = FilePath().empty() ? FileSnapshot{} : SnapshotFile(FilePath());
     const auto eol = Sci(SCI_GETEOLMODE);
@@ -3247,12 +3347,20 @@ void Editor::CommandReceived(WORD command) {
     case saveFileAs: Save(true); break;
     case printDocument:
     case printPreview:
+    case printSelectedText:
         if (!loading_.valid()) {
             const auto title = FilePath().empty() ? UntitledName() : FilePath().filename().wstring();
+            try {
+                if (ShowSystemPrint(Owner(), CapturePrintContent(title, command == printSelectedText)))
+                    break;
+            } catch (...) {
+                Error(Tr(L"Could not prepare the document for printing."));
+                break;
+            }
             ClearSearchHighlight();
             const auto target = storage_ ? storage_ : editor_;
-            if (command == printDocument || PreviewEditorDocument(Owner(), target))
-                PrintEditorDocument(Owner(), target, title.c_str(), !storage_);
+            if (command != printPreview || PreviewEditorDocument(Owner(), target))
+                PrintEditorDocument(Owner(), target, title.c_str(), !storage_, command == printSelectedText);
             QueueHighlight();
         }
         break;
@@ -3431,6 +3539,13 @@ LRESULT Editor::Dispatch(UINT message, WPARAM wParam, LPARAM lParam) {
                 break;
             if (viewport_ && (notification.updated & SC_UPDATE_SELECTION))
                 CaptureViewportSelection();
+            if (notification.updated & SC_UPDATE_SELECTION) {
+                const auto selection = viewport_ ? viewportSelection_.value_or(std::pair<Position, Position>{}) :
+                    std::pair{Sci(SCI_GETSELECTIONSTART), Sci(SCI_GETSELECTIONEND)};
+                if (IsWindowVisible(window))
+                    EnableMenuItem(GetMenu(Owner()), printSelectedText, MF_BYCOMMAND |
+                                   (selection.first < selection.second && !loading_.valid() ? MF_ENABLED : MF_GRAYED));
+            }
             if (notification.updated & (SC_UPDATE_CONTENT | SC_UPDATE_SELECTION | SC_UPDATE_V_SCROLL |
                                         SC_UPDATE_H_SCROLL))
                 UpdateStatus();

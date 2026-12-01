@@ -191,7 +191,7 @@ bool PreviewEditorDocument(HWND owner, HWND document) {
     return action == IDC_PREVIEW_PRINT;
 }
 
-void PrintEditorDocument(HWND owner, HWND document, const wchar_t* title, bool printSelection) {
+void PrintEditorDocument(HWND owner, HWND document, const wchar_t* title, bool printSelection, bool selectByDefault) {
     const auto error = [&] { MessageBoxW(owner, Tr(L"Printing failed."),
                                           Tr(L"Print"), MB_OK | MB_ICONERROR); };
     const auto start = SendMessageW(document, SCI_GETSELECTIONSTART, 0, 0);
@@ -200,7 +200,7 @@ void PrintEditorDocument(HWND owner, HWND document, const wchar_t* title, bool p
     auto& settings = resources.dialog;
     settings.hwndOwner = owner;
     settings.Flags = PD_RETURNDC | PD_NOPAGENUMS | PD_USEDEVMODECOPIESANDCOLLATE |
-                     (printSelection && start < end ? 0 : PD_NOSELECTION);
+                     (printSelection && start < end ? (selectByDefault ? PD_SELECTION : 0) : PD_NOSELECTION);
     if (!PrintDlgW(&settings)) {
         if (CommDlgExtendedError())
             error();
