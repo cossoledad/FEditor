@@ -32,6 +32,9 @@ EditorSettings ReadEditorSettings(const std::filesystem::path& directory) {
     const auto size = GetPrivateProfileIntW(section, L"FontSize", settings.fontSize, path.c_str());
     if (size >= 6 && size <= 72)
         settings.fontSize = static_cast<int>(size);
+    const auto zoom = GetPrivateProfileIntW(section, L"ZoomPercent", settings.zoomPercent, path.c_str());
+    if (zoom >= minEditorZoom && zoom <= maxEditorZoom)
+        settings.zoomPercent = static_cast<int>(zoom);
     std::array<wchar_t, LF_FACESIZE> face{};
     if (GetPrivateProfileStringW(section, L"FontFace", settings.fontFace.c_str(), face.data(),
                                  static_cast<DWORD>(face.size()), path.c_str()))
@@ -53,9 +56,9 @@ bool SaveEditorSettings(const std::filesystem::path& directory, const EditorSett
         std::wstring contents = L"[Editor]\r\n";
         for (const auto& setting : settingsList)
             contents += std::format(L"{}={}\r\n", setting.key, settings.*setting.value ? 1 : 0);
-        contents += std::format(L"Language={}\r\nFontFace={}\r\nFontSize={}\r\nChineseFontFace={}\r\n",
+        contents += std::format(L"Language={}\r\nFontFace={}\r\nFontSize={}\r\nChineseFontFace={}\r\nZoomPercent={}\r\n",
                                 static_cast<unsigned>(settings.uiLanguage), settings.fontFace, settings.fontSize,
-                                settings.chineseFontFace);
+                                settings.chineseFontFace, settings.zoomPercent);
         return SaveText(directory / L"settings.ini", ToUtf8(contents), Encoding::utf16LE, true).status ==
             SaveStatus::saved;
     } catch (...) {

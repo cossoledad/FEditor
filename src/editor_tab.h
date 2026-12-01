@@ -21,7 +21,7 @@ enum Command : WORD {
     toggleFloatingSearch, searchResults,
     firstOpenEncoding = 1100, firstReopenEncoding = 1120, firstSaveEncoding = 1140,
     eolCrLf = 1160, eolLf, eolCr, languageAuto = 1170, firstLanguage,
-    firstRecentFile = 1200
+    firstRecentFile = 1200, firstEditorZoom = 1300, editorZoomIn = 1320, editorZoomOut, resetEditorZoom
 };
 
 inline constexpr Encoding openEncodings[]{
@@ -42,12 +42,15 @@ inline constexpr UINT editorFileOpened = WM_APP + 5;
 inline constexpr UINT editorDraftChanged = WM_APP + 6;
 inline constexpr UINT editorRecordSearch = WM_APP + 7;
 inline constexpr UINT editorChooseSearch = WM_APP + 8;
+inline constexpr UINT editorZoomWheel = WM_APP + 9;
 
 bool RegisterEditorTab(HINSTANCE instance);
-HWND CreateEditorTab(HWND parent, HINSTANCE instance, const EditorSettings& settings);
+HWND CreateEditorTab(HWND parent, HINSTANCE instance, const EditorSettings& settings, unsigned untitledNumber);
 void OpenInEditorTab(HWND tab, const DocumentPath& file, OpenOptions options = {});
 bool EditorTabMatchesFile(HWND tab, const DocumentPath& file);
 SessionTab EditorTabSession(HWND tab);
+unsigned EditorTabUntitledNumber(HWND tab);
+void SetEditorTabUntitledNumber(HWND tab, unsigned number);
 std::optional<std::size_t> EditorDraftSize(HWND tab);
 std::optional<RecoveryDraft> CaptureEditorDraft(HWND tab, std::size_t limit);
 bool RestoreEditorDraft(HWND tab, RecoveryDraft draft);

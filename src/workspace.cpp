@@ -115,6 +115,13 @@ HMENU WorkspaceMenu(HMENU& recent) {
                            {toggleFloatingSearch, Tr(L"Find in Separate Window")}, {0, nullptr},
                            {shellRegister, Tr(L"Add Explorer Menu")},
                            {shellUnregister, Tr(L"Remove Explorer Menu")}, {0, nullptr}});
+    const auto zoom = CreatePopupMenu();
+    AddItems(zoom, {{editorZoomIn, Tr(L"Zoom In")}, {editorZoomOut, Tr(L"Zoom Out")}, {0, nullptr}});
+    for (int percent = minEditorZoom; percent <= maxEditorZoom; percent += 10) {
+        const auto label = std::to_wstring(percent) + L"%";
+        AppendMenuW(zoom, MF_STRING, firstEditorZoom + (percent - minEditorZoom) / 10, label.c_str());
+    }
+    AddPopup(preferences, zoom, Tr(L"Editor Zoom"));
     const auto uiLanguages = CreatePopupMenu();
     AddItems(uiLanguages, {{uiSystem, Tr(L"System Default")}, {uiEnglish, L"English"}, {uiChinese, L"简体中文"}});
     AddPopup(preferences, uiLanguages, Tr(L"Interface &Language"));
@@ -266,10 +273,12 @@ private:
     std::vector<SearchHistoryEntry> searchHistory_ = session_.ReadSearchHistory();
     HMENU recentMenu_ = nullptr;
     bool draftsDirty_ = false;
+    int zoomWheel_ = 0;
     bool shuttingDown_ = false;
 
     bool Create();
-    HWND AddTab();
+    HWND AddTab(unsigned preferredNumber = 0);
+    unsigned UntitledNumber(unsigned preferred, HWND excluded = nullptr) const;
     void RemoveTab(HWND tab);
     void Activate(HWND tab);
     void Layout();
@@ -284,6 +293,7 @@ private:
     void ShowTabMenu();
     void Close();
     void PersistSettings();
+    void SetZoom(int percent);
     void ChooseEditorFont(bool chinese);
     void ShowOpenHistory();
     void SetLanguagePreference(UiLanguage language);
@@ -294,7 +304,7 @@ private:
     void FillRecentMenu();
     void RestoreSession();
     void SaveSession(HWND selected);
-    bool WriteDrafts();
+    bool WriteDrafts(bool keepEmpty = false);
 };
 
 bool Workspace::Create() {
@@ -306,13 +316,28 @@ bool Workspace::Create() {
         return false;
     DragAcceptFiles(window, TRUE);
     FillRecentMenu();
-    SetTimer(window, draftTimer, 5000, nullptr);
+    SetTimer(window, draftTimer, 1000, nullptr);
     UpdateDpi();
     return AddTab() != nullptr;
 }
 
-HWND Workspace::AddTab() {
-    const auto tab = CreateEditorTab(window, instance, settings_);
+unsigned Workspace::UntitledNumber(unsigned preferred, HWND excluded) const {
+    const auto available = [&](unsigned number) {
+        return std::ranges::none_of(tabs_, [&](HWND tab) {
+            return tab != excluded && EditorTabUntitledNumber(tab) == number;
+        });
+    };
+    if (preferred && available(preferred))
+        return preferred;
+    unsigned number = 1;
+    while (!available(number))
+        ++number;
+    return number;
+}
+
+HWND Workspace::AddTab(unsigned preferredNumber) {
+    const auto number = UntitledNumber(preferredNumber);
+    const auto tab = CreateEditorTab(window, instance, settings_, number);
     if (!tab)
         return nullptr;
     const auto close = CreateTabButton(tabBar_, instance, closeTabButton, Tr(L"Close Tab"));
@@ -322,7 +347,7 @@ HWND Workspace::AddTab() {
     }
     TCITEMW item{};
     item.mask = TCIF_TEXT;
-    std::wstring untitled = Tr(L"Untitled");
+    auto untitled = TrFormat(L"Untitled {}", number);
     item.pszText = untitled.data();
     if (TabCtrl_InsertItem(tabBar_, static_cast<int>(tabs_.size()), &item) < 0) {
         DestroyWindow(close);
@@ -330,6 +355,7 @@ HWND Workspace::AddTab() {
         return nullptr;
     }
     tabs_.push_back(tab);
+    draftsDirty_ = true;
     closeButtons_.emplace(tab, close);
     Activate(tab);
     return tab;
@@ -365,6 +391,8 @@ void Workspace::Activate(HWND tab) {
         return;
     if (active_ && active_ != tab)
         ShowWindow(active_, SW_HIDE);
+    if (active_ != tab)
+        draftsDirty_ = true;
     active_ = tab;
     TabCtrl_SetCurSel(tabBar_, static_cast<int>(item - tabs_.begin()));
     Layout();
@@ -519,6 +547,8 @@ void Workspace::UpdateMenu() {
     check(tabsTop, !settings_.tabsAtBottom);
     check(tabsBottom, settings_.tabsAtBottom);
     check(toggleFloatingSearch, settings_.floatingSearch);
+    CheckMenuRadioItem(menu, firstEditorZoom, firstEditorZoom + (maxEditorZoom - minEditorZoom) / 10,
+                       firstEditorZoom + (settings_.zoomPercent - minEditorZoom) / 10, MF_BYCOMMAND);
     check(toggleWrap, settings_.wrap);
     check(toggleLineNumbers, settings_.lineNumbers);
     check(toggleEol, settings_.showEol);
@@ -545,6 +575,7 @@ void Workspace::MoveTab(bool left) {
         return;
     const auto neighbor = left ? std::prev(current) : std::next(current);
     std::iter_swap(current, neighbor);
+    draftsDirty_ = true;
     UpdateTab(*current);
     Activate(active_);
 }
@@ -555,8 +586,15 @@ void Workspace::CommandReceived(WORD command) {
         Open(path);
         return;
     }
+    if (command >= firstEditorZoom && command <= firstEditorZoom + (maxEditorZoom - minEditorZoom) / 10) {
+        SetZoom(minEditorZoom + (command - firstEditorZoom) * 10);
+        return;
+    }
     bool preferences = false;
     switch (command) {
+    case editorZoomIn: SetZoom(settings_.zoomPercent + 10); return;
+    case editorZoomOut: SetZoom(settings_.zoomPercent - 10); return;
+    case resetEditorZoom: SetZoom(100); return;
     case chooseEditorFont: ChooseEditorFont(false); return;
     case chooseChineseFont: ChooseEditorFont(true); return;
     case openHistory: ShowOpenHistory(); return;
@@ -633,6 +671,17 @@ void Workspace::PersistSettings() {
     if (!SaveEditorSettings(dataDirectory_, settings_))
         MessageBoxW(window, Tr(L"Settings need a writable app folder."),
                     L"FEditor", MB_OK | MB_ICONWARNING);
+}
+
+void Workspace::SetZoom(int percent) {
+    percent = std::clamp(percent, minEditorZoom, maxEditorZoom);
+    if (settings_.zoomPercent == percent)
+        return;
+    settings_.zoomPercent = percent;
+    for (const auto tab : tabs_)
+        ApplyEditorTabSettings(tab, settings_);
+    UpdateMenu();
+    PersistSettings();
 }
 
 void Workspace::ChooseEditorFont(bool chinese) {
@@ -812,15 +861,42 @@ void Workspace::ShowOpenHistory() {
 }
 
 void Workspace::Close() {
-    const auto tabs = tabs_;
     const auto selected = active_;
-    for (const auto tab : tabs) {
-        Activate(tab);
-        if (!ConfirmEditorTabClose(tab))
+    constexpr int stash = 100, closeNormally = 101;
+    int choice = closeNormally;
+    if (tabs_.size() > 1 || (active_ && !EditorTabIsEmpty(active_))) {
+        const TASKDIALOG_BUTTON buttons[]{{stash, Tr(L"Keep Workspace")}, {closeNormally, Tr(L"Close Normally")}};
+        TASKDIALOGCONFIG dialog{sizeof(dialog)};
+        dialog.hwndParent = window;
+        dialog.dwFlags = TDF_POSITION_RELATIVE_TO_WINDOW | TDF_ALLOW_DIALOG_CANCELLATION;
+        dialog.dwCommonButtons = TDCBF_CANCEL_BUTTON;
+        dialog.pszWindowTitle = L"FEditor";
+        dialog.pszMainInstruction = Tr(L"Close FEditor?");
+        dialog.pszContent = Tr(L"Keep the workspace to restore open tabs and unsaved changes next time.");
+        dialog.cButtons = std::size(buttons);
+        dialog.pButtons = buttons;
+        dialog.nDefaultButton = stash;
+        choice = IDCANCEL;
+        if (FAILED(TaskDialogIndirect(&dialog, &choice, nullptr, nullptr)))
             return;
     }
+    if (choice == stash) {
+        if (!WriteDrafts(true)) {
+            MessageBoxW(window, Tr(L"Could not keep the workspace. Save your documents before closing."),
+                        L"FEditor", MB_OK | MB_ICONWARNING);
+            return;
+        }
+    } else if (choice == closeNormally) {
+        for (const auto tab : tabs_) {
+            Activate(tab);
+            if (!ConfirmEditorTabClose(tab))
+                return;
+        }
+        session_.Finish();
+    } else {
+        return;
+    }
     SaveSession(selected);
-    session_.Finish();
     shuttingDown_ = true;
     DestroyWindow(window);
 }
@@ -899,25 +975,35 @@ void Workspace::RestoreSession() {
         MessageBoxW(window, Tr(L"No files to restore."), L"FEditor", MB_OK | MB_ICONINFORMATION);
 }
 
-bool Workspace::WriteDrafts() {
+bool Workspace::WriteDrafts(bool keepEmpty) {
     std::vector<RecoveryDraft> drafts;
+    std::size_t active = 0;
     auto remaining = maxDraftBytes;
     for (const auto tab : tabs_) {
+        if (!keepEmpty && tabs_.size() == 1 && EditorTabIsEmpty(tab))
+            continue;
+        if (tab == active_)
+            active = drafts.size();
         if (const auto size = EditorDraftSize(tab)) {
             if (*size > remaining)
                 return false;
+            auto draft = CaptureEditorDraft(tab, remaining);
+            if (!draft)
+                return false;
             remaining -= *size;
+            drafts.push_back(std::move(*draft));
+        } else {
+            auto state = EditorTabSession(tab);
+            RecoveryDraft entry;
+            entry.source = std::move(state.path);
+            entry.language = state.language;
+            entry.untitledNumber = EditorTabUntitledNumber(tab);
+            entry.clean = true;
+            entry.options = state.options;
+            drafts.push_back(std::move(entry));
         }
     }
-    for (const auto tab : tabs_) {
-        if (!EditorDraftSize(tab))
-            continue;
-        if (auto draft = CaptureEditorDraft(tab, maxDraftBytes))
-            drafts.push_back(std::move(*draft));
-        else
-            return false;
-    }
-    const bool written = session_.WriteDrafts(drafts);
+    const bool written = session_.WriteDrafts(drafts, active);
     draftsDirty_ = !written;
     return written;
 }
@@ -926,20 +1012,44 @@ void Workspace::RecoverDrafts() {
     auto recoveries = session_.ReadRecoveries();
     if (recoveries.empty())
         return;
-    if (MessageBoxW(window, Tr(L"Restore unsaved drafts?"),
-                    Tr(L"FEditor — Draft Recovery"), MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES)
-        return;
-    draftsDirty_ = true;
+    auto placeholder = active_ && EditorTabIsEmpty(active_) ? active_ : nullptr;
+    HWND selected = nullptr;
     std::vector<SessionStore::Recovery*> restored;
     for (auto& recovery : recoveries) {
         bool complete = true;
-        for (auto& draft : recovery.drafts) {
-            const auto tab = active_ && EditorTabIsEmpty(active_) ? active_ : AddTab();
-            complete = tab && RestoreEditorDraft(tab, std::move(draft)) && complete;
+        for (std::size_t i = 0; i < recovery.drafts.size(); ++i) {
+            auto& draft = recovery.drafts[i];
+            const auto file = draft.clean && !draft.source.empty() ? DocumentPath::Inspect(draft.source) : DocumentPath{};
+            if (draft.clean && !draft.source.empty() && file.snapshot.status != FileStatus::present)
+                continue;
+            auto tab = file.path.empty() ? nullptr : FindOpenTab(file);
+            if (!tab) {
+                tab = std::exchange(placeholder, nullptr);
+                if (tab)
+                    SetEditorTabUntitledNumber(tab, UntitledNumber(draft.untitledNumber, tab));
+                else
+                    tab = AddTab(draft.untitledNumber);
+                if (!tab) {
+                    complete = false;
+                    break;
+                }
+                if (draft.clean) {
+                    if (!file.path.empty())
+                        OpenInEditorTab(tab, file, draft.options);
+                    if (draft.language)
+                        SetEditorTabLanguage(tab, draft.language);
+                } else {
+                    complete = RestoreEditorDraft(tab, std::move(draft)) && complete;
+                }
+            }
+            if (i == recovery.active)
+                selected = tab;
         }
         if (complete)
             restored.push_back(&recovery);
     }
+    if (selected)
+        Activate(selected);
     if (WriteDrafts()) {
         for (const auto recovery : restored)
             session_.RemoveRecovery(*recovery);
@@ -1002,6 +1112,17 @@ LRESULT Workspace::Dispatch(UINT message, WPARAM wParam, LPARAM lParam) {
     case WM_DROPFILES: Drop(reinterpret_cast<HDROP>(wParam)); return 0;
     case editorTabChanged: UpdateTab(reinterpret_cast<HWND>(wParam)); return 0;
     case editorDraftChanged: draftsDirty_ = true; return 0;
+    case WM_MOUSEWHEEL:
+        if (GET_KEYSTATE_WPARAM(wParam) & MK_CONTROL)
+            return SendMessageW(window, editorZoomWheel, 0, GET_WHEEL_DELTA_WPARAM(wParam));
+        break;
+    case editorZoomWheel:
+        zoomWheel_ += static_cast<int>(lParam);
+        if (const auto steps = zoomWheel_ / WHEEL_DELTA) {
+            zoomWheel_ %= WHEEL_DELTA;
+            SetZoom(settings_.zoomPercent + steps * 10);
+        }
+        return 0;
     case editorRecordSearch: RememberSearch(*reinterpret_cast<const SearchHistoryEntry*>(lParam)); return 0;
     case editorChooseSearch:
         return PickSearch(reinterpret_cast<HWND>(wParam), *reinterpret_cast<SearchHistoryEntry*>(lParam));
@@ -1022,6 +1143,10 @@ LRESULT Workspace::Dispatch(UINT message, WPARAM wParam, LPARAM lParam) {
         });
     }
     case WM_CLOSE: Close(); return 0;
+    case WM_ACTIVATEAPP:
+        if (!wParam && draftsDirty_ && !shuttingDown_)
+            WriteDrafts();
+        break;
     case WM_TIMER:
         if (wParam == draftTimer && draftsDirty_)
             WriteDrafts();
@@ -1076,20 +1201,22 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     UpdateWindow(window);
     ActivateEditorTab(app.Active());
 
+    app.RecoverDrafts();
+
     int argc = 0;
     if (const auto argv = CommandLineToArgvW(GetCommandLineW(), &argc)) {
         for (int i = 1; i < argc; ++i)
             app.Open(argv[i]);
         LocalFree(argv);
     }
-    app.RecoverDrafts();
 
     ACCEL shortcuts[] = {
         {FVIRTKEY | FCONTROL, 'N', newFile}, {FVIRTKEY | FCONTROL, 'T', newFile},
         {FVIRTKEY | FCONTROL, 'O', openFile}, {FVIRTKEY | FCONTROL, 'W', closeTab},
         {FVIRTKEY | FCONTROL, VK_TAB, nextTab}, {FVIRTKEY | FCONTROL | FSHIFT, VK_TAB, previousTab},
         {FVIRTKEY | FCONTROL, 'S', saveFile}, {FVIRTKEY | FCONTROL | FSHIFT, 'S', saveFileAs},
-        {FVIRTKEY | FCONTROL, 'P', printDocument},
+        {FVIRTKEY | FCONTROL, 'P', printDocument}, {FVIRTKEY | FCONTROL, '0', resetEditorZoom},
+        {FVIRTKEY | FCONTROL, VK_ADD, editorZoomIn}, {FVIRTKEY | FCONTROL, VK_SUBTRACT, editorZoomOut},
         {FVIRTKEY | FCONTROL, 'F', showFind}, {FVIRTKEY | FCONTROL, 'H', showReplace},
         {FVIRTKEY | FCONTROL, 'G', goToLine},
         {FVIRTKEY | FALT | FSHIFT, 'F', formatDocument},

@@ -259,3 +259,13 @@
     {L"Match {} / …", L"第 {} 项，正在统计总数…"},
     {L"Could not allocate search results.", L"无法为搜索结果分配内存。"},
     {L"{}   Line {}    {}", L"{}   第 {} 行    {}"},
+
+    {L"Untitled {}", L"未命名{}"},
+    {L"Editor Zoom", L"编辑区缩放"},
+    {L"Zoom In", L"放大"},
+    {L"Zoom Out", L"缩小"},
+    {L"Keep Workspace", L"暂存工作区"},
+    {L"Close Normally", L"正常关闭"},
+    {L"Close FEditor?", L"关闭 FEditor？"},
+    {L"Keep the workspace to restore open tabs and unsaved changes next time.", L"暂存后，下次启动会恢复打开的标签和未保存的修改。"},
+    {L"Could not keep the workspace. Save your documents before closing.", L"无法暂存工作区。请先保存文档再关闭。"},

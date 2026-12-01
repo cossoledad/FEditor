@@ -218,6 +218,8 @@ public:
     void ApplySettings(const EditorSettings& settings);
     void Activate();
     bool IsEmpty() const;
+    unsigned UntitledNumber() const { return untitledNumber_; }
+    void SetUntitledNumber(unsigned number) { untitledNumber_ = number; UpdateTitle(); }
     bool ConfirmClose();
     bool owned = false;
     bool NavigateFindControls(const MSG& message);
@@ -248,6 +250,7 @@ private:
     std::future<FormatResult> formatting_;
     std::stop_source stopFormatting_;
     DocumentFile document_;
+    unsigned untitledNumber_ = 1;
     bool recovered_ = false;
     Path recoveredSource_;
     bool findVisible_ = false;
@@ -339,6 +342,7 @@ private:
     void LayoutFind(RECT area, UINT dpi);
     void UpdateStatus();
     void UpdateTitle();
+    std::wstring UntitledName() const;
     void UpdateMargin();
     void UpdateMenu();
     void BreakTyping();
@@ -455,6 +459,10 @@ LRESULT Editor::EditorInput(HWND control, UINT message, WPARAM wParam, LPARAM lP
                message == WM_CONTEXTMENU || message == SCI_SETDOCPOINTER || message == SCI_UNDO ||
                message == SCI_REDO || message == SCI_SETREADONLY) {
         BreakTyping();
+    }
+    if (message == WM_MOUSEWHEEL && (GET_KEYSTATE_WPARAM(wParam) & MK_CONTROL)) {
+        SendMessageW(Owner(), editorZoomWheel, 0, GET_WHEEL_DELTA_WPARAM(wParam));
+        return 0;
     }
     if ((imeComposing_ && !viewport_) || !editor_ || loading_.valid())
         return next();
@@ -774,6 +782,44 @@ void Editor::Layout() {
 
 void Editor::LayoutFind(RECT area, UINT dpi) {
     const auto px = [dpi](int value) { return MulDiv(value, dpi, 96); };
+    if (GetParent(queryBox_) == findHost_) {
+        const int gap = px(5), left = px(10), right = static_cast<int>(area.right) - left;
+        const int extra = replaceVisible_ ? 44 : 0;
+        const auto move = [&](HWND control, int x, int y, int width, int height) {
+            MoveWindow(control, px(x), px(y), px(width), px(height), TRUE);
+        };
+        const auto field = [&](HWND label, HWND input, int y) {
+            move(label, 10, y, 52, 26);
+            MoveWindow(input, px(64), px(y), std::max(0, right - px(64)), px(38), TRUE);
+        };
+        field(findLabel_, queryBox_, 8);
+        if (replaceVisible_)
+            field(replacementLabel_, replacementBox_, 52);
+        move(caseBox_, 10, 51 + extra, 102, 23);
+        move(wholeWordBox_, 119, 51 + extra, 98, 23);
+        move(selectionBox_, 226, 51 + extra, 99, 23);
+        move(escapesBox_, 334, 51 + extra, 98, 23);
+        move(hexBox_, 119, 51 + extra, 130, 23);
+        move(modeLabel_, 10, 79 + extra, 50, 24);
+        move(modeBox_, 64, 79 + extra, 136, 126);
+        const auto buttons = [&](std::initializer_list<HWND> controls, int first, int y) {
+            auto x = first;
+            const int width = std::max(1, (right - x - gap * (static_cast<int>(controls.size()) - 1)) /
+                                            static_cast<int>(controls.size()));
+            for (const auto control : controls) {
+                MoveWindow(control, x, px(y), width, px(25), TRUE);
+                x += width + gap;
+            }
+        };
+        buttons({historyButton_, expandReplaceButton_, resultButton_}, px(210), 79 + extra);
+        if (replaceVisible_)
+            buttons({previousButton_, nextButton_, countButton_, replaceButton_, replaceAllButton_, closeButton_},
+                    left, 111 + extra);
+        else
+            buttons({previousButton_, nextButton_, countButton_, closeButton_}, left, 111);
+        MoveWindow(findStatus_, left, px(142 + extra), std::max(0, right - left), px(22), TRUE);
+        return;
+    }
     const bool compactSearch = area.right < px(790);
     const int extra = compactSearch ? 29 : 0;
     MoveWindow(findLabel_, px(8), px(8), px(41), px(26), TRUE);
@@ -836,9 +882,8 @@ void Editor::SyncFindHost() {
     MONITORINFO monitor{sizeof(MONITORINFO)};
     GetMonitorInfoW(MonitorFromWindow(newWindow ? Owner() : findHost_, MONITOR_DEFAULTTONEAREST), &monitor);
     const auto& work = monitor.rcWork;
-    const auto clientWidth = std::min<long>(MulDiv(810, dpi, 96), work.right - work.left - MulDiv(16, dpi, 96));
-    const auto extra = clientWidth < MulDiv(790, dpi, 96) ? 29 : 0;
-    RECT frame{0, 0, clientWidth, MulDiv((replaceVisible_ ? 156 : 106) + extra, dpi, 96)};
+    const auto clientWidth = std::min<long>(MulDiv(540, dpi, 96), work.right - work.left - MulDiv(16, dpi, 96));
+    RECT frame{0, 0, clientWidth, MulDiv(replaceVisible_ ? 214 : 170, dpi, 96)};
     AdjustWindowRectExForDpi(&frame, WS_POPUP | WS_CAPTION | WS_SYSMENU, FALSE, WS_EX_TOOLWINDOW, dpi);
     const auto width = frame.right - frame.left;
     const auto height = frame.bottom - frame.top;
@@ -853,12 +898,15 @@ void Editor::SyncFindHost() {
     ShowWindow(findHost_, SW_SHOWNOACTIVATE);
 }
 
+std::wstring Editor::UntitledName() const {
+    return TrFormat(L"Untitled {}", untitledNumber_);
+}
+
 void Editor::UpdateTitle() {
     const auto& label = !FilePath().empty() ? FilePath() :
                         loading_.valid() ? document_.PendingPath() : document_.FailedPath();
-    const auto base = label.empty() ? (recovered_ ? Tr(L"Recovered — ") +
-        (recoveredSource_.empty() ? std::wstring(Tr(L"Untitled")) : recoveredSource_.filename().wstring()) :
-        std::wstring(Tr(L"Untitled"))) : label.filename().wstring();
+    const auto base = !label.empty() ? label.filename().wstring() :
+        recoveredSource_.empty() ? UntitledName() : Tr(L"Recovered — ") + recoveredSource_.filename().wstring();
     const auto caption = base +
                          (Dirty() ? L" *" : L"");
     SetWindowTextW(window, caption.c_str());
@@ -993,6 +1041,7 @@ void Editor::ApplySettings(const EditorSettings& settings) {
         marginDigits_ = -1;
     }
     Sci(SCI_SETVSCROLLBAR, !viewport_ && !binarySize_);
+    Sci(SCI_SETZOOM, MulDiv(settings_.fontSize, settings_.zoomPercent, 100) - settings_.fontSize);
     Sci(SCI_SETWRAPMODE, settings_.wrap && !binarySize_ && !viewport_ ? SC_WRAP_WORD : SC_WRAP_NONE);
     Sci(SCI_SETVIEWEOL, settings_.showEol && !binarySize_ && !viewport_);
     Sci(SCI_SETVIEWWS, settings_.showWhitespace && !binarySize_ ? SCWS_VISIBLEALWAYS : SCWS_INVISIBLE);
@@ -1071,7 +1120,7 @@ std::optional<RecoveryDraft> Editor::CaptureDraft(std::size_t limit) const {
         return std::nullopt;
     return RecoveryDraft{FilePath().empty() ? recoveredSource_ : FilePath(), document_.TextEncoding(),
         document_.HasBom(), static_cast<int>(Sci(SCI_GETEOLMODE)), languageOverride_,
-        std::string(pointer ? pointer : "", *size)};
+        std::string(pointer ? pointer : "", *size), untitledNumber_};
 }
 
 bool Editor::RestoreDraft(RecoveryDraft draft) {
@@ -1154,8 +1203,8 @@ void Editor::Error(const std::wstring& text) const {
 bool Editor::ConfirmDiscard() {
     if (!Dirty())
         return true;
-    const auto prompt = TrFormat(L"Save changes to {}?", FilePath().empty() ?
-        std::wstring(Tr(L"Untitled")) : FilePath().filename().wstring());
+    const auto& path = FilePath().empty() ? recoveredSource_ : FilePath();
+    const auto prompt = TrFormat(L"Save changes to {}?", path.empty() ? UntitledName() : path.filename().wstring());
     const auto choice = MessageBoxW(Owner(), prompt.c_str(),
                                     L"FEditor", MB_YESNOCANCEL | MB_ICONQUESTION);
     return choice == IDNO || (choice == IDYES && Save(false));
@@ -1527,7 +1576,7 @@ bool Editor::Save(bool as, std::optional<Encoding> conversion) {
         return false;
     const auto suggestion = !FilePath().empty() ? FilePath().filename() :
         recovered_ && !recoveredSource_.empty() ? Path(Tr(L"Recovered ") + recoveredSource_.filename().wstring()) :
-        Path(Tr(L"Untitled.txt"));
+        Path(UntitledName() + L".txt");
     const auto chooseDestination = [&] { return DocumentPath::Inspect(ChoosePath(true, suggestion)); };
     auto destination = as || FilePath().empty() ? chooseDestination() : DocumentPath::Inspect(FilePath());
     std::optional<FileSnapshot> confirmed;
@@ -3142,7 +3191,7 @@ void Editor::JumpDocument(bool end) {
 void Editor::ShowFileInformation() {
     const auto snapshot = FilePath().empty() ? FileSnapshot{} : SnapshotFile(FilePath());
     const auto eol = Sci(SCI_GETEOLMODE);
-    const auto name = FilePath().empty() ? std::wstring(Tr(L"Untitled")) : FilePath().wstring();
+    const auto name = FilePath().empty() ? UntitledName() : FilePath().wstring();
     std::wstring details = name;
     if (snapshot.status == FileStatus::present)
         details += L"\n" + TrFormat(L"On disk: {} ({} bytes)", DisplayBytes(snapshot.version.size), snapshot.version.size);
@@ -3199,7 +3248,7 @@ void Editor::CommandReceived(WORD command) {
     case printDocument:
     case printPreview:
         if (!loading_.valid()) {
-            const auto title = FilePath().empty() ? std::wstring(Tr(L"Untitled")) : FilePath().filename().wstring();
+            const auto title = FilePath().empty() ? UntitledName() : FilePath().filename().wstring();
             ClearSearchHighlight();
             const auto target = storage_ ? storage_ : editor_;
             if (command == printDocument || PreviewEditorDocument(Owner(), target))
@@ -3372,11 +3421,10 @@ LRESULT Editor::Dispatch(UINT message, WPARAM wParam, LPARAM lParam) {
             break;
         switch (notification.nmhdr.code) {
         case SCN_ZOOM:
-            if (viewport_) {
-                marginDigits_ = -1;
-                UpdateMargin();
+            marginDigits_ = -1;
+            UpdateMargin();
+            if (viewport_)
                 ResizeViewport();
-            }
             break;
         case SCN_UPDATEUI:
             if (paintingViewport_)
@@ -3513,13 +3561,14 @@ bool RegisterEditorTab(HINSTANCE instance) {
     return RegisterClassW(&definition) && RegisterClassW(&findDefinition);
 }
 
-HWND CreateEditorTab(HWND parent, HINSTANCE instance, const EditorSettings& settings) {
+HWND CreateEditorTab(HWND parent, HINSTANCE instance, const EditorSettings& settings, unsigned untitledNumber) {
     auto editor = std::make_unique<Editor>();
     editor->instance = instance;
     const auto window = CreateWindowW(windowClass, L"", WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
                                       0, 0, 0, 0, parent, nullptr, instance, editor.get());
     if (window) {
         editor->owned = true;
+        editor->SetUntitledNumber(untitledNumber);
         editor.release()->ApplySettings(settings);
     }
     return window;
@@ -3538,6 +3587,17 @@ bool EditorTabMatchesFile(HWND tab, const DocumentPath& file) {
 SessionTab EditorTabSession(HWND tab) {
     const auto editor = TabController(tab);
     return editor ? editor->Session() : SessionTab{};
+}
+
+unsigned EditorTabUntitledNumber(HWND tab) {
+    if (const auto editor = TabController(tab); editor && editor->Session().path.empty())
+        return editor->UntitledNumber();
+    return 0;
+}
+
+void SetEditorTabUntitledNumber(HWND tab, unsigned number) {
+    if (const auto editor = TabController(tab))
+        editor->SetUntitledNumber(number);
 }
 
 std::optional<std::size_t> EditorDraftSize(HWND tab) {

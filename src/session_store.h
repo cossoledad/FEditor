@@ -24,6 +24,9 @@ struct RecoveryDraft {
     int eol = 0;
     std::optional<Language> language;
     std::string text;
+    unsigned untitledNumber = 0;
+    bool clean = false;
+    OpenOptions options{};
 };
 
 inline constexpr std::size_t recentFileLimit = 12;
@@ -47,6 +50,7 @@ public:
         std::filesystem::path file;
         FileHandle claim;
         std::vector<RecoveryDraft> drafts;
+        std::size_t active = 0;
     };
 
     explicit SessionStore(std::filesystem::path directory);
@@ -57,7 +61,7 @@ public:
     bool WriteRecent(const std::vector<std::filesystem::path>& paths) const;
     std::vector<SearchHistoryEntry> ReadSearchHistory() const;
     bool WriteSearchHistory(const std::vector<SearchHistoryEntry>& entries) const;
-    bool WriteDrafts(const std::vector<RecoveryDraft>& drafts);
+    bool WriteDrafts(const std::vector<RecoveryDraft>& drafts, std::size_t active = 0);
     std::vector<Recovery> ReadRecoveries() const;
     void RemoveRecovery(Recovery& recovery) const;
     void Finish();

@@ -5,6 +5,8 @@
 
 enum class UiLanguage { system, english, simplifiedChinese };
 
+inline constexpr int minEditorZoom = 50, maxEditorZoom = 200;
+
 struct EditorSettings {
     bool wrap = true;
     bool lineNumbers = true;
@@ -16,6 +18,7 @@ struct EditorSettings {
     std::wstring fontFace = L"Consolas";
     std::wstring chineseFontFace;
     int fontSize = 11;
+    int zoomPercent = 100;
 };
 
 EditorSettings ReadEditorSettings(const std::filesystem::path& directory);

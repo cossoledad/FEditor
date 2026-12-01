@@ -75,7 +75,7 @@ std::string ReadContents(const Path& file) {
 }
 
 bool WriteContents(const Path& file, std::string_view contents) {
-    return !file.empty() && SaveText(file, contents, Encoding::utf8, false).status == SaveStatus::saved;
+    return !file.empty() && SaveText(file, contents, Encoding::mixedUtf8, false).status == SaveStatus::saved;
 }
 
 void PutLanguage(std::string& output, std::optional<Language> language) {
@@ -89,9 +89,11 @@ FileHandle Lock(const Path& journal, DWORD mode) {
                                   mode, FILE_ATTRIBUTE_NORMAL, nullptr));
 }
 
-std::vector<RecoveryDraft> ParseDrafts(const std::string& bytes) {
-    Reader input(bytes, "FED1");
+std::vector<RecoveryDraft> ParseDrafts(const std::string& bytes, std::size_t& active) {
+    const bool version2 = bytes.starts_with("FED2");
+    Reader input(bytes, version2 ? "FED2" : "FED1");
     const auto count = input.Number(maxRecords);
+    active = version2 ? input.Number(count ? count - 1 : 0) : 0;
     std::vector<RecoveryDraft> drafts;
     drafts.reserve(count);
     for (std::size_t i = 0; i < count; ++i) {
@@ -102,6 +104,14 @@ std::vector<RecoveryDraft> ParseDrafts(const std::string& bytes) {
         draft.eol = static_cast<int>(input.Number(2));
         draft.language = input.LanguageOverride();
         draft.text = input.Text();
+        if (version2) {
+            draft.untitledNumber = static_cast<unsigned>(input.Number(MAXDWORD));
+            draft.clean = input.Number(1) != 0;
+            const auto encoding = input.Number(static_cast<std::size_t>(Encoding::mixedUtf8) + 1);
+            if (encoding)
+                draft.options.encoding = static_cast<Encoding>(encoding - 1);
+            draft.options.binary = input.Number(1) != 0;
+        }
         drafts.push_back(std::move(draft));
     }
     return drafts;
@@ -244,7 +254,7 @@ bool SessionStore::WriteSearchHistory(const std::vector<SearchHistoryEntry>& ent
     }
 }
 
-bool SessionStore::WriteDrafts(const std::vector<RecoveryDraft>& drafts) {
+bool SessionStore::WriteDrafts(const std::vector<RecoveryDraft>& drafts, std::size_t active) {
     if (journal_.empty() || drafts.size() > maxRecords)
         return false;
     if (drafts.empty()) {
@@ -253,8 +263,9 @@ bool SessionStore::WriteDrafts(const std::vector<RecoveryDraft>& drafts) {
         return !error;
     }
     try {
-        std::string bytes = "FED1";
+        std::string bytes = "FED2";
         PutNumber(bytes, drafts.size());
+        PutNumber(bytes, active < drafts.size() ? active : 0);
         for (const auto& draft : drafts) {
             PutPath(bytes, draft.source);
             PutNumber(bytes, static_cast<std::size_t>(draft.encoding));
@@ -262,6 +273,10 @@ bool SessionStore::WriteDrafts(const std::vector<RecoveryDraft>& drafts) {
             PutNumber(bytes, draft.eol);
             PutLanguage(bytes, draft.language);
             PutText(bytes, draft.text);
+            PutNumber(bytes, draft.untitledNumber);
+            PutNumber(bytes, draft.clean);
+            PutNumber(bytes, draft.options.encoding ? static_cast<std::size_t>(*draft.options.encoding) + 1 : 0);
+            PutNumber(bytes, draft.options.binary);
         }
         return WriteContents(journal_, bytes);
     } catch (...) {
@@ -284,13 +299,14 @@ std::vector<SessionStore::Recovery> SessionStore::ReadRecoveries() const {
         if (claim.get() == INVALID_HANDLE_VALUE)
             continue;
         try {
-            auto drafts = ParseDrafts(ReadContents(file));
+            std::size_t active = 0;
+            auto drafts = ParseDrafts(ReadContents(file), active);
             std::size_t total = 0;
             for (const auto& draft : drafts)
                 total += draft.text.size();
             if (!drafts.empty() && total <= remaining) {
                 remaining -= total;
-                recoveries.push_back({file, std::move(claim), std::move(drafts)});
+                recoveries.push_back({file, std::move(claim), std::move(drafts), active});
             }
         } catch (...) {
             // A damaged journal can be inspected separately. Preserve it.

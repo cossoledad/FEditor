@@ -328,8 +328,12 @@ void TestSessionRecovery() {
                                                       {L"00 FF", SearchMode::literal, false, false, false, true}};
         Check(running.WriteSearchHistory(history), "Could not save search history.");
         const std::string draft("x\0y", 3);
+        RecoveryDraft clean;
+        clean.source = other;
+        clean.clean = true;
+        clean.options.binary = true;
         Check(running.WriteDrafts({{source, Encoding::utf16BE, true, SC_EOL_LF, Language::cpp, draft},
-                                  {{}, Encoding::utf8, false, SC_EOL_CR, {}, ""}}),
+                                  {{}, Encoding::utf8, false, SC_EOL_CR, {}, "", 7}, clean}, 1),
               "Could not save edited and empty drafts.");
         SessionStore concurrent(directory);
         const auto session = concurrent.ReadSession();
@@ -343,12 +347,14 @@ void TestSessionRecovery() {
     }
     SessionStore reopened(directory);
     auto recovered = reopened.ReadRecoveries();
-    Check(recovered.size() == 1 && recovered[0].drafts.size() == 2 &&
+    Check(recovered.size() == 1 && recovered[0].drafts.size() == 3 && recovered[0].active == 1 &&
           recovered[0].drafts[0].source == source && recovered[0].drafts[0].encoding == Encoding::utf16BE &&
           recovered[0].drafts[0].hasBom && recovered[0].drafts[0].eol == SC_EOL_LF &&
           recovered[0].drafts[0].language == Language::cpp &&
-          recovered[0].drafts[0].text == std::string("x\0y", 3) && recovered[0].drafts[1].text.empty(),
-          "Draft recovery lost metadata, embedded bytes, or the empty dirty draft.");
+          recovered[0].drafts[0].text == std::string("x\0y", 3) && recovered[0].drafts[1].text.empty() &&
+          recovered[0].drafts[1].untitledNumber == 7 && recovered[0].drafts[2].clean &&
+          recovered[0].drafts[2].source == other && recovered[0].drafts[2].options.binary,
+          "Recovery lost active tab, names, embedded bytes, or the clean tab's open options.");
     SessionStore concurrent(directory);
     Check(concurrent.ReadRecoveries().empty(), "The same recovery was claimed by two live workspaces.");
     Check(reopened.WriteDrafts(recovered[0].drafts), "Could not persist the claimed drafts.");
@@ -384,12 +390,14 @@ void TestPortablePreferences() {
     settings.fontFace = L"测试字体";
     settings.chineseFontFace = L"微软雅黑";
     settings.fontSize = 15;
+    settings.zoomPercent = 140;
     settings.uiLanguage = UiLanguage::simplifiedChinese;
     Check(SaveEditorSettings(directory, settings), "Could not write portable settings.");
     const auto restored = ReadEditorSettings(directory);
     Check(!restored.wrap && restored.tabsAtBottom && !restored.floatingSearch && restored.fontFace == settings.fontFace &&
           restored.chineseFontFace == settings.chineseFontFace &&
-          restored.fontSize == 15 && restored.uiLanguage == UiLanguage::simplifiedChinese,
+          restored.fontSize == 15 && restored.zoomPercent == 140 &&
+          restored.uiLanguage == UiLanguage::simplifiedChinese,
           "Portable settings lost font, language or view preferences.");
     SetUiLanguage(restored.uiLanguage);
     Check(std::wstring_view(Tr(L"Search canceled")) == L"已取消查找" &&
