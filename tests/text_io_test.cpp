@@ -44,6 +44,52 @@ void Check(bool condition, const char* message) {
         throw std::runtime_error(message);
 }
 
+void TestMixedScriptWordSelection() {
+    const auto instance = GetModuleHandleW(nullptr);
+    Check(Scintilla_RegisterClasses(instance) != FALSE, "Could not register the test control.");
+    const auto editor = CreateWindowW(L"Scintilla", L"", WS_POPUP, 0, 0, 480, 100,
+                                      nullptr, nullptr, instance, nullptr);
+    Check(editor != nullptr, "Could not create the test control.");
+    SendMessageW(editor, SCI_SETCODEPAGE, SC_CP_UTF8, 0);
+    const auto expect = [&](const char* text, const char* word, std::size_t clickOffset = 0) {
+        SendMessageW(editor, SCI_SETTEXT, 0, reinterpret_cast<LPARAM>(text));
+        const std::string_view document(text);
+        const std::string_view selection(word);
+        const auto expected = document.find(selection);
+        Check(expected != std::string_view::npos, "Missing selection fixture.");
+        const auto click = expected + clickOffset;
+        const auto after = SendMessageW(editor, SCI_POSITIONAFTER, click, 0);
+        const auto start = SendMessageW(editor, SCI_WORDSTARTPOSITION, after, 0);
+        const auto end = SendMessageW(editor, SCI_WORDENDPOSITION, click, 0);
+        Check(start == static_cast<LRESULT>(expected) && end == static_cast<LRESULT>(expected + selection.size()),
+              text);
+    };
+    expect("一种新的idea", "idea", 1);
+    expect("一种新的idea", "一种新的", 3);
+    expect("变量foo_bar42末尾", "foo_bar42", 3);
+    expect("Café词语", "Café", 3);
+    expect("Cafe\u0301词语", "Cafe\u0301", 4);
+    expect("𠮷野󠄀idea", "𠮷野󠄀", 7);
+    expect("𠮷野󠄀idea", "idea");
+    expect("ＡＢＣかな한국", "ＡＢＣ", 3);
+    expect("ＡＢＣかな한국", "かな한국", 3);
+    expect("hello, world", ",");
+    expect("hello, world", " ");
+
+    SendMessageW(editor, SCI_SETTEXT, 0, reinterpret_cast<LPARAM>("一种新的idea"));
+    const auto x = SendMessageW(editor, SCI_POINTXFROMPOSITION, 0, 13) + 1;
+    const auto y = SendMessageW(editor, SCI_POINTYFROMPOSITION, 0, 13) + 2;
+    const auto point = MAKELPARAM(x, y);
+    for (int click = 0; click < 2; ++click) {
+        SendMessageW(editor, WM_LBUTTONDOWN, MK_LBUTTON, point);
+        SendMessageW(editor, WM_LBUTTONUP, 0, point);
+    }
+    Check(SendMessageW(editor, SCI_GETSELECTIONSTART, 0, 0) == 12 &&
+          SendMessageW(editor, SCI_GETSELECTIONEND, 0, 0) == 16, "Double-click must select only idea.");
+    DestroyWindow(editor);
+    Scintilla_ReleaseResources();
+}
+
 void RoundTrip(const char* name, std::string text, Encoding encoding,
                std::size_t longestLine, int eolMode, bool writeBom = true) {
     const auto path = std::filesystem::path(name);
@@ -448,6 +494,10 @@ int main(int argc, char** argv) {
         }
         if (argc > 1 && std::string_view(argv[1]) == "--large-viewport") {
             TestLargeViewport();
+            return 0;
+        }
+        if (argc > 1 && std::string_view(argv[1]) == "--word-selection") {
+            TestMixedScriptWordSelection();
             return 0;
         }
         constexpr std::size_t block = 256 * 1024;

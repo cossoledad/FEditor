@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(FEditor VERSION 0.9.5 LANGUAGES C CXX RC)
+project(FEditor VERSION 0.9.6 LANGUAGES C CXX RC)
 
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "Windows" OR NOT MSVC OR
    NOT CMAKE_CXX_COMPILER_ARCHITECTURE_ID STREQUAL "x64")
@@ -43,13 +43,13 @@ FetchContent_MakeAvailable(scintilla lexilla pcre2)
 add_subdirectory("${pcre2_SOURCE_DIR}" "${pcre2_BINARY_DIR}" EXCLUDE_FROM_ALL)
 
 file(GLOB scintilla_core CONFIGURE_DEPENDS "${scintilla_SOURCE_DIR}/src/*.cxx")
-list(REMOVE_ITEM scintilla_core "${scintilla_SOURCE_DIR}/src/Editor.cxx")
+list(REMOVE_ITEM scintilla_core "${scintilla_SOURCE_DIR}/src/Editor.cxx" "${scintilla_SOURCE_DIR}/src/Document.cxx")
 set(scintilla_win32 HanjaDic ListBox PlatWin ScintillaWin SurfaceGDI)
 list(TRANSFORM scintilla_win32 PREPEND "${scintilla_SOURCE_DIR}/win32/")
 list(TRANSFORM scintilla_win32 APPEND ".cxx")
 include(cmake/ScintillaIntegration.cmake)
 add_library(scintilla_win STATIC ${scintilla_core} ${scintilla_win32} "${scintilla_d2d}" "${scintilla_editor}"
-    src/editor_fonts.cpp)
+    "${scintilla_document}" src/editor_fonts.cpp)
 target_include_directories(scintilla_win PUBLIC "${scintilla_SOURCE_DIR}/include"
     PRIVATE "${scintilla_SOURCE_DIR}/src" "${scintilla_SOURCE_DIR}/win32" src)
 target_link_libraries(scintilla_win PUBLIC gdi32 imm32 ole32 oleaut32 advapi32)
@@ -98,6 +98,7 @@ if(BUILD_TESTING)
     add_test(NAME workspace_session_recovery COMMAND text_io_test --session-recovery)
     add_test(NAME portable_preferences_and_shell_integration COMMAND text_io_test --portable-preferences)
     add_test(NAME large_text_viewport COMMAND text_io_test --large-viewport)
+    add_test(NAME mixed_script_word_selection COMMAND text_io_test --word-selection)
 
     add_executable(search_editing_test tests/search_editing_test.cpp src/search_pattern.cpp src/multiline_regex.cpp src/search_matches.cpp)
     target_include_directories(search_editing_test PRIVATE src)
