@@ -1,6 +1,7 @@
 #pragma once
 
 #define IDI_EDITOR 101
+#define IDR_PORTABLE_UPDATE 102
 #define IDD_OPEN_HISTORY 4
 #define IDC_HISTORY_FILES 210
 

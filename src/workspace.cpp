@@ -21,6 +21,7 @@
 #include "localization.h"
 #include "owned_window_chrome.h"
 #include "portable.h"
+#include "portable_update.h"
 #include "shell_integration.h"
 
 namespace {
@@ -28,6 +29,7 @@ using Path = std::filesystem::path;
 constexpr wchar_t workspaceClass[] = L"FEditor.Workspace";
 constexpr UINT updateTabButtons = WM_APP + 3;
 constexpr UINT_PTR draftTimer = 1;
+constexpr UINT_PTR updateTimer = 2;
 
 HRESULT CALLBACK AboutLink(HWND dialog, UINT event, WPARAM, LPARAM detail, LONG_PTR folder) {
     if (event != TDN_HYPERLINK_CLICKED)
@@ -127,7 +129,7 @@ HMENU WorkspaceMenu(HMENU& recent) {
     AddPopup(preferences, uiLanguages, Tr(L"Interface &Language"));
     AddPopup(menu, preferences, Tr(L"Se&ttings"));
     const auto help = CreatePopupMenu();
-    AddItems(help, {{aboutApp, Tr(L"&About FEditor…")}});
+    AddItems(help, {{checkForUpdates, Tr(L"Check for &Updates…")}, {aboutApp, Tr(L"&About FEditor…")}});
     AddPopup(menu, help, Tr(L"&Help"));
     return menu;
 }
@@ -275,6 +277,9 @@ private:
     bool draftsDirty_ = false;
     int zoomWheel_ = 0;
     bool shuttingDown_ = false;
+    enum class UpdateState { idle, checking, downloading };
+    UpdateState updateState_ = UpdateState::idle;
+    PortableUpdate update_;
 
     bool Create();
     HWND AddTab(unsigned preferredNumber = 0);
@@ -292,6 +297,8 @@ private:
     void Drop(HDROP drop);
     void ShowTabMenu();
     void Close();
+    void CheckForUpdates();
+    void PollUpdate();
     void PersistSettings();
     void SetZoom(int percent);
     void ChooseEditorFont(bool chinese);
@@ -554,6 +561,10 @@ void Workspace::UpdateMenu() {
     check(toggleEol, settings_.showEol);
     check(toggleWhitespace, settings_.showWhitespace);
     check(shellRegister, ExplorerMenuInstalled());
+    const auto updateLabel = updateState_ == UpdateState::checking ? L"Checking for updates…" :
+        updateState_ == UpdateState::downloading ? L"Downloading update…" : L"Check for &Updates…";
+    ModifyMenuW(menu, checkForUpdates, MF_BYCOMMAND | MF_STRING |
+                (updateState_ == UpdateState::idle ? MF_ENABLED : MF_GRAYED), checkForUpdates, Tr(updateLabel));
     CheckMenuRadioItem(menu, uiSystem, uiChinese, uiSystem + static_cast<UINT>(settings_.uiLanguage), MF_BYCOMMAND);
     const auto current = std::ranges::find(tabs_, active_);
     EnableMenuItem(menu, moveTabLeft, MF_BYCOMMAND | (current != tabs_.begin() ? MF_ENABLED : MF_GRAYED));
@@ -598,6 +609,7 @@ void Workspace::CommandReceived(WORD command) {
     case chooseEditorFont: ChooseEditorFont(false); return;
     case chooseChineseFont: ChooseEditorFont(true); return;
     case openHistory: ShowOpenHistory(); return;
+    case checkForUpdates: CheckForUpdates(); return;
     case uiSystem:
     case uiEnglish:
     case uiChinese: SetLanguagePreference(static_cast<UiLanguage>(command - uiSystem)); return;
@@ -858,6 +870,61 @@ void Workspace::ShowOpenHistory() {
                                           OpenHistoryProc, reinterpret_cast<LPARAM>(&paths));
     if (selected > 0 && static_cast<std::size_t>(selected) <= paths.size())
         Open(paths[selected - 1]);
+}
+
+void Workspace::CheckForUpdates() {
+    if (updateState_ != UpdateState::idle)
+        return;
+    if (!SetTimer(window, updateTimer, 200, nullptr) || !update_.Check()) {
+        KillTimer(window, updateTimer);
+        update_.Reset();
+        MessageBoxW(window, Tr(L"Could not check for updates."), L"FEditor", MB_OK | MB_ICONERROR);
+        return;
+    }
+    updateState_ = UpdateState::checking;
+    UpdateMenu();
+}
+
+void Workspace::PollUpdate() {
+    const auto result = update_.Poll();
+    if (!result)
+        return;
+
+    const auto completed = std::exchange(updateState_, UpdateState::idle);
+    UpdateMenu();
+    if (*result != 0) {
+        const auto error = completed == UpdateState::checking ? L"Could not check for updates." :
+            L"Could not download or verify the update.";
+        MessageBoxW(window, Tr(error), L"FEditor", MB_OK | MB_ICONERROR);
+    } else if (completed == UpdateState::checking) {
+        const auto tag = update_.Tag();
+        if (tag.empty()) {
+            MessageBoxW(window, Tr(L"FEditor is up to date."), L"FEditor", MB_OK | MB_ICONINFORMATION);
+        } else {
+            const auto question = TrFormat(L"Install {}? FEditor will restart and restore your workspace.", tag);
+            if (MessageBoxW(window, question.c_str(), L"FEditor",
+                            MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES) {
+                if (update_.Download()) {
+                    updateState_ = UpdateState::downloading;
+                    UpdateMenu();
+                    return;
+                }
+                MessageBoxW(window, Tr(L"Could not download or verify the update."), L"FEditor", MB_OK | MB_ICONERROR);
+            }
+        }
+    } else if (!WriteDrafts(true)) {
+        MessageBoxW(window, Tr(L"Could not keep the workspace. Save your documents before updating."),
+                    L"FEditor", MB_OK | MB_ICONWARNING);
+    } else if (update_.Install(Tr(L"Could not install the update."))) {
+        SaveSession(active_);
+        shuttingDown_ = true;
+        DestroyWindow(window);
+        return;
+    } else {
+        MessageBoxW(window, Tr(L"Could not install the update."), L"FEditor", MB_OK | MB_ICONERROR);
+    }
+    KillTimer(window, updateTimer);
+    update_.Reset();
 }
 
 void Workspace::Close() {
@@ -1150,6 +1217,8 @@ LRESULT Workspace::Dispatch(UINT message, WPARAM wParam, LPARAM lParam) {
     case WM_TIMER:
         if (wParam == draftTimer && draftsDirty_)
             WriteDrafts();
+        if (wParam == updateTimer)
+            PollUpdate();
         return 0;
     case WM_ENDSESSION:
         if (wParam) {

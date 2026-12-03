@@ -15,7 +15,7 @@ enum Command : WORD {
     toggleWrap, toggleLineNumbers, toggleEol, toggleWhitespace, openHex,
     showReplace, replaceOne, replaceAll, replacementInput, closeTabButton,
     wholeWord, searchPatternMode, inSelection, hexQuery, restoreSession, searchEscapes,
-    printDocument, aboutApp, chooseEditorFont, shellRegister, shellUnregister,
+    printDocument, aboutApp, checkForUpdates, chooseEditorFont, shellRegister, shellUnregister,
     uiSystem, uiEnglish, uiChinese, showSearchHistory, toggleReplacePane,
     openHistory, openFolder, copyPath, fileInformation, chooseChineseFont,
     toggleFloatingSearch, searchResults,
