@@ -931,7 +931,7 @@ void Workspace::Close() {
     const auto selected = active_;
     constexpr int stash = 100, closeNormally = 101;
     int choice = closeNormally;
-    if (tabs_.size() > 1 || (active_ && !EditorTabIsEmpty(active_))) {
+    if (std::ranges::any_of(tabs_, EditorTabHasEdits)) {
         const TASKDIALOG_BUTTON buttons[]{{stash, Tr(L"Keep Workspace")}, {closeNormally, Tr(L"Close Normally")}};
         TASKDIALOGCONFIG dialog{sizeof(dialog)};
         dialog.hwndParent = window;

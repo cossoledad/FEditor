@@ -60,5 +60,6 @@ void ActivateEditorTab(HWND tab);
 void UpdateEditorHistoryMenu(HWND tab);
 void RelocalizeEditorTab(HWND tab);
 bool EditorTabIsEmpty(HWND tab);
+bool EditorTabHasEdits(HWND tab);
 bool ConfirmEditorTabClose(HWND tab);
 bool NavigateEditorTab(HWND tab, const MSG& message);

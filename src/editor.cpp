@@ -222,6 +222,7 @@ public:
     void ApplySettings(const EditorSettings& settings);
     void Activate();
     bool IsEmpty() const;
+    bool HasEdits() const { return Dirty() || Doc(SCI_CANUNDO) || Doc(SCI_CANREDO); }
     unsigned UntitledNumber() const { return untitledNumber_; }
     void SetUntitledNumber(unsigned number) { untitledNumber_ = number; UpdateTitle(); }
     bool ConfirmClose();
@@ -3822,6 +3823,11 @@ void RelocalizeEditorTab(HWND tab) {
 bool EditorTabIsEmpty(HWND tab) {
     const auto editor = TabController(tab);
     return editor && editor->IsEmpty();
+}
+
+bool EditorTabHasEdits(HWND tab) {
+    const auto editor = TabController(tab);
+    return editor && editor->HasEdits();
 }
 
 bool ConfirmEditorTabClose(HWND tab) {
