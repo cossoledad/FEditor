@@ -222,7 +222,7 @@ public:
     void ApplySettings(const EditorSettings& settings);
     void Activate();
     bool IsEmpty() const;
-    bool HasEdits() const { return Dirty() || Doc(SCI_CANUNDO) || Doc(SCI_CANREDO); }
+    bool Dirty() const { return recovered_ || Doc(SCI_GETMODIFY) != 0; }
     unsigned UntitledNumber() const { return untitledNumber_; }
     void SetUntitledNumber(unsigned number) { untitledNumber_ = number; UpdateTitle(); }
     bool ConfirmClose();
@@ -340,7 +340,6 @@ private:
     LRESULT Doc(UINT message, WPARAM wParam = 0, LPARAM lParam = 0) const {
         return SendMessageW(storage_ ? storage_ : editor_, message, wParam, lParam);
     }
-    bool Dirty() const { return recovered_ || Doc(SCI_GETMODIFY) != 0; }
     bool CreateControls();
     void UpdateDpi();
     void Layout();
@@ -3825,9 +3824,9 @@ bool EditorTabIsEmpty(HWND tab) {
     return editor && editor->IsEmpty();
 }
 
-bool EditorTabHasEdits(HWND tab) {
+bool EditorTabHasUnsavedChanges(HWND tab) {
     const auto editor = TabController(tab);
-    return editor && editor->HasEdits();
+    return editor && editor->Dirty();
 }
 
 bool ConfirmEditorTabClose(HWND tab) {
