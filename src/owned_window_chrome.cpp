@@ -5,10 +5,9 @@
 #include <algorithm>
 
 namespace {
-thread_local HWND workspaceWindow = nullptr;
 constexpr wchar_t centeredDialog[] = L"FEditor.CenteredDialog";
 
-bool CenterModal(HWND popup, HWND owner, POINT& position) {
+bool CenterModal(HWND popup, HWND owner, HWND workspaceWindow, POINT& position) {
     wchar_t windowClass[16]{};
     if (IsWindowEnabled(owner) || !GetClassNameW(popup, windowClass, std::size(windowClass)) ||
         lstrcmpW(windowClass, L"#32770") != 0 || GetPropW(popup, centeredDialog))
@@ -30,8 +29,7 @@ bool CenterModal(HWND popup, HWND owner, POINT& position) {
 }
 }
 
-OwnedWindowChrome::OwnedWindowChrome(HWND workspace) {
-    workspaceWindow = workspace;
+OwnedWindowChrome::OwnedWindowChrome() {
     hook_ = SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, nullptr, OnWindowShown,
                             GetCurrentProcessId(), 0, WINEVENT_OUTOFCONTEXT);
 }
@@ -39,7 +37,6 @@ OwnedWindowChrome::OwnedWindowChrome(HWND workspace) {
 OwnedWindowChrome::~OwnedWindowChrome() {
     if (hook_)
         UnhookWinEvent(hook_);
-    workspaceWindow = nullptr;
 }
 
 void CALLBACK OwnedWindowChrome::OnWindowShown(HWINEVENTHOOK, DWORD, HWND window, LONG object, LONG child,
@@ -48,12 +45,16 @@ void CALLBACK OwnedWindowChrome::OnWindowShown(HWINEVENTHOOK, DWORD, HWND window
         return;
     const auto style = GetWindowLongPtrW(window, GWL_STYLE);
     const auto owner = GetWindow(window, GW_OWNER);
-    if ((style & (WS_CAPTION | WS_CHILD)) != WS_CAPTION ||
-        !owner || GetAncestor(window, GA_ROOTOWNER) != workspaceWindow)
+    if ((style & (WS_CAPTION | WS_CHILD)) != WS_CAPTION || !owner)
+        return;
+    const auto workspace = GetAncestor(window, GA_ROOTOWNER);
+    wchar_t windowClass[32]{};
+    if (!GetClassNameW(workspace, windowClass, std::size(windowClass)) ||
+        lstrcmpW(windowClass, L"FEditor.Workspace") != 0)
         return;
 
     POINT position{};
-    const bool move = CenterModal(window, owner, position);
+    const bool move = CenterModal(window, owner, workspace, position);
     const auto extended = GetWindowLongPtrW(window, GWL_EXSTYLE);
     const bool frame = !(extended & WS_EX_TOOLWINDOW);
     if (frame)

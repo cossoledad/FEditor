@@ -36,6 +36,11 @@ void MatchListWindow::Close() {
         ShowWindow(dialog_, SW_HIDE);
 }
 
+void MatchListWindow::SetOwner(HWND owner) {
+    if (dialog_)
+        SetWindowLongPtrW(dialog_, GWLP_HWNDPARENT, reinterpret_cast<LONG_PTR>(owner));
+}
+
 void MatchListWindow::SetTabVisible(bool visible) {
     if (dialog_ && open_) {
         ShowWindow(dialog_, visible ? SW_SHOWNOACTIVATE : SW_HIDE);

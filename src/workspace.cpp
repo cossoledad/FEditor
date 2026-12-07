@@ -5,11 +5,13 @@
 #include <commdlg.h>
 #include <shellapi.h>
 #include <uxtheme.h>
+#include <windowsx.h>
 
 #include <algorithm>
 #include <array>
 #include <cwchar>
 #include <iterator>
+#include <memory>
 #include <span>
 #include <unordered_map>
 #include <utility>
@@ -30,6 +32,7 @@ constexpr wchar_t workspaceClass[] = L"FEditor.Workspace";
 constexpr UINT updateTabButtons = WM_APP + 3;
 constexpr UINT_PTR draftTimer = 1;
 constexpr UINT_PTR updateTimer = 2;
+constexpr UINT_PTR tabDragTimer = 3;
 
 HRESULT CALLBACK AboutLink(HWND dialog, UINT event, WPARAM, LPARAM detail, LONG_PTR folder) {
     if (event != TDN_HYPERLINK_CLICKED)
@@ -161,18 +164,6 @@ std::vector<Path> ChooseFiles(HWND owner) {
     return files;
 }
 
-LRESULT CALLBACK TabBarProc(HWND tabs, UINT message, WPARAM wParam, LPARAM lParam,
-                            UINT_PTR id, DWORD_PTR) {
-    if ((message == WM_COMMAND && LOWORD(wParam) == closeTabButton) || message == WM_DRAWITEM)
-        return SendMessageW(GetParent(tabs), message, wParam, lParam);
-    if (message == WM_NCDESTROY)
-        RemoveWindowSubclass(tabs, TabBarProc, id);
-    const auto result = DefSubclassProc(tabs, message, wParam, lParam);
-    if (message == WM_HSCROLL)
-        PostMessageW(GetParent(tabs), updateTabButtons, 0, 0);
-    return result;
-}
-
 LRESULT CALLBACK TabButtonProc(HWND button, UINT message, WPARAM wParam, LPARAM lParam,
                                UINT_PTR id, DWORD_PTR) {
     if (message == WM_MOUSEMOVE) {
@@ -250,18 +241,29 @@ void DrawTabButton(const DRAWITEMSTRUCT& item) {
     }
 }
 
+class Workspace;
+std::vector<Workspace*> workspaces;
+
 class Workspace {
 public:
-    Workspace() { SetUiLanguage(settings_.uiLanguage); SetChineseEditorFace(settings_.chineseFontFace); }
+    explicit Workspace(const Workspace* source) : createInitialTab_(!source),
+        settings_(source ? source->settings_ : ReadEditorSettings(dataDirectory_)) {
+        SetUiLanguage(settings_.uiLanguage);
+        SetChineseEditorFace(settings_.chineseFontFace);
+    }
     HINSTANCE instance = nullptr;
     HWND window = nullptr;
     HWND Active() const { return active_; }
+    static Workspace* FromWindow(HWND window);
+    static Workspace* New(HINSTANCE instance, POINT position, SIZE size, const Workspace* source = nullptr);
+    bool CancelTabDrag();
     LRESULT Dispatch(UINT message, WPARAM wParam, LPARAM lParam);
     HWND Open(const Path& path, OpenOptions options = {});
     HMENU BuildMenu() { return WorkspaceMenu(recentMenu_); }
     void RecoverDrafts();
 
 private:
+    bool createInitialTab_ = true;
     HWND tabBar_ = nullptr;
     HWND addButton_ = nullptr;
     HFONT font_ = nullptr;
@@ -269,7 +271,7 @@ private:
     std::vector<HWND> tabs_;
     std::unordered_map<HWND, HWND> closeButtons_;
     Path dataDirectory_ = PortableDataDirectory();
-    EditorSettings settings_ = ReadEditorSettings(dataDirectory_);
+    EditorSettings settings_;
     SessionStore session_{dataDirectory_.empty() ? Path{} : dataDirectory_ / L"Session"};
     std::vector<Path> recent_ = session_.ReadRecent();
     std::vector<SearchHistoryEntry> searchHistory_ = session_.ReadSearchHistory();
@@ -280,20 +282,43 @@ private:
     enum class UpdateState { idle, checking, downloading };
     UpdateState updateState_ = UpdateState::idle;
     PortableUpdate update_;
+    struct TabDrag {
+        HWND tab = nullptr;
+        HWND ghost = nullptr;
+        POINT down{};
+        SIZE ghostSize{};
+        LONG grip = 0;
+        bool started = false;
+        bool smooth = false;
+        int marker = -1;
+        ULONGLONG lastScroll = 0;
+    } drag_;
 
+    static LRESULT CALLBACK TabBarProc(HWND tabs, UINT message, WPARAM wParam, LPARAM lParam,
+                                       UINT_PTR id, DWORD_PTR data);
     bool Create();
     HWND AddTab(unsigned preferredNumber = 0);
+    bool InsertTab(HWND tab);
     unsigned UntitledNumber(unsigned preferred, HWND excluded = nullptr) const;
-    void RemoveTab(HWND tab);
+    void RemoveTab(HWND tab, bool replaceLast = true);
     void Activate(HWND tab);
     void Layout();
     void LayoutTabButtons();
     void UpdateDpi();
-    void UpdateTab(HWND tab);
+    void UpdateTab(HWND tab, bool layoutButtons = true);
     void UpdateMenu();
     void CommandReceived(WORD command);
     void CycleTab(bool backwards);
     void MoveTab(bool left);
+    void ReorderTab(HWND tab, std::size_t slot);
+    void SplitTab(HWND tab, POINT drop);
+    bool TrackTabPress(POINT point);
+    void TrackTabDrag(POINT screen, bool timer);
+    void DropTab(POINT screen);
+    void PaintTabMarker();
+    void MoveTabMarker(int x);
+    RECT TabArea(HWND* overflow = nullptr) const;
+    std::pair<std::size_t, int> TabDropSlot(LONG x) const;
     void Drop(HDROP drop);
     void ShowTabMenu();
     void Close();
@@ -304,6 +329,7 @@ private:
     void ChooseEditorFont(bool chinese);
     void ShowOpenHistory();
     void SetLanguagePreference(UiLanguage language);
+    void Relocalize();
     void RememberSearch(const SearchHistoryEntry& entry);
     bool PickSearch(HWND button, SearchHistoryEntry& entry);
     HWND FindOpenTab(const DocumentPath& file) const;
@@ -319,13 +345,13 @@ bool Workspace::Create() {
                             WS_CLIPSIBLINGS | TCS_HOTTRACK,
                             0, 0, 0, 0, window, nullptr, instance, nullptr);
     addButton_ = CreateTabButton(window, instance, newFile, Tr(L"New Tab (+)"));
-    if (!tabBar_ || !addButton_ || !SetWindowSubclass(tabBar_, TabBarProc, 1, 0))
+    if (!tabBar_ || !addButton_ || !SetWindowSubclass(tabBar_, TabBarProc, 1, reinterpret_cast<DWORD_PTR>(this)))
         return false;
     DragAcceptFiles(window, TRUE);
     FillRecentMenu();
     SetTimer(window, draftTimer, 1000, nullptr);
     UpdateDpi();
-    return AddTab() != nullptr;
+    return !createInitialTab_ || AddTab() != nullptr;
 }
 
 unsigned Workspace::UntitledNumber(unsigned preferred, HWND excluded) const {
@@ -347,25 +373,30 @@ HWND Workspace::AddTab(unsigned preferredNumber) {
     const auto tab = CreateEditorTab(window, instance, settings_, number);
     if (!tab)
         return nullptr;
-    const auto close = CreateTabButton(tabBar_, instance, closeTabButton, Tr(L"Close Tab"));
-    if (!close) {
+    if (!InsertTab(tab)) {
         DestroyWindow(tab);
         return nullptr;
     }
+    Activate(tab);
+    return tab;
+}
+
+bool Workspace::InsertTab(HWND tab) {
+    const auto close = CreateTabButton(tabBar_, instance, closeTabButton, Tr(L"Close Tab"));
+    if (!close)
+        return false;
     TCITEMW item{};
+    wchar_t caption[] = L"";
     item.mask = TCIF_TEXT;
-    auto untitled = TrFormat(L"Untitled {}", number);
-    item.pszText = untitled.data();
+    item.pszText = caption;
     if (TabCtrl_InsertItem(tabBar_, static_cast<int>(tabs_.size()), &item) < 0) {
         DestroyWindow(close);
-        DestroyWindow(tab);
-        return nullptr;
+        return false;
     }
     tabs_.push_back(tab);
     draftsDirty_ = true;
     closeButtons_.emplace(tab, close);
-    Activate(tab);
-    return tab;
+    return true;
 }
 
 HWND Workspace::FindOpenTab(const DocumentPath& file) const {
@@ -377,11 +408,19 @@ HWND Workspace::Open(const Path& path, OpenOptions options) {
     const auto file = DocumentPath::Inspect(path);
     if (file.path.empty())
         return nullptr;
-    if (const auto existing = FindOpenTab(file)) {
-        Activate(existing);
+    for (const auto workspace : workspaces) {
+        const auto existing = workspace->FindOpenTab(file);
+        if (!existing)
+            continue;
+        if (workspace != this) {
+            if (IsIconic(workspace->window))
+                ShowWindow(workspace->window, SW_RESTORE);
+            SetForegroundWindow(workspace->window);
+        }
+        workspace->Activate(existing);
         if (options.encoding || options.binary)
             OpenInEditorTab(existing, file, options);
-        Remember(EditorTabSession(existing).path);
+        workspace->Remember(EditorTabSession(existing).path);
         return existing;
     }
     auto tab = active_;
@@ -409,10 +448,12 @@ void Workspace::Activate(HWND tab) {
     ActivateEditorTab(tab);
 }
 
-void Workspace::RemoveTab(HWND tab) {
+void Workspace::RemoveTab(HWND tab, bool replaceLast) {
     const auto it = std::ranges::find(tabs_, tab);
     if (it == tabs_.end())
         return;
+    if (drag_.tab == tab)
+        CancelTabDrag();
     const auto index = static_cast<std::size_t>(it - tabs_.begin());
     const bool wasActive = active_ == tab;
     DestroyWindow(closeButtons_.at(tab));
@@ -425,10 +466,10 @@ void Workspace::RemoveTab(HWND tab) {
         return;
     }
     active_ = nullptr;
-    if (tabs_.empty())
-        AddTab();
-    else
+    if (!tabs_.empty())
         Activate(tabs_[std::min(index, tabs_.size() - 1)]);
+    else if (replaceLast)
+        AddTab();
 }
 
 void Workspace::Layout() {
@@ -448,17 +489,28 @@ void Workspace::Layout() {
         MoveWindow(active_, 0, settings_.tabsAtBottom ? 0 : strip, area.right, std::max(0, height - strip), TRUE);
 }
 
-void Workspace::LayoutTabButtons() {
+RECT Workspace::TabArea(HWND* overflow) const {
     RECT area{};
     GetClientRect(tabBar_, &area);
-    const auto stripWidth = area.right;
+    if (overflow)
+        *overflow = nullptr;
     if (const auto scroll = FindWindowExW(tabBar_, nullptr, UPDOWN_CLASSW, nullptr);
         scroll && (GetWindowLongPtrW(scroll, GWL_STYLE) & WS_VISIBLE)) {
         RECT bounds{};
         GetWindowRect(scroll, &bounds);
         MapWindowPoints(HWND_DESKTOP, tabBar_, reinterpret_cast<POINT*>(&bounds), 2);
         area.right = std::min(area.right, bounds.left);
+        if (overflow)
+            *overflow = scroll;
     }
+    return area;
+}
+
+void Workspace::LayoutTabButtons() {
+    const auto area = TabArea();
+    RECT strip{};
+    GetClientRect(tabBar_, &strip);
+    const auto stripWidth = strip.right;
     const auto dpi = GetDpiForWindow(window);
     const int side = MulDiv(18, dpi, 96);
     const int gap = MulDiv(4, dpi, 96);
@@ -506,7 +558,7 @@ void Workspace::UpdateDpi() {
     Layout();
 }
 
-void Workspace::UpdateTab(HWND tab) {
+void Workspace::UpdateTab(HWND tab, bool layoutButtons) {
     const auto it = std::ranges::find(tabs_, tab);
     if (it == tabs_.end())
         return;
@@ -540,7 +592,7 @@ void Workspace::UpdateTab(HWND tab) {
     item.pszText = tabCaption.data();
     TabCtrl_SetItem(tabBar_, static_cast<int>(it - tabs_.begin()), &item);
     SetWindowTextW(closeButtons_.at(tab), (Tr(L"Close ") + caption).c_str());
-    if (IsWindowVisible(tabBar_))
+    if (layoutButtons && IsWindowVisible(tabBar_))
         LayoutTabButtons();
     if (tab == active_)
         SetWindowTextW(window, (caption + L" — FEditor").c_str());
@@ -584,11 +636,272 @@ void Workspace::MoveTab(bool left) {
     const auto current = std::ranges::find(tabs_, active_);
     if (current == tabs_.end() || (left ? current == tabs_.begin() : std::next(current) == tabs_.end()))
         return;
-    const auto neighbor = left ? std::prev(current) : std::next(current);
-    std::iter_swap(current, neighbor);
-    draftsDirty_ = true;
-    UpdateTab(*current);
-    Activate(active_);
+    const auto index = static_cast<std::size_t>(current - tabs_.begin());
+    ReorderTab(active_, left ? index - 1 : index + 2);
+}
+
+void Workspace::ReorderTab(HWND tab, std::size_t slot) {
+    const auto current = std::ranges::find(tabs_, tab);
+    if (current == tabs_.end())
+        return;
+    const auto from = static_cast<std::size_t>(current - tabs_.begin());
+    const auto to = slot > from ? slot - 1 : slot;
+    if (from != to) {
+        const auto first = std::min(from, to);
+        const auto last = std::max(from, to);
+        auto begin = tabs_.begin() + first;
+        std::rotate(begin, from < to ? begin + 1 : tabs_.begin() + from, tabs_.begin() + last + 1);
+        draftsDirty_ = true;
+        for (auto i = first; i <= last; ++i)
+            UpdateTab(tabs_[i], false);
+    }
+    Activate(tab);
+}
+
+LRESULT CALLBACK Workspace::TabBarProc(HWND tabs, UINT message, WPARAM wParam, LPARAM lParam,
+                                      UINT_PTR id, DWORD_PTR data) {
+    auto& app = *reinterpret_cast<Workspace*>(data);
+    POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+    switch (message) {
+    case WM_LBUTTONDOWN:
+        if (app.TrackTabPress(point))
+            return 0;
+        break;
+    case WM_MOUSEMOVE:
+    case WM_LBUTTONUP:
+        if (app.drag_.tab) {
+            ClientToScreen(tabs, &point);
+            if (message == WM_MOUSEMOVE)
+                app.TrackTabDrag(point, false);
+            else
+                app.DropTab(point);
+            return 0;
+        }
+        break;
+    case WM_CANCELMODE:
+    case WM_CAPTURECHANGED:
+        app.CancelTabDrag();
+        break;
+    case WM_COMMAND:
+        if (LOWORD(wParam) == closeTabButton)
+            return SendMessageW(app.window, message, wParam, lParam);
+        break;
+    case WM_DRAWITEM:
+        return SendMessageW(app.window, message, wParam, lParam);
+    case WM_NCDESTROY:
+        app.CancelTabDrag();
+        RemoveWindowSubclass(tabs, TabBarProc, id);
+        break;
+    }
+    const auto result = DefSubclassProc(tabs, message, wParam, lParam);
+    if (message == WM_HSCROLL)
+        PostMessageW(app.window, updateTabButtons, 0, 0);
+    if (message == WM_PAINT && app.drag_.marker >= 0)
+        app.PaintTabMarker();
+    return result;
+}
+
+bool Workspace::TrackTabPress(POINT point) {
+    TCHITTESTINFO hit{point};
+    const auto index = TabCtrl_HitTest(tabBar_, &hit);
+    RECT item{};
+    if (index < 0 || static_cast<std::size_t>(index) >= tabs_.size() ||
+        !TabCtrl_GetItemRect(tabBar_, index, &item))
+        return false;
+
+    drag_.tab = tabs_[index];
+    drag_.grip = point.x - item.left;
+    drag_.ghostSize = {item.right - item.left, item.bottom - item.top};
+    ClientToScreen(tabBar_, &point);
+    drag_.down = point;
+    SetCapture(tabBar_);
+    if (GetCapture() != tabBar_) {
+        drag_ = {};
+        return false;
+    }
+    return true;
+}
+
+bool Workspace::CancelTabDrag() {
+    if (!drag_.tab)
+        return false;
+    const auto old = std::exchange(drag_, {});
+    KillTimer(window, tabDragTimer);
+    if (old.marker >= 0)
+        InvalidateRect(tabBar_, nullptr, FALSE);
+    if (old.ghost)
+        DestroyWindow(old.ghost);
+    if (GetCapture() == tabBar_)
+        ReleaseCapture();
+    return true;
+}
+
+std::pair<std::size_t, int> Workspace::TabDropSlot(LONG x) const {
+    const auto area = TabArea();
+    const auto clip = [&](LONG edge) { return std::clamp(edge, 0L, std::max(0L, area.right - 2)); };
+    std::size_t slot = tabs_.size();
+    int marker = 0;
+    for (std::size_t i = 0; i < tabs_.size(); ++i) {
+        RECT item{};
+        if (!TabCtrl_GetItemRect(tabBar_, static_cast<int>(i), &item) || item.right <= area.left)
+            continue;
+        if (item.left >= area.right)
+            break;
+        if (x < item.left + (item.right - item.left) / 2)
+            return {i, clip(item.left)};
+        slot = i + 1;
+        marker = clip(item.right);
+    }
+    return {slot, marker};
+}
+
+void Workspace::MoveTabMarker(int x) {
+    if (drag_.marker == x)
+        return;
+    auto area = TabArea();
+    const int padding = MulDiv(4, GetDpiForWindow(window), 96);
+    for (const auto marker : {drag_.marker, x}) {
+        if (marker < 0)
+            continue;
+        const RECT dirty{std::max(0, marker - padding), area.top, marker + padding, area.bottom};
+        InvalidateRect(tabBar_, &dirty, FALSE);
+    }
+    drag_.marker = x;
+}
+
+void Workspace::PaintTabMarker() {
+    const auto dc = GetDC(tabBar_);
+    if (!dc)
+        return;
+    const auto area = TabArea();
+    const int line = std::max(2, MulDiv(2, GetDpiForWindow(window), 96));
+    const auto x = std::clamp<LONG>(drag_.marker, 0, std::max(0L, area.right - line));
+    const RECT rect{x, area.top + line, x + line, area.bottom - line};
+    FillRect(dc, &rect, GetSysColorBrush(COLOR_HIGHLIGHT));
+    ReleaseDC(tabBar_, dc);
+}
+
+void Workspace::TrackTabDrag(POINT screen, bool timer) {
+    const auto dpi = GetDpiForWindow(window);
+    if (!drag_.started) {
+        if (std::abs(screen.x - drag_.down.x) < GetSystemMetricsForDpi(SM_CXDRAG, dpi) &&
+            std::abs(screen.y - drag_.down.y) < GetSystemMetricsForDpi(SM_CYDRAG, dpi))
+            return;
+        drag_.started = true;
+        BOOL animations = TRUE;
+        SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &animations, 0);
+        drag_.smooth = animations != FALSE;
+        std::wstring caption(static_cast<std::size_t>(GetWindowTextLengthW(drag_.tab)) + 1, L'\0');
+        GetWindowTextW(drag_.tab, caption.data(), static_cast<int>(caption.size()));
+        drag_.ghost = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                                     L"STATIC", caption.c_str(),
+                                     WS_POPUP | WS_BORDER | SS_CENTER | SS_CENTERIMAGE | SS_ENDELLIPSIS | SS_NOPREFIX,
+                                     0, 0, 0, 0, window, nullptr, instance, nullptr);
+        if (drag_.ghost) {
+            SendMessageW(drag_.ghost, WM_SETFONT, reinterpret_cast<WPARAM>(font_), FALSE);
+            SetLayeredWindowAttributes(drag_.ghost, 0, 215, LWA_ALPHA);
+        }
+        if (!SetTimer(window, tabDragTimer, 16, nullptr))
+            drag_.smooth = false;
+    }
+    if (!timer && drag_.ghost)
+        SetWindowPos(drag_.ghost, HWND_TOPMOST, screen.x - drag_.grip,
+                     screen.y + MulDiv(12, dpi, 96), drag_.ghostSize.cx, drag_.ghostSize.cy,
+                     SWP_NOACTIVATE | SWP_SHOWWINDOW);
+
+    RECT bounds{};
+    GetWindowRect(window, &bounds);
+    if (!PtInRect(&bounds, screen)) {
+        MoveTabMarker(-1);
+        return;
+    }
+
+    auto point = screen;
+    ScreenToClient(tabBar_, &point);
+    HWND overflow = nullptr;
+    const auto area = TabArea(&overflow);
+    const auto margin = MulDiv(18, dpi, 96);
+    const auto now = GetTickCount64();
+    if (timer && overflow && point.y >= area.top && point.y < area.bottom && now - drag_.lastScroll >= 130) {
+        const int step = point.x < margin ? -1 : point.x >= area.right - margin ? 1 : 0;
+        if (step) {
+            int low = 0, high = 0;
+            SendMessageW(overflow, UDM_GETRANGE32, reinterpret_cast<WPARAM>(&low), reinterpret_cast<LPARAM>(&high));
+            const auto position = static_cast<int>(SendMessageW(overflow, UDM_GETPOS32, 0, 0));
+            const auto next = std::clamp(position + step, low, high);
+            if (position != next) {
+                SendMessageW(overflow, UDM_SETPOS32, 0, next);
+                SendMessageW(tabBar_, WM_HSCROLL, MAKEWPARAM(SB_THUMBPOSITION, next), reinterpret_cast<LPARAM>(overflow));
+                drag_.lastScroll = now;
+            }
+        }
+    }
+    const auto targetMarker = TabDropSlot(point.x).second;
+    if (drag_.marker < 0 || !drag_.smooth) {
+        MoveTabMarker(targetMarker);
+    } else if (timer) {
+        const auto delta = targetMarker - drag_.marker;
+        MoveTabMarker(drag_.marker + (std::abs(delta) < 4 ? delta : delta / 4));
+    }
+}
+
+void Workspace::DropTab(POINT screen) {
+    const auto tab = drag_.tab;
+    const bool started = drag_.started;
+    CancelTabDrag();
+    if (!started) {
+        Activate(tab);
+        return;
+    }
+    RECT bounds{};
+    GetWindowRect(window, &bounds);
+    if (!PtInRect(&bounds, screen)) {
+        SplitTab(tab, screen);
+        return;
+    }
+    ScreenToClient(tabBar_, &screen);
+    ReorderTab(tab, TabDropSlot(screen.x).first);
+}
+
+void Workspace::SplitTab(HWND tab, POINT drop) {
+    RECT source{};
+    GetWindowRect(window, &source);
+    MONITORINFO monitor{sizeof(monitor)};
+    if (!GetMonitorInfoW(MonitorFromPoint(drop, MONITOR_DEFAULTTONEAREST), &monitor))
+        return;
+    const auto& work = monitor.rcWork;
+    const auto width = std::min(source.right - source.left, work.right - work.left);
+    const auto height = std::min(source.bottom - source.top, work.bottom - work.top);
+    const auto dpi = GetDpiForWindow(window);
+    const auto left = std::clamp(drop.x - MulDiv(48, dpi, 96), work.left, work.right - width);
+    const auto top = std::clamp(drop.y - (settings_.tabsAtBottom ? height - MulDiv(20, dpi, 96) :
+                                        MulDiv(44, dpi, 96)), work.top, work.bottom - height);
+    const auto destination = New(instance, {left, top}, {width, height}, this);
+    if (!destination)
+        return;
+    if (!destination->InsertTab(tab)) {
+        DestroyWindow(destination->window);
+        return;
+    }
+    const bool wasVisible = tab == active_;
+    if (wasVisible)
+        ShowWindow(tab, SW_HIDE);
+    if (!SetParent(tab, destination->window)) {
+        destination->RemoveTab(tab, false);
+        DestroyWindow(destination->window);
+        if (wasVisible)
+            ShowWindow(tab, SW_SHOW);
+        return;
+    }
+    EditorTabWorkspaceChanged(tab);
+    RemoveTab(tab, false);
+    // Journal the new owner before removing the moved document from the source journal.
+    if (destination->WriteDrafts())
+        WriteDrafts();
+    ShowWindow(destination->window, SW_SHOWNORMAL);
+    destination->Activate(tab);
+    if (tabs_.empty())
+        PostMessageW(window, WM_CLOSE, 0, 0);
 }
 
 void Workspace::CommandReceived(WORD command) {
@@ -662,10 +975,6 @@ void Workspace::CommandReceived(WORD command) {
     }
     if (preferences) {
         PersistSettings();
-        for (const auto tab : tabs_)
-            ApplyEditorTabSettings(tab, settings_);
-        UpdateMenu();
-        Layout();
     } else if (command == openFile || command == openHex ||
                (command >= firstOpenEncoding && command < firstOpenEncoding + std::size(openEncodings))) {
         OpenOptions options;
@@ -680,6 +989,19 @@ void Workspace::CommandReceived(WORD command) {
 }
 
 void Workspace::PersistSettings() {
+    for (const auto workspace : workspaces) {
+        const auto relocalize = workspace != this && workspace->settings_.uiLanguage != settings_.uiLanguage;
+        workspace->settings_ = settings_;
+        workspace->CancelTabDrag();
+        for (const auto tab : workspace->tabs_)
+            ApplyEditorTabSettings(tab, settings_);
+        if (relocalize)
+            workspace->Relocalize();
+        else {
+            workspace->UpdateMenu();
+            workspace->Layout();
+        }
+    }
     if (!SaveEditorSettings(dataDirectory_, settings_))
         MessageBoxW(window, Tr(L"Settings need a writable app folder."),
                     L"FEditor", MB_OK | MB_ICONWARNING);
@@ -690,9 +1012,6 @@ void Workspace::SetZoom(int percent) {
     if (settings_.zoomPercent == percent)
         return;
     settings_.zoomPercent = percent;
-    for (const auto tab : tabs_)
-        ApplyEditorTabSettings(tab, settings_);
-    UpdateMenu();
     PersistSettings();
 }
 
@@ -716,8 +1035,6 @@ void Workspace::ChooseEditorFont(bool chinese) {
     else
         settings_.fontSize = (dialog.iPointSize + 5) / 10;
     PersistSettings();
-    for (const auto tab : tabs_)
-        ApplyEditorTabSettings(tab, settings_);
 }
 
 void Workspace::SetLanguagePreference(UiLanguage language) {
@@ -725,6 +1042,11 @@ void Workspace::SetLanguagePreference(UiLanguage language) {
         return;
     settings_.uiLanguage = language;
     SetUiLanguage(language);
+    Relocalize();
+    PersistSettings();
+}
+
+void Workspace::Relocalize() {
     const auto old = GetMenu(window);
     SetMenu(window, BuildMenu());
     DestroyMenu(old);
@@ -738,7 +1060,6 @@ void Workspace::SetLanguagePreference(UiLanguage language) {
         UpdateTab(active_);
     DrawMenuBar(window);
     Layout();
-    PersistSettings();
 }
 
 void Workspace::RememberSearch(const SearchHistoryEntry& entry) {
@@ -873,7 +1194,9 @@ void Workspace::ShowOpenHistory() {
 }
 
 void Workspace::CheckForUpdates() {
-    if (updateState_ != UpdateState::idle)
+    if (std::ranges::any_of(workspaces, [](const Workspace* workspace) {
+        return workspace->updateState_ != UpdateState::idle;
+    }))
         return;
     if (!SetTimer(window, updateTimer, 200, nullptr) || !update_.Check()) {
         KillTimer(window, updateTimer);
@@ -912,11 +1235,16 @@ void Workspace::PollUpdate() {
                 MessageBoxW(window, Tr(L"Could not download or verify the update."), L"FEditor", MB_OK | MB_ICONERROR);
             }
         }
-    } else if (!WriteDrafts(true)) {
+    } else if (!std::ranges::all_of(workspaces, [](Workspace* workspace) { return workspace->WriteDrafts(true); })) {
         MessageBoxW(window, Tr(L"Could not keep the workspace. Save your documents before updating."),
                     L"FEditor", MB_OK | MB_ICONWARNING);
     } else if (update_.Install(Tr(L"Could not install the update."))) {
         SaveSession(active_);
+        while (workspaces.size() > 1) {
+            const auto other = workspaces.back() == this ? workspaces.front() : workspaces.back();
+            other->shuttingDown_ = true;
+            DestroyWindow(other->window);
+        }
         shuttingDown_ = true;
         DestroyWindow(window);
         return;
@@ -928,6 +1256,7 @@ void Workspace::PollUpdate() {
 }
 
 void Workspace::Close() {
+    CancelTabDrag();
     const auto selected = active_;
     constexpr int stash = 100, closeNormally = 101;
     int choice = closeNormally;
@@ -997,18 +1326,24 @@ void Workspace::Remember(const Path& path) {
     if (recent_.size() > recentFileLimit)
         recent_.resize(recentFileLimit);
     session_.WriteRecent(recent_);
-    FillRecentMenu();
+    for (const auto workspace : workspaces) {
+        if (workspace != this)
+            workspace->recent_ = recent_;
+        workspace->FillRecentMenu();
+    }
 }
 
 void Workspace::SaveSession(HWND selected) {
     WorkspaceSession session;
-    for (const auto windowTab : tabs_) {
-        auto tab = EditorTabSession(windowTab);
-        if (tab.path.empty())
-            continue;
-        if (selected == windowTab)
-            session.active = session.tabs.size();
-        session.tabs.push_back(std::move(tab));
+    for (const auto workspace : workspaces) {
+        for (const auto windowTab : workspace->tabs_) {
+            auto tab = EditorTabSession(windowTab);
+            if (tab.path.empty())
+                continue;
+            if (selected == windowTab)
+                session.active = session.tabs.size();
+            session.tabs.push_back(std::move(tab));
+        }
     }
     session_.WriteSession(session);
 }
@@ -1036,8 +1371,11 @@ void Workspace::RestoreSession() {
                 selected = restored;
         }
     }
-    if (selected)
-        Activate(selected);
+    if (selected) {
+        const auto workspace = FromWindow(GetParent(selected));
+        if (workspace && (workspace == this || GetForegroundWindow() == workspace->window))
+            workspace->Activate(selected);
+    }
     if (!opened)
         MessageBoxW(window, Tr(L"No files to restore."), L"FEditor", MB_OK | MB_ICONINFORMATION);
 }
@@ -1129,6 +1467,7 @@ LRESULT Workspace::Dispatch(UINT message, WPARAM wParam, LPARAM lParam) {
     case WM_SETFOCUS: if (active_) ActivateEditorTab(active_); return 0;
     case WM_SIZE: Layout(); return 0;
     case WM_DPICHANGED: {
+        CancelTabDrag();
         const auto& rect = *reinterpret_cast<const RECT*>(lParam);
         SetWindowPos(window, nullptr, rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top,
                      SWP_NOACTIVATE | SWP_NOZORDER);
@@ -1205,8 +1544,9 @@ LRESULT Workspace::Dispatch(UINT message, WPARAM wParam, LPARAM lParam) {
     case editorFileInUse: {
         const auto requestingTab = reinterpret_cast<HWND>(wParam);
         const auto& file = *reinterpret_cast<const DocumentPath*>(lParam);
-        return std::ranges::any_of(tabs_, [&](HWND tab) {
-            return tab != requestingTab && EditorTabMatchesFile(tab, file);
+        return std::ranges::any_of(workspaces, [&](const Workspace* workspace) {
+            const auto tab = workspace->FindOpenTab(file);
+            return tab && tab != requestingTab;
         });
     }
     case WM_CLOSE: Close(); return 0;
@@ -1215,7 +1555,12 @@ LRESULT Workspace::Dispatch(UINT message, WPARAM wParam, LPARAM lParam) {
             WriteDrafts();
         break;
     case WM_TIMER:
-        if (wParam == draftTimer && draftsDirty_)
+        if (wParam == tabDragTimer && drag_.started) {
+            POINT cursor{};
+            if (GetCursorPos(&cursor))
+                TrackTabDrag(cursor, true);
+        }
+        if (wParam == draftTimer && draftsDirty_ && !drag_.started)
             WriteDrafts();
         if (wParam == updateTimer)
             PollUpdate();
@@ -1227,22 +1572,50 @@ LRESULT Workspace::Dispatch(UINT message, WPARAM wParam, LPARAM lParam) {
         }
         return 0;
     case WM_DESTROY:
+        shuttingDown_ = true;
+        CancelTabDrag();
         if (font_)
             DeleteObject(font_);
-        PostQuitMessage(0);
         return 0;
     }
     return DefWindowProcW(window, message, wParam, lParam);
 }
 
 LRESULT CALLBACK WorkspaceProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
-    auto app = reinterpret_cast<Workspace*>(GetWindowLongPtrW(window, GWLP_USERDATA));
+    auto app = Workspace::FromWindow(window);
     if (message == WM_NCCREATE) {
         app = static_cast<Workspace*>(reinterpret_cast<const CREATESTRUCTW*>(lParam)->lpCreateParams);
         app->window = window;
         SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(app));
     }
-    return app ? app->Dispatch(message, wParam, lParam) : DefWindowProcW(window, message, wParam, lParam);
+    const auto result = app ? app->Dispatch(message, wParam, lParam) : DefWindowProcW(window, message, wParam, lParam);
+    if (message == WM_NCDESTROY && app) {
+        SetWindowLongPtrW(window, GWLP_USERDATA, 0);
+        if (std::erase(workspaces, app)) {
+            delete app;
+            if (workspaces.empty())
+                PostQuitMessage(0);
+        }
+    }
+    return result;
+}
+
+Workspace* Workspace::FromWindow(HWND window) {
+    return reinterpret_cast<Workspace*>(GetWindowLongPtrW(window, GWLP_USERDATA));
+}
+
+Workspace* Workspace::New(HINSTANCE instance, POINT position, SIZE size, const Workspace* source) {
+    auto app = std::make_unique<Workspace>(source);
+    app->instance = instance;
+    const auto menu = app->BuildMenu();
+    if (!CreateWindowW(workspaceClass, L"FEditor", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+                       position.x, position.y, size.cx, size.cy, nullptr, menu, instance, app.get())) {
+        if (IsMenu(menu))
+            DestroyMenu(menu);
+        return nullptr;
+    }
+    workspaces.push_back(app.get());
+    return app.release();
 }
 }
 
@@ -1258,24 +1631,21 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
                             reinterpret_cast<HBRUSH>(COLOR_BTNFACE + 1), nullptr, workspaceClass, smallIcon};
     if (!RegisterClassExW(&klass))
         return 1;
-    Workspace app;
-    app.instance = instance;
-    const auto window = CreateWindowW(workspaceClass, L"FEditor", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
-                                      CW_USEDEFAULT, CW_USEDEFAULT, 1000, 720, nullptr, app.BuildMenu(),
-                                      instance, &app);
-    if (!window)
+    const auto app = Workspace::New(instance, {CW_USEDEFAULT, CW_USEDEFAULT}, {1000, 720});
+    if (!app)
         return 1;
-    const OwnedWindowChrome popupChrome(window);
+    const auto window = app->window;
+    const OwnedWindowChrome popupChrome;
     ShowWindow(window, show);
     UpdateWindow(window);
-    ActivateEditorTab(app.Active());
+    ActivateEditorTab(app->Active());
 
-    app.RecoverDrafts();
+    app->RecoverDrafts();
 
     int argc = 0;
     if (const auto argv = CommandLineToArgvW(GetCommandLineW(), &argc)) {
         for (int i = 1; i < argc; ++i)
-            app.Open(argv[i]);
+            app->Open(argv[i]);
         LocalFree(argv);
     }
 
@@ -1298,7 +1668,13 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     MSG message{};
     BOOL result;
     while ((result = GetMessageW(&message, nullptr, 0, 0)) > 0) {
-        if (!NavigateEditorTab(app.Active(), message) && !TranslateAcceleratorW(window, accelerators, &message)) {
+        const auto owner = GetAncestor(message.hwnd, GA_ROOTOWNER);
+        const auto target = std::ranges::find(workspaces, owner, &Workspace::window);
+        const auto workspace = target == workspaces.end() ? nullptr : *target;
+        if (workspace && message.message == WM_KEYDOWN && message.wParam == VK_ESCAPE && workspace->CancelTabDrag())
+            continue;
+        if (!workspace || (!NavigateEditorTab(workspace->Active(), message) &&
+                           !TranslateAcceleratorW(owner, accelerators, &message))) {
             TranslateMessage(&message);
             DispatchMessageW(&message);
         }

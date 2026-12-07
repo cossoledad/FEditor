@@ -220,6 +220,7 @@ public:
     void Relocalize();
     LRESULT EditorInput(HWND control, UINT message, WPARAM wParam, LPARAM lParam);
     void ApplySettings(const EditorSettings& settings);
+    void WorkspaceChanged();
     void Activate();
     bool IsEmpty() const;
     bool Dirty() const { return recovered_ || Doc(SCI_GETMODIFY) != 0; }
@@ -1081,6 +1082,13 @@ void Editor::Activate() {
     UpdateMenu();
     if (!loadError_.empty())
         Error(std::exchange(loadError_, {}));
+}
+
+void Editor::WorkspaceChanged() {
+    if (findHost_)
+        SetWindowLongPtrW(findHost_, GWLP_HWNDPARENT, reinterpret_cast<LONG_PTR>(Owner()));
+    matchList_.SetOwner(Owner());
+    UpdateDpi();
 }
 
 bool Editor::IsEmpty() const {
@@ -3802,6 +3810,11 @@ void SetEditorTabLanguage(HWND tab, std::optional<Language> language) {
 void ApplyEditorTabSettings(HWND tab, const EditorSettings& settings) {
     if (const auto editor = TabController(tab))
         editor->ApplySettings(settings);
+}
+
+void EditorTabWorkspaceChanged(HWND tab) {
+    if (const auto editor = TabController(tab))
+        editor->WorkspaceChanged();
 }
 
 void ActivateEditorTab(HWND tab) {

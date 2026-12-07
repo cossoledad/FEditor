@@ -5,7 +5,7 @@
 // Captioned popups inherit the tool-window title bar when owned by the workspace.
 class OwnedWindowChrome {
 public:
-    explicit OwnedWindowChrome(HWND workspace);
+    OwnedWindowChrome();
     ~OwnedWindowChrome();
     OwnedWindowChrome(const OwnedWindowChrome&) = delete;
     OwnedWindowChrome& operator=(const OwnedWindowChrome&) = delete;

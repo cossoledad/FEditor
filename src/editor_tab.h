@@ -56,6 +56,7 @@ std::optional<RecoveryDraft> CaptureEditorDraft(HWND tab, std::size_t limit);
 bool RestoreEditorDraft(HWND tab, RecoveryDraft draft);
 void SetEditorTabLanguage(HWND tab, std::optional<Language> language);
 void ApplyEditorTabSettings(HWND tab, const EditorSettings& settings);
+void EditorTabWorkspaceChanged(HWND tab);
 void ActivateEditorTab(HWND tab);
 void UpdateEditorHistoryMenu(HWND tab);
 void RelocalizeEditorTab(HWND tab);

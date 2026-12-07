@@ -15,6 +15,7 @@ public:
     void Open(HINSTANCE instance, HWND owner);
     void Close();
     void SetTabVisible(bool visible);
+    void SetOwner(HWND owner);
     void Update(std::uint64_t count, const std::wstring& status);
     bool Translate(MSG message) const;
     void Relocalize() const;
