@@ -3,7 +3,8 @@
 #include <filesystem>
 #include <string_view>
 
-enum class Language { plain, c, cpp, javascript, python, bash, json, xml };
+// Append new languages to preserve the values stored in existing workspaces.
+enum class Language { plain, c, cpp, javascript, python, bash, json, xml, html, sql, java, visualBasic, powerShell, count };
 
 Language DetectLanguage(const std::filesystem::path& path);
 Language GuessLanguage(std::string_view text);

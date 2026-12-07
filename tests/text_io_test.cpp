@@ -368,7 +368,7 @@ void TestSessionRecovery() {
     {
         SessionStore running(directory);
         const WorkspaceSession state{1, {{source, {Encoding::gb18030}, Language::cpp},
-                                         {other, {{}, true}, {}}}};
+                                         {other, {{}, true}, Language::powerShell}}};
         Check(running.WriteSession(state) && running.WriteRecent({other, source}), "Could not save session metadata.");
         const std::vector<SearchHistoryEntry> history{{L"(中文)\r\n(🙂)", SearchMode::regex, true, false, false, false},
                                                       {L"00 FF", SearchMode::literal, false, false, false, true}};
@@ -385,7 +385,8 @@ void TestSessionRecovery() {
         const auto session = concurrent.ReadSession();
         Check(session.active == 1 && session.tabs.size() == 2 && session.tabs[0].path == source &&
               session.tabs[0].options.encoding == Encoding::gb18030 && session.tabs[0].language == Language::cpp &&
-              session.tabs[1].options.binary && concurrent.ReadRecent() == std::vector{other, source},
+              session.tabs[1].options.binary && session.tabs[1].language == Language::powerShell &&
+              concurrent.ReadRecent() == std::vector{other, source},
               "Session tab order, mode, recent files, or active tab failed to round-trip.");
         Check(concurrent.ReadRecoveries().empty(), "A live workspace was offered as a crash recovery.");
         Check(concurrent.ReadSearchHistory() == history, "Shared search history lost text, mode or flags.");

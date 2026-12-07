@@ -2,13 +2,14 @@
 #include "localization.h"
 
 #include <initializer_list>
+#include <string_view>
 
 #include "ILexer.h"
 #include "Scintilla.h"
 #include "SciLexer.h"
 #include "LexerModule.h"
 
-extern const Lexilla::LexerModule lmCPP, lmPython, lmBash, lmJSON, lmXML;
+extern const Lexilla::LexerModule lmCPP, lmPython, lmBash, lmJSON, lmXML, lmHTML, lmSQL, lmVB, lmPowerShell;
 
 namespace {
 constexpr COLORREF keyword = RGB(25, 58, 194);
@@ -16,6 +17,31 @@ constexpr COLORREF directive = RGB(120, 25, 154);
 constexpr COLORREF comment = RGB(0, 113, 53);
 constexpr COLORREF string = RGB(170, 38, 26);
 constexpr COLORREF number = RGB(0, 107, 123);
+constexpr COLORREF type = RGB(0, 105, 115);
+constexpr COLORREF punctuation = RGB(112, 53, 133);
+
+constexpr auto javascriptWords = "async await break case catch class const continue debugger default delete do else "
+    "export extends false finally for function if import in instanceof let new null of return static super "
+    "switch this throw true try typeof undefined var void while with yield";
+
+int OperatorStyle(Language language) {
+    switch (language) {
+    case Language::c: case Language::cpp: case Language::java: case Language::javascript: return SCE_C_OPERATOR;
+    case Language::python: return SCE_P_OPERATOR;
+    case Language::bash: return SCE_SH_OPERATOR;
+    case Language::json: return SCE_JSON_OPERATOR;
+    case Language::sql: return SCE_SQL_OPERATOR;
+    case Language::visualBasic: return SCE_B_OPERATOR;
+    case Language::powerShell: return SCE_POWERSHELL_OPERATOR;
+    default: return -1;
+    }
+}
+
+bool HighContrast() {
+    HIGHCONTRASTW settings{sizeof(settings)};
+    return SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(settings), &settings, 0) &&
+           (settings.dwFlags & HCF_HIGHCONTRASTON);
+}
 
 void Paint(HWND editor, COLORREF color, std::initializer_list<int> styles, bool bold = false) {
     for (const int style : styles) {
@@ -25,8 +51,8 @@ void Paint(HWND editor, COLORREF color, std::initializer_list<int> styles, bool 
     }
 }
 
-void Keywords(HWND editor, const char* words) {
-    SendMessageW(editor, SCI_SETKEYWORDS, 0, reinterpret_cast<LPARAM>(words));
+void Keywords(HWND editor, const char* words, int list = 0) {
+    SendMessageW(editor, SCI_SETKEYWORDS, list, reinterpret_cast<LPARAM>(words));
 }
 }
 
@@ -39,6 +65,12 @@ const wchar_t* LanguageName(Language language) {
     case Language::bash: return Tr(L"Shell");
     case Language::json: return L"JSON";
     case Language::xml: return L"XML";
+    case Language::html: return L"HTML";
+    case Language::sql: return L"SQL";
+    case Language::java: return L"Java";
+    case Language::visualBasic: return L"Visual Basic";
+    case Language::powerShell: return L"PowerShell";
+    case Language::count:
     case Language::plain: return Tr(L"Plain text");
     }
     return Tr(L"Plain text");
@@ -49,11 +81,17 @@ void ApplySyntax(HWND editor, Language language) {
     switch (language) {
     case Language::c:
     case Language::cpp:
+    case Language::java:
     case Language::javascript: module = &lmCPP; break;
     case Language::python: module = &lmPython; break;
     case Language::bash: module = &lmBash; break;
     case Language::json: module = &lmJSON; break;
     case Language::xml: module = &lmXML; break;
+    case Language::html: module = &lmHTML; break;
+    case Language::sql: module = &lmSQL; break;
+    case Language::visualBasic: module = &lmVB; break;
+    case Language::powerShell: module = &lmPowerShell; break;
+    case Language::count:
     case Language::plain: break;
     }
     SendMessageW(editor, SCI_SETILEXER, 0, module ? reinterpret_cast<LPARAM>(module->Create()) : 0);
@@ -63,9 +101,7 @@ void ApplySyntax(HWND editor, Language language) {
     SendMessageW(editor, SCI_STYLECLEARALL, 0, 0);
     SendMessageW(editor, SCI_STYLESETFORE, STYLE_LINENUMBER, GetSysColor(COLOR_BTNTEXT));
     SendMessageW(editor, SCI_STYLESETBACK, STYLE_LINENUMBER, GetSysColor(COLOR_BTNFACE));
-    HIGHCONTRASTW settings{sizeof(settings)};
-    const bool highContrast = SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(settings), &settings, 0) &&
-                              (settings.dwFlags & HCF_HIGHCONTRASTON);
+    const bool highContrast = HighContrast();
     const auto markColor = highContrast ? GetSysColor(COLOR_WINDOWTEXT) : RGB(104, 113, 125);
     for (const auto& [bytes, glyph] : {std::pair{"\r\n", u8"↵"}, {"\r", u8"←"}, {"\n", u8"↓"}}) {
         SendMessageW(editor, SCI_SETREPRESENTATION, reinterpret_cast<WPARAM>(bytes),
@@ -75,8 +111,13 @@ void ApplySyntax(HWND editor, Language language) {
         SendMessageW(editor, SCI_SETREPRESENTATIONCOLOUR, reinterpret_cast<WPARAM>(bytes),
                      markColor | 0xFF000000);
     }
-    if (highContrast)
-        return;
+    SendMessageW(editor, SCI_BRACEHIGHLIGHT, static_cast<WPARAM>(-1), -1);
+    Paint(editor, highContrast ? GetSysColor(COLOR_HIGHLIGHTTEXT) : RGB(138, 26, 38), {STYLE_BRACEBAD}, true);
+    Paint(editor, highContrast ? GetSysColor(COLOR_HIGHLIGHTTEXT) : RGB(36, 39, 58), {STYLE_BRACELIGHT}, true);
+    SendMessageW(editor, SCI_STYLESETBACK, STYLE_BRACEBAD,
+                 highContrast ? GetSysColor(COLOR_HIGHLIGHT) : RGB(255, 224, 227));
+    if (const int style = OperatorStyle(language); style >= 0)
+        Paint(editor, punctuation, {style});
     if (module == &lmCPP) {
         Paint(editor, keyword, {SCE_C_WORD}, true);
         Paint(editor, directive, {SCE_C_PREPROCESSOR}, true);
@@ -98,11 +139,25 @@ void ApplySyntax(HWND editor, Language language) {
                              "public requires return short signed sizeof static static_assert struct switch "
                              "template this thread_local throw true try typedef typename union unsigned using "
                              "virtual void volatile wchar_t while");
+            Keywords(editor, "std any array atomic basic_string basic_string_view bitset deque expected exception "
+                             "filesystem forward_list function future initializer_list int8_t int16_t int32_t int64_t "
+                             "istream jthread list map monostate multimap multiset mutex optional ostream pair "
+                             "priority_queue queue regex set shared_mutex shared_ptr size_t span stack stop_token "
+                             "string string_view thread tuple uint8_t uint16_t uint32_t uint64_t unique_ptr "
+                             "unordered_map unordered_set variant vector weak_ptr wstring wstring_view", 1);
+            Paint(editor, type, {SCE_C_WORD2}, true);
+            break;
+        case Language::java:
+            Keywords(editor, "abstract assert boolean break byte case catch char class const continue default do double else "
+                             "enum extends false final finally float for goto if implements import instanceof int interface long "
+                             "native new null package permits private protected public record return sealed short static "
+                             "strictfp super switch synchronized this throw throws transient true try var void volatile while yield");
+            Keywords(editor, "Boolean Byte Character Class Exception Integer Iterable List Long Map Object Optional Set "
+                             "Stream String StringBuilder System Thread Throwable Void", 1);
+            Paint(editor, type, {SCE_C_WORD2}, true);
             break;
         default:
-            Keywords(editor, "async await break case catch class const continue debugger default delete do else "
-                             "export extends false finally for function if import in instanceof let new null "
-                             "of return static super switch this throw true try typeof undefined var void while with yield");
+            Keywords(editor, javascriptWords);
             SendMessageW(editor, SCI_SETPROPERTY, reinterpret_cast<WPARAM>("lexer.cpp.backquoted.strings"),
                          reinterpret_cast<LPARAM>("1"));
             Paint(editor, string, {SCE_C_VERBATIM, SCE_C_REGEX});
@@ -131,11 +186,102 @@ void ApplySyntax(HWND editor, Language language) {
         Paint(editor, keyword, {SCE_JSON_PROPERTYNAME, SCE_JSON_KEYWORD}, true);
         Paint(editor, string, {SCE_JSON_STRING, SCE_JSON_ESCAPESEQUENCE});
         Paint(editor, number, {SCE_JSON_NUMBER});
-    } else if (module == &lmXML) {
-        Paint(editor, keyword, {SCE_H_TAG, SCE_H_TAGUNKNOWN, SCE_H_ATTRIBUTE, SCE_H_ATTRIBUTEUNKNOWN,
-                                SCE_H_TAGEND, SCE_H_XMLSTART, SCE_H_XMLEND});
+    } else if (module == &lmSQL) {
+        Keywords(editor, "add all alter and as asc begin between by case check column commit constraint create cross "
+                         "default delete desc distinct drop else end except exists fetch foreign from full grant group "
+                         "having in index inner insert intersect into is join left like limit not null offset on or "
+                         "order outer over primary references return returning revoke right rollback row select set "
+                         "table then transaction truncate union unique update using values view when where with");
+        Keywords(editor, "avg bigint binary bit boolean char coalesce count date datetime decimal double float int "
+                         "integer json max min numeric real smallint sum text time timestamp varchar", 1);
+        Paint(editor, keyword, {SCE_SQL_WORD}, true);
+        Paint(editor, type, {SCE_SQL_WORD2});
+        Paint(editor, comment, {SCE_SQL_COMMENT, SCE_SQL_COMMENTLINE, SCE_SQL_COMMENTDOC, SCE_SQL_COMMENTLINEDOC});
+        Paint(editor, string, {SCE_SQL_STRING, SCE_SQL_CHARACTER});
+        Paint(editor, number, {SCE_SQL_NUMBER});
+    } else if (module == &lmVB) {
+        Keywords(editor, "addhandler and andalso as boolean byref byte byval call case catch class const date dim do "
+                         "double each else elseif end enum event exit false finally for friend function get handles if "
+                         "implements imports inherits integer interface is loop me module namespace new next not nothing "
+                         "object of on option optional or orelse overrides private property protected public raiseevent "
+                         "redim return select set shared single static step string structure sub then throw to true try "
+                         "until using variant wend while with withevents xor");
+        Paint(editor, keyword, {SCE_B_KEYWORD}, true);
+        Paint(editor, directive, {SCE_B_PREPROCESSOR});
+        Paint(editor, comment, {SCE_B_COMMENT, SCE_B_COMMENTBLOCK, SCE_B_DOCLINE, SCE_B_DOCBLOCK});
+        Paint(editor, string, {SCE_B_STRING, SCE_B_DATE});
+        Paint(editor, number, {SCE_B_NUMBER, SCE_B_HEXNUMBER, SCE_B_BINNUMBER});
+    } else if (module == &lmPowerShell) {
+        Keywords(editor, "begin break catch class continue data do dynamicparam else elseif end enum exit filter finally "
+                         "for foreach function if in param process return switch throw trap try until using while workflow");
+        Keywords(editor, "add-content clear-host copy-item foreach-object get-childitem get-command get-content get-date "
+                         "get-help get-item get-location get-member get-process get-service invoke-command invoke-restmethod "
+                         "invoke-webrequest new-item out-file remove-item select-object set-content set-location sort-object "
+                         "test-path where-object write-debug write-error write-host write-output write-verbose write-warning", 1);
+        Paint(editor, keyword, {SCE_POWERSHELL_KEYWORD}, true);
+        Paint(editor, type, {SCE_POWERSHELL_CMDLET, SCE_POWERSHELL_VARIABLE});
+        Paint(editor, comment, {SCE_POWERSHELL_COMMENT, SCE_POWERSHELL_COMMENTSTREAM, SCE_POWERSHELL_COMMENTDOCKEYWORD});
+        Paint(editor, string, {SCE_POWERSHELL_STRING, SCE_POWERSHELL_CHARACTER, SCE_POWERSHELL_HERE_STRING,
+                               SCE_POWERSHELL_HERE_CHARACTER});
+        Paint(editor, number, {SCE_POWERSHELL_NUMBER});
+    } else if (module == &lmXML || module == &lmHTML) {
+        if (module == &lmHTML) {
+            Keywords(editor, "a article aside audio body br button canvas code div em footer form h1 h2 h3 head header "
+                             "html img input label li link main meta nav ol option p pre script section select span strong "
+                             "style table tbody td textarea th thead title tr ul video alt charset class disabled for href "
+                             "id lang name placeholder rel role src style title type value");
+            Keywords(editor, javascriptWords, 1);
+            Paint(editor, keyword, {SCE_HJ_KEYWORD, SCE_HJA_KEYWORD}, true);
+            Paint(editor, comment, {SCE_HJ_COMMENT, SCE_HJ_COMMENTLINE, SCE_HJ_COMMENTDOC,
+                                    SCE_HJA_COMMENT, SCE_HJA_COMMENTLINE, SCE_HJA_COMMENTDOC});
+            Paint(editor, string, {SCE_HJ_DOUBLESTRING, SCE_HJ_SINGLESTRING, SCE_HJ_REGEX, SCE_HJ_TEMPLATELITERAL,
+                                   SCE_HJA_DOUBLESTRING, SCE_HJA_SINGLESTRING, SCE_HJA_REGEX, SCE_HJA_TEMPLATELITERAL});
+            Paint(editor, number, {SCE_HJ_NUMBER, SCE_HJA_NUMBER});
+            Paint(editor, punctuation, {SCE_HJ_SYMBOLS, SCE_HJA_SYMBOLS});
+        }
+        Paint(editor, keyword, {SCE_H_TAG, SCE_H_TAGUNKNOWN, SCE_H_TAGEND, SCE_H_XMLSTART, SCE_H_XMLEND, SCE_H_SGML_COMMAND});
+        Paint(editor, type, {SCE_H_ATTRIBUTE, SCE_H_ATTRIBUTEUNKNOWN});
         Paint(editor, comment, {SCE_H_COMMENT});
         Paint(editor, string, {SCE_H_DOUBLESTRING, SCE_H_SINGLESTRING, SCE_H_CDATA, SCE_H_ENTITY});
         Paint(editor, number, {SCE_H_NUMBER});
     }
+    if (highContrast) {
+        for (int style = 0; style <= STYLE_MAX; ++style)
+            if (style < STYLE_DEFAULT || style > STYLE_LASTPREDEFINED)
+                SendMessageW(editor, SCI_STYLESETFORE, style, GetSysColor(COLOR_WINDOWTEXT));
+    }
+}
+
+void HighlightMatchingBrackets(HWND editor, Language language) {
+    const auto caret = SendMessageW(editor, SCI_GETCURRENTPOS, 0, 0);
+    const auto operatorStyle = OperatorStyle(language);
+    if (operatorStyle < 0 && language != Language::html)
+        return;
+    constexpr std::string_view brackets = "()[]{}";
+    for (const auto position : {caret - 1, caret}) {
+        if (position < 0)
+            continue;
+        const auto bracket = brackets.find(static_cast<char>(SendMessageW(editor, SCI_GETCHARAT, position, 0)));
+        if (bracket == brackets.npos)
+            continue;
+        const auto styled = SendMessageW(editor, SCI_GETENDSTYLED, 0, 0);
+        if (position >= styled)
+            SendMessageW(editor, SCI_COLOURISE, styled, position + 1);
+        const auto style = SendMessageW(editor, SCI_GETSTYLEAT, position, 0);
+        if (style != operatorStyle && !(language == Language::html && (style == SCE_HJ_SYMBOLS || style == SCE_HJA_SYMBOLS)))
+            continue;
+        const auto match = SendMessageW(editor, SCI_BRACEMATCH, position, 0);
+        if (match < 0) {
+            SendMessageW(editor, SCI_BRACEBADLIGHT, position, 0);
+        } else {
+            constexpr COLORREF colors[]{RGB(223, 235, 255), RGB(215, 242, 231), RGB(239, 223, 251)};
+            const bool highContrast = HighContrast();
+            const auto background = highContrast ? GetSysColor(COLOR_HIGHLIGHT) : colors[bracket / 2];
+            if (SendMessageW(editor, SCI_STYLEGETBACK, STYLE_BRACELIGHT, 0) != background)
+                SendMessageW(editor, SCI_STYLESETBACK, STYLE_BRACELIGHT, background);
+            SendMessageW(editor, SCI_BRACEHIGHLIGHT, position, match);
+        }
+        return;
+    }
+    SendMessageW(editor, SCI_BRACEHIGHLIGHT, static_cast<WPARAM>(-1), -1);
 }

@@ -13,6 +13,11 @@ Language DetectLanguage(const std::filesystem::path& path) {
     if (ext == L".py" || ext == L".pyw" || ext == L".pyi") return Language::python;
     if (ext == L".sh" || ext == L".bash" || path.filename() == L".bashrc") return Language::bash;
     if (ext == L".json") return Language::json;
+    if (ext == L".html" || ext == L".htm" || ext == L".xhtml") return Language::html;
+    if (ext == L".sql") return Language::sql;
+    if (ext == L".java") return Language::java;
+    if (ext == L".vb" || ext == L".bas" || ext == L".cls" || ext == L".frm" || ext == L".vba") return Language::visualBasic;
+    if (ext == L".ps1" || ext == L".psm1" || ext == L".psd1") return Language::powerShell;
     if (ext == L".xml" || ext == L".xsd" || ext == L".xsl" || ext == L".svg" ||
         ext == L".vcxproj" || ext == L".props") return Language::xml;
     return Language::plain;
@@ -27,6 +32,19 @@ std::string_view TrimStart(std::string_view text) {
 bool Has(std::string_view text, std::string_view pattern) {
     return text.find(pattern) != text.npos;
 }
+
+char AsciiLower(char ch) {
+    return ch >= 'A' && ch <= 'Z' ? ch + ('a' - 'A') : ch;
+}
+
+bool StartsWithIgnoreCase(std::string_view text, std::string_view prefix) {
+    return text.size() >= prefix.size() &&
+        std::ranges::equal(text.substr(0, prefix.size()), prefix, {}, AsciiLower, std::identity{});
+}
+
+bool ContainsIgnoreCase(std::string_view text, std::string_view expected) {
+    return !std::ranges::search(text, expected, {}, AsciiLower, std::identity{}).empty();
+}
 }
 
 Language GuessLanguage(std::string_view text) {
@@ -39,7 +57,12 @@ Language GuessLanguage(std::string_view text) {
         if (Has(firstLine, "bash") || firstLine.ends_with("/sh") || firstLine.ends_with(" sh"))
             return Language::bash;
         if (firstLine.ends_with("/node") || firstLine.ends_with(" node")) return Language::javascript;
+        if (firstLine.ends_with("/pwsh") || firstLine.ends_with(" pwsh")) return Language::powerShell;
     }
+    if (StartsWithIgnoreCase(text, "<!doctype html") ||
+        (StartsWithIgnoreCase(text, "<html") && text.size() > 5 &&
+         std::string_view(" >\t\r\n").find(text[5]) != std::string_view::npos))
+        return Language::html;
     if (text.starts_with('<') && (text.starts_with("<?xml ") || text.starts_with("<!DOCTYPE ") ||
         (text.size() > 2 && text[1] != ' ' && Has(text, "</"))))
         return Language::xml;
@@ -65,6 +88,19 @@ Language GuessLanguage(std::string_view text) {
     while (!text.empty()) {
         const auto end = text.find_first_of("\r\n");
         const auto line = TrimStart(text.substr(0, end));
+        if (line.starts_with("import java.") || line.starts_with("import javax.") ||
+            (line.starts_with("package ") && line.ends_with(';')) ||
+            line.starts_with("public static void main("))
+            return Language::java;
+        if (StartsWithIgnoreCase(line, "option explicit") || StartsWithIgnoreCase(line, "option strict ") ||
+            StartsWithIgnoreCase(line, "end sub") || StartsWithIgnoreCase(line, "end function"))
+            return Language::visualBasic;
+        if (StartsWithIgnoreCase(line, "#requires ") || StartsWithIgnoreCase(line, "[cmdletbinding(") ||
+            StartsWithIgnoreCase(line, "param(") || StartsWithIgnoreCase(line, "write-host "))
+            return Language::powerShell;
+        if (StartsWithIgnoreCase(line, "create table ") || StartsWithIgnoreCase(line, "insert into ") ||
+            (StartsWithIgnoreCase(line, "select ") && (line.ends_with(';') || ContainsIgnoreCase(line, " from "))))
+            return Language::sql;
         if (line.starts_with("#include")) {
             const auto header = TrimStart(line.substr(8));
             const auto endHeader = header.find('>');

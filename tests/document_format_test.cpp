@@ -40,6 +40,19 @@ int main(int argc, char** argv) {
               GuessLanguage(" \r\n") == Language::plain, "Plain text was misclassified.");
         Check(DetectLanguage(L"FILE.CPP") == Language::cpp && DetectLanguage(L"Untitled.txt") == Language::plain,
               "File extension detection changed.");
+        Check(DetectLanguage(L"index.HTML") == Language::html &&
+              DetectLanguage(L"query.sql") == Language::sql && DetectLanguage(L"Example.java") == Language::java &&
+              DetectLanguage(L"Module.vb") == Language::visualBasic && DetectLanguage(L"Module.psm1") == Language::powerShell,
+              "A new language extension was not detected.");
+        Check(GuessLanguage("<!DOCTYPE html><html></html>") == Language::html &&
+              GuessLanguage("SELECT * FROM orders;") == Language::sql &&
+              GuessLanguage("import java.util.List;\nclass Main {}") == Language::java &&
+              GuessLanguage("Option Explicit\nSub Main()\nEnd Sub") == Language::visualBasic &&
+              GuessLanguage("#!/usr/bin/env pwsh\nGet-ChildItem") == Language::powerShell,
+              "A distinctive sample of an untitled file was not detected.");
+        Check(!CanFormat(Language::html) && !CanFormat(Language::sql) && !CanFormat(Language::java) &&
+              !CanFormat(Language::visualBasic) && !CanFormat(Language::powerShell),
+              "Adding highlighting made the formatter appear available for an unsupported language.");
         const auto expected = "{\r\n"
                               "    \"z\": 1E+999,\r\n"
                               "    \"z\": -0.0,\r\n"

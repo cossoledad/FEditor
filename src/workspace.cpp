@@ -1,5 +1,6 @@
 #include "editor_tab.h"
 #include "editor_fonts.h"
+#include "font_dialog.h"
 
 #include <commctrl.h>
 #include <commdlg.h>
@@ -116,10 +117,9 @@ HMENU WorkspaceMenu(HMENU& recent) {
                     {tabsTop, Tr(L"Tabs at Top")}, {tabsBottom, Tr(L"Tabs at Bottom")}});
     AddPopup(menu, tabs, Tr(L"&Tabs"));
     const auto preferences = CreatePopupMenu();
-    AddItems(preferences, {{chooseEditorFont, Tr(L"English Font…")}, {chooseChineseFont, Tr(L"Chinese Font…")}, {0, nullptr},
+    AddItems(preferences, {{chooseEditorFont, Tr(L"Editor &Font…")}, {0, nullptr},
                            {toggleFloatingSearch, Tr(L"Find in Separate Window")}, {0, nullptr},
-                           {shellRegister, Tr(L"Add Explorer Menu")},
-                           {shellUnregister, Tr(L"Remove Explorer Menu")}, {0, nullptr}});
+                           {toggleExplorerMenu, Tr(L"Explorer Context Menu")}, {0, nullptr}});
     const auto zoom = CreatePopupMenu();
     AddItems(zoom, {{editorZoomIn, Tr(L"Zoom In")}, {editorZoomOut, Tr(L"Zoom Out")}, {0, nullptr}});
     for (int percent = minEditorZoom; percent <= maxEditorZoom; percent += 10) {
@@ -326,7 +326,7 @@ private:
     void PollUpdate();
     void PersistSettings();
     void SetZoom(int percent);
-    void ChooseEditorFont(bool chinese);
+    void ChooseEditorFont();
     void ShowOpenHistory();
     void SetLanguagePreference(UiLanguage language);
     void Relocalize();
@@ -612,7 +612,7 @@ void Workspace::UpdateMenu() {
     check(toggleLineNumbers, settings_.lineNumbers);
     check(toggleEol, settings_.showEol);
     check(toggleWhitespace, settings_.showWhitespace);
-    check(shellRegister, ExplorerMenuInstalled());
+    check(toggleExplorerMenu, ExplorerMenuInstalled());
     const auto updateLabel = updateState_ == UpdateState::checking ? L"Checking for updates…" :
         updateState_ == UpdateState::downloading ? L"Downloading update…" : L"Check for &Updates…";
     ModifyMenuW(menu, checkForUpdates, MF_BYCOMMAND | MF_STRING |
@@ -919,18 +919,17 @@ void Workspace::CommandReceived(WORD command) {
     case editorZoomIn: SetZoom(settings_.zoomPercent + 10); return;
     case editorZoomOut: SetZoom(settings_.zoomPercent - 10); return;
     case resetEditorZoom: SetZoom(100); return;
-    case chooseEditorFont: ChooseEditorFont(false); return;
-    case chooseChineseFont: ChooseEditorFont(true); return;
+    case chooseEditorFont: ChooseEditorFont(); return;
     case openHistory: ShowOpenHistory(); return;
     case checkForUpdates: CheckForUpdates(); return;
     case uiSystem:
     case uiEnglish:
     case uiChinese: SetLanguagePreference(static_cast<UiLanguage>(command - uiSystem)); return;
-    case shellRegister:
-    case shellUnregister: {
-        const auto status = SetExplorerMenu(command == shellRegister, ExecutablePath(), Tr(L"Open with FEditor"));
+    case toggleExplorerMenu: {
+        const auto status = SetExplorerMenu(!ExplorerMenuInstalled(), ExecutablePath(), Tr(L"Open with FEditor"));
         if (status == ERROR_SUCCESS) {
-            UpdateMenu();
+            for (const auto workspace : workspaces)
+                workspace->UpdateMenu();
         } else {
             const auto message = TrFormat(L"Explorer menu failed ({}).", status);
             MessageBoxW(window, message.c_str(), L"FEditor", MB_OK | MB_ICONERROR);
@@ -1015,25 +1014,10 @@ void Workspace::SetZoom(int percent) {
     PersistSettings();
 }
 
-void Workspace::ChooseEditorFont(bool chinese) {
-    LOGFONTW font{};
-    font.lfHeight = -MulDiv(settings_.fontSize, GetDpiForWindow(window), 72);
-    auto& face = chinese ? settings_.chineseFontFace : settings_.fontFace;
-    lstrcpynW(font.lfFaceName, chinese && face.empty() ? L"Microsoft YaHei UI" : face.c_str(), LF_FACESIZE);
-    CHOOSEFONTW dialog{sizeof(dialog)};
-    dialog.hwndOwner = window;
-    dialog.lpLogFont = &font;
-    dialog.Flags = CF_SCREENFONTS | CF_INITTOLOGFONTSTRUCT | CF_LIMITSIZE |
-                   (chinese ? CF_NOSIZESEL : CF_FIXEDPITCHONLY);
-    dialog.nSizeMin = 6;
-    dialog.nSizeMax = 72;
-    if (!ChooseFontW(&dialog))
+void Workspace::ChooseEditorFont() {
+    if (!EditEditorFonts(window, instance, settings_))
         return;
-    face = font.lfFaceName;
-    if (chinese)
-        SetChineseEditorFace(face);
-    else
-        settings_.fontSize = (dialog.iPointSize + 5) / 10;
+    SetChineseEditorFace(settings_.chineseFontFace);
     PersistSettings();
 }
 
@@ -1478,6 +1462,10 @@ LRESULT Workspace::Dispatch(UINT message, WPARAM wParam, LPARAM lParam) {
         reinterpret_cast<MINMAXINFO*>(lParam)->ptMinTrackSize = {
             MulDiv(550, GetDpiForWindow(window), 96), MulDiv(295, GetDpiForWindow(window), 96)};
         return 0;
+    case WM_INITMENU:
+        CheckMenuItem(GetMenu(window), toggleExplorerMenu, MF_BYCOMMAND |
+                      (ExplorerMenuInstalled() ? MF_CHECKED : MF_UNCHECKED));
+        break;
     case WM_INITMENUPOPUP:
         if (reinterpret_cast<HMENU>(wParam) == GetSubMenu(GetMenu(window), 1))
             UpdateEditorHistoryMenu(active_);

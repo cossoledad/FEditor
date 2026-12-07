@@ -3609,6 +3609,8 @@ LRESULT Editor::Dispatch(UINT message, WPARAM wParam, LPARAM lParam) {
         case SCN_UPDATEUI:
             if (paintingViewport_)
                 break;
+            if (syntaxEnabled_ && (notification.updated & (SC_UPDATE_CONTENT | SC_UPDATE_SELECTION)))
+                HighlightMatchingBrackets(editor_, language_);
             if (viewport_ && (notification.updated & SC_UPDATE_SELECTION))
                 CaptureViewportSelection();
             if (notification.updated & SC_UPDATE_SELECTION) {

@@ -419,7 +419,8 @@ std::string NormalizeLineEndings(std::string text, std::string_view eol) {
 }
 
 bool CanFormat(Language language) {
-    return language != Language::plain && language != Language::xml;
+    return language == Language::c || language == Language::cpp || language == Language::javascript ||
+           language == Language::python || language == Language::bash || language == Language::json;
 }
 
 FormatResult FormatDocument(Language language, const Path& path, std::string text,

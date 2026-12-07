@@ -56,7 +56,7 @@ public:
     }
     Path FilePath() { return Path(ToWide(Text())); }
     std::optional<Language> LanguageOverride() {
-        const auto value = Number(static_cast<std::size_t>(Language::xml) + 1);
+        const auto value = Number(static_cast<std::size_t>(Language::count));
         return value ? std::optional(static_cast<Language>(value - 1)) : std::nullopt;
     }
 

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(FEditor VERSION 0.9.9 LANGUAGES C CXX RC)
+project(FEditor VERSION 1.0.0 LANGUAGES C CXX RC)
 
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "Windows" OR NOT MSVC OR
    NOT CMAKE_CXX_COMPILER_ARCHITECTURE_ID STREQUAL "x64")
@@ -55,7 +55,7 @@ target_include_directories(scintilla_win PUBLIC "${scintilla_SOURCE_DIR}/include
 target_link_libraries(scintilla_win PUBLIC gdi32 imm32 ole32 oleaut32 advapi32)
 
 file(GLOB lexilla_support CONFIGURE_DEPENDS "${lexilla_SOURCE_DIR}/lexlib/*.cxx")
-set(lexers LexCPP LexPython LexBash LexJSON LexHTML)
+set(lexers LexCPP LexPython LexBash LexJSON LexHTML LexSQL LexVB LexPowerShell)
 list(TRANSFORM lexers PREPEND "${lexilla_SOURCE_DIR}/lexers/")
 list(TRANSFORM lexers APPEND ".cxx")
 add_library(editor_lexers STATIC ${lexilla_support} ${lexers})
@@ -63,7 +63,7 @@ target_include_directories(editor_lexers PUBLIC "${lexilla_SOURCE_DIR}/include"
     PRIVATE "${lexilla_SOURCE_DIR}/lexlib" "${scintilla_SOURCE_DIR}/include")
 
 add_library(editor_localization STATIC src/localization.cpp)
-add_executable(FEditor WIN32 src/workspace.cpp src/editor.cpp src/match_list.cpp src/editor_settings.cpp src/owned_window_chrome.cpp
+add_executable(FEditor WIN32 src/workspace.cpp src/editor.cpp src/match_list.cpp src/editor_settings.cpp src/font_dialog.cpp src/owned_window_chrome.cpp
     src/document_file.cpp src/file_version.cpp src/text_io.cpp src/binary_view.cpp src/session_store.cpp
     src/language_detection.cpp src/syntax.cpp src/document_format.cpp src/search_pattern.cpp src/multiline_regex.cpp src/search_matches.cpp
     src/portable.cpp src/portable_update.cpp src/print_document.cpp src/system_print.cpp src/shell_integration.cpp src/text_viewport.cpp
@@ -105,6 +105,12 @@ if(BUILD_TESTING)
     target_compile_options(search_editing_test PRIVATE /W4)
     target_link_libraries(search_editing_test PRIVATE pcre2-8-static)
     add_test(NAME search_patterns_and_undo_grouping COMMAND search_editing_test)
+
+    add_executable(syntax_test tests/syntax_test.cpp src/syntax.cpp)
+    target_include_directories(syntax_test PRIVATE src "${lexilla_SOURCE_DIR}/lexlib")
+    target_compile_options(syntax_test PRIVATE /W4)
+    target_link_libraries(syntax_test PRIVATE scintilla_win editor_lexers editor_localization d2d1 dwrite)
+    add_test(NAME syntax_highlighting COMMAND syntax_test)
 
     add_executable(document_format_test tests/document_format_test.cpp src/document_format.cpp src/language_detection.cpp)
     target_include_directories(document_format_test PRIVATE src)

@@ -15,9 +15,9 @@ enum Command : WORD {
     toggleWrap, toggleLineNumbers, toggleEol, toggleWhitespace, openHex,
     showReplace, replaceOne, replaceAll, replacementInput, closeTabButton,
     wholeWord, searchPatternMode, inSelection, hexQuery, restoreSession, searchEscapes,
-    printDocument, aboutApp, checkForUpdates, chooseEditorFont, shellRegister, shellUnregister,
+    printDocument, aboutApp, checkForUpdates, chooseEditorFont, toggleExplorerMenu,
     uiSystem, uiEnglish, uiChinese, showSearchHistory, toggleReplacePane,
-    openHistory, openFolder, copyPath, fileInformation, chooseChineseFont,
+    openHistory, openFolder, copyPath, fileInformation,
     toggleFloatingSearch, searchResults,
     firstOpenEncoding = 1100, firstReopenEncoding = 1120, firstSaveEncoding = 1140,
     eolCrLf = 1160, eolLf, eolCr, languageAuto = 1170, firstLanguage,
@@ -33,7 +33,9 @@ inline constexpr Encoding saveEncodings[]{
     Encoding::big5, Encoding::shiftJis, Encoding::korean, Encoding::windows1252, Encoding::windows1251
 };
 inline constexpr Language editorLanguages[]{Language::plain, Language::c, Language::cpp,
-    Language::javascript, Language::python, Language::bash, Language::json, Language::xml};
+    Language::javascript, Language::python, Language::bash, Language::json, Language::xml,
+    Language::html, Language::sql, Language::java, Language::visualBasic, Language::powerShell};
+static_assert(std::size(editorLanguages) == static_cast<std::size_t>(Language::count));
 
 inline constexpr UINT editorTabChanged = WM_APP + 1;
 inline constexpr UINT editorTabClosed = WM_APP + 2;
