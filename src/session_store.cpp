@@ -315,12 +315,13 @@ std::vector<SessionStore::Recovery> SessionStore::ReadRecoveries() const {
     return recoveries;
 }
 
-void SessionStore::RemoveRecovery(Recovery& recovery) const {
+bool SessionStore::RemoveRecovery(Recovery& recovery) const {
     std::error_code error;
     const bool removed = std::filesystem::remove(recovery.file, error);
     recovery.claim.reset();
     if (removed)
         std::filesystem::remove(LockPath(recovery.file), error);
+    return removed;
 }
 
 void SessionStore::Finish() {

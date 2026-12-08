@@ -34,6 +34,38 @@ constexpr UINT updateTabButtons = WM_APP + 3;
 constexpr UINT_PTR draftTimer = 1;
 constexpr UINT_PTR updateTimer = 2;
 constexpr UINT_PTR tabDragTimer = 3;
+const UINT updateShutdown = RegisterWindowMessageW(L"FEditor.PreparePortableUpdate.v1");
+enum class UpdateShutdown : WPARAM { prepare, close };
+
+std::vector<HWND> OtherUpdateInstances() {
+    struct Scan {
+        Path executable = ExecutablePath();
+        std::vector<DWORD> processes;
+        std::vector<HWND> windows;
+    } scan;
+    EnumWindows([](HWND candidate, LPARAM data) -> BOOL {
+        auto& state = *reinterpret_cast<Scan*>(data);
+        wchar_t klass[32]{};
+        if (!GetClassNameW(candidate, klass, std::size(klass)) || lstrcmpW(klass, workspaceClass) != 0)
+            return TRUE;
+        DWORD pid = 0;
+        GetWindowThreadProcessId(candidate, &pid);
+        if (!pid || pid == GetCurrentProcessId() || std::ranges::find(state.processes, pid) != state.processes.end())
+            return TRUE;
+        state.processes.push_back(pid);
+        const auto process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+        if (!process)
+            return TRUE;
+        wchar_t path[32768];
+        DWORD size = std::size(path);
+        const bool queried = QueryFullProcessImageNameW(process, 0, path, &size);
+        CloseHandle(process);
+        if (queried && CompareStringOrdinal(state.executable.c_str(), -1, path, -1, TRUE) == CSTR_EQUAL)
+            state.windows.push_back(candidate);
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&scan));
+    return scan.windows;
+}
 
 HRESULT CALLBACK AboutLink(HWND dialog, UINT event, WPARAM, LPARAM detail, LONG_PTR folder) {
     if (event != TDN_HYPERLINK_CLICKED)
@@ -279,9 +311,10 @@ private:
     bool draftsDirty_ = false;
     int zoomWheel_ = 0;
     bool shuttingDown_ = false;
-    enum class UpdateState { idle, checking, downloading };
+    enum class UpdateState { idle, checking, downloading, installing };
     UpdateState updateState_ = UpdateState::idle;
     PortableUpdate update_;
+    ULONGLONG updatePreparedAt_ = 0;
     struct TabDrag {
         HWND tab = nullptr;
         HWND ghost = nullptr;
@@ -289,7 +322,6 @@ private:
         SIZE ghostSize{};
         LONG grip = 0;
         bool started = false;
-        bool smooth = false;
         int marker = -1;
         ULONGLONG lastScroll = 0;
     } drag_;
@@ -324,6 +356,9 @@ private:
     void Close();
     void CheckForUpdates();
     void PollUpdate();
+    bool PrepareUpdateShutdown();
+    void CloseForUpdate();
+    LRESULT ReceiveUpdateShutdown(UpdateShutdown action);
     void PersistSettings();
     void SetZoom(int percent);
     void ChooseEditorFont();
@@ -336,6 +371,7 @@ private:
     void Remember(const Path& path);
     void FillRecentMenu();
     void RestoreSession();
+    bool RestoreDraftWindow(SessionStore::Recovery& recovery);
     void SaveSession(HWND selected);
     bool WriteDrafts(bool keepEmpty = false);
 };
@@ -759,7 +795,7 @@ void Workspace::MoveTabMarker(int x) {
     if (drag_.marker == x)
         return;
     auto area = TabArea();
-    const int padding = MulDiv(4, GetDpiForWindow(window), 96);
+    const int padding = std::max(4, MulDiv(4, GetDpiForWindow(window), 96));
     for (const auto marker : {drag_.marker, x}) {
         if (marker < 0)
             continue;
@@ -788,9 +824,6 @@ void Workspace::TrackTabDrag(POINT screen, bool timer) {
             std::abs(screen.y - drag_.down.y) < GetSystemMetricsForDpi(SM_CYDRAG, dpi))
             return;
         drag_.started = true;
-        BOOL animations = TRUE;
-        SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &animations, 0);
-        drag_.smooth = animations != FALSE;
         std::wstring caption(static_cast<std::size_t>(GetWindowTextLengthW(drag_.tab)) + 1, L'\0');
         GetWindowTextW(drag_.tab, caption.data(), static_cast<int>(caption.size()));
         drag_.ghost = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
@@ -801,8 +834,7 @@ void Workspace::TrackTabDrag(POINT screen, bool timer) {
             SendMessageW(drag_.ghost, WM_SETFONT, reinterpret_cast<WPARAM>(font_), FALSE);
             SetLayeredWindowAttributes(drag_.ghost, 0, 215, LWA_ALPHA);
         }
-        if (!SetTimer(window, tabDragTimer, 16, nullptr))
-            drag_.smooth = false;
+        SetTimer(window, tabDragTimer, 130, nullptr);
     }
     if (!timer && drag_.ghost)
         SetWindowPos(drag_.ghost, HWND_TOPMOST, screen.x - drag_.grip,
@@ -836,13 +868,13 @@ void Workspace::TrackTabDrag(POINT screen, bool timer) {
             }
         }
     }
-    const auto targetMarker = TabDropSlot(point.x).second;
-    if (drag_.marker < 0 || !drag_.smooth) {
-        MoveTabMarker(targetMarker);
-    } else if (timer) {
-        const auto delta = targetMarker - drag_.marker;
-        MoveTabMarker(drag_.marker + (std::abs(delta) < 4 ? delta : delta / 4));
+    if (!PtInRect(&area, point)) {
+        MoveTabMarker(-1);
+        return;
     }
+    const auto [slot, marker] = TabDropSlot(point.x);
+    const auto source = static_cast<std::size_t>(std::ranges::find(tabs_, drag_.tab) - tabs_.begin());
+    MoveTabMarker(slot == source || slot == source + 1 ? -1 : marker);
 }
 
 void Workspace::DropTab(POINT screen) {
@@ -1219,24 +1251,65 @@ void Workspace::PollUpdate() {
                 MessageBoxW(window, Tr(L"Could not download or verify the update."), L"FEditor", MB_OK | MB_ICONERROR);
             }
         }
-    } else if (!std::ranges::all_of(workspaces, [](Workspace* workspace) { return workspace->WriteDrafts(true); })) {
-        MessageBoxW(window, Tr(L"Could not keep the workspace. Save your documents before updating."),
-                    L"FEditor", MB_OK | MB_ICONWARNING);
-    } else if (update_.Install(Tr(L"Could not install the update."))) {
-        SaveSession(active_);
-        while (workspaces.size() > 1) {
-            const auto other = workspaces.back() == this ? workspaces.front() : workspaces.back();
-            other->shuttingDown_ = true;
-            DestroyWindow(other->window);
-        }
-        shuttingDown_ = true;
-        DestroyWindow(window);
-        return;
     } else {
-        MessageBoxW(window, Tr(L"Could not install the update."), L"FEditor", MB_OK | MB_ICONERROR);
+        updateState_ = UpdateState::installing;
+        const auto peers = OtherUpdateInstances();
+        const bool ready = PrepareUpdateShutdown() && std::ranges::all_of(peers, [](HWND peer) {
+            DWORD_PTR accepted = 0;
+            return !IsWindow(peer) || (updateShutdown && SendMessageTimeoutW(peer, updateShutdown,
+                static_cast<WPARAM>(UpdateShutdown::prepare), 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 8000, &accepted) && accepted);
+        });
+        if (!ready) {
+            MessageBoxW(window, Tr(L"Save your documents and close any other FEditor instances before updating."),
+                        L"FEditor", MB_OK | MB_ICONWARNING);
+        } else if (update_.Install(Tr(L"Could not install the update."))) {
+            for (const auto peer : peers)
+                PostMessageW(peer, updateShutdown, static_cast<WPARAM>(UpdateShutdown::close), 0);
+            CloseForUpdate();
+            return;
+        } else {
+            MessageBoxW(window, Tr(L"Could not install the update."), L"FEditor", MB_OK | MB_ICONERROR);
+        }
+        updateState_ = UpdateState::idle;
+        UpdateMenu();
     }
     KillTimer(window, updateTimer);
     update_.Reset();
+}
+
+bool Workspace::PrepareUpdateShutdown() {
+    return std::ranges::all_of(workspaces, [](Workspace* workspace) {
+        return IsWindowEnabled(workspace->window) && workspace->WriteDrafts(true);
+    });
+}
+
+void Workspace::CloseForUpdate() {
+    SaveSession(active_);
+    while (workspaces.size() > 1) {
+        const auto other = workspaces.back() == this ? workspaces.front() : workspaces.back();
+        other->shuttingDown_ = true;
+        DestroyWindow(other->window);
+    }
+    shuttingDown_ = true;
+    DestroyWindow(window);
+}
+
+LRESULT Workspace::ReceiveUpdateShutdown(UpdateShutdown action) {
+    if (std::ranges::any_of(workspaces, [](Workspace* workspace) {
+        return workspace->updateState_ != UpdateState::idle;
+    }))
+        return FALSE;
+    if (action == UpdateShutdown::prepare) {
+        updatePreparedAt_ = PrepareUpdateShutdown() ? GetTickCount64() : 0;
+        return updatePreparedAt_ != 0;
+    }
+    const auto prepared = std::exchange(updatePreparedAt_, 0);
+    if (action == UpdateShutdown::close && prepared && GetTickCount64() - prepared < 60000 &&
+        PrepareUpdateShutdown()) {
+        CloseForUpdate();
+        return TRUE;
+    }
+    return FALSE;
 }
 
 void Workspace::Close() {
@@ -1398,54 +1471,75 @@ bool Workspace::WriteDrafts(bool keepEmpty) {
 }
 
 void Workspace::RecoverDrafts() {
-    auto recoveries = session_.ReadRecoveries();
-    if (recoveries.empty())
-        return;
-    auto placeholder = active_ && EditorTabIsEmpty(active_) ? active_ : nullptr;
-    HWND selected = nullptr;
-    std::vector<SessionStore::Recovery*> restored;
-    for (auto& recovery : recoveries) {
-        bool complete = true;
-        for (std::size_t i = 0; i < recovery.drafts.size(); ++i) {
-            auto& draft = recovery.drafts[i];
-            const auto file = draft.clean && !draft.source.empty() ? DocumentPath::Inspect(draft.source) : DocumentPath{};
-            if (draft.clean && !draft.source.empty() && file.snapshot.status != FileStatus::present)
+    // ReadRecoveries caps each batch so several large windows can be restored without
+    // holding all of their journal buffers at the same time.
+    bool first = true;
+    bool complete = true;
+    while (complete) {
+        auto recoveries = session_.ReadRecoveries();
+        if (recoveries.empty())
+            break;
+        for (auto& recovery : recoveries) {
+            const auto target = first ? this : New(instance, {CW_USEDEFAULT, CW_USEDEFAULT}, {1000, 720}, this);
+            first = false;
+            if (!target) {
+                complete = false;
                 continue;
-            auto tab = file.path.empty() ? nullptr : FindOpenTab(file);
-            if (!tab) {
-                tab = std::exchange(placeholder, nullptr);
-                if (tab)
-                    SetEditorTabUntitledNumber(tab, UntitledNumber(draft.untitledNumber, tab));
-                else
-                    tab = AddTab(draft.untitledNumber);
-                if (!tab) {
-                    complete = false;
-                    break;
-                }
-                if (draft.clean) {
-                    if (!file.path.empty())
-                        OpenInEditorTab(tab, file, draft.options);
-                    if (draft.language)
-                        SetEditorTabLanguage(tab, draft.language);
-                } else {
-                    complete = RestoreEditorDraft(tab, std::move(draft)) && complete;
-                }
             }
-            if (i == recovery.active)
-                selected = tab;
+            if (target->RestoreDraftWindow(recovery) && target->WriteDrafts())
+                complete = session_.RemoveRecovery(recovery) && complete;
+            else
+                complete = false;
+            if (target != this && target->tabs_.empty()) {
+                target->session_.Finish();
+                DestroyWindow(target->window);
+            } else if (target != this) {
+                ShowWindow(target->window, SW_SHOWNORMAL);
+            }
         }
-        if (complete)
-            restored.push_back(&recovery);
-    }
-    if (selected)
-        Activate(selected);
-    if (WriteDrafts()) {
-        for (const auto recovery : restored)
-            session_.RemoveRecovery(*recovery);
     }
 }
 
+bool Workspace::RestoreDraftWindow(SessionStore::Recovery& recovery) {
+    auto placeholder = active_ && EditorTabIsEmpty(active_) ? active_ : nullptr;
+    HWND selected = nullptr;
+    bool complete = true;
+    for (std::size_t i = 0; i < recovery.drafts.size(); ++i) {
+        auto& draft = recovery.drafts[i];
+        const auto file = draft.clean && !draft.source.empty() ? DocumentPath::Inspect(draft.source) : DocumentPath{};
+        if (draft.clean && !draft.source.empty() && file.snapshot.status != FileStatus::present)
+            continue;
+        auto tab = file.path.empty() ? nullptr : FindOpenTab(file);
+        if (!tab) {
+            tab = std::exchange(placeholder, nullptr);
+            if (tab)
+                SetEditorTabUntitledNumber(tab, UntitledNumber(draft.untitledNumber, tab));
+            else
+                tab = AddTab(draft.untitledNumber);
+            if (!tab) {
+                complete = false;
+                break;
+            }
+            if (draft.clean) {
+                if (!file.path.empty())
+                    OpenInEditorTab(tab, file, draft.options);
+                if (draft.language)
+                    SetEditorTabLanguage(tab, draft.language);
+            } else {
+                complete = RestoreEditorDraft(tab, std::move(draft)) && complete;
+            }
+        }
+        if (i == recovery.active)
+            selected = tab;
+    }
+    if (selected)
+        Activate(selected);
+    return complete;
+}
+
 LRESULT Workspace::Dispatch(UINT message, WPARAM wParam, LPARAM lParam) {
+    if (updateShutdown && message == updateShutdown)
+        return ReceiveUpdateShutdown(static_cast<UpdateShutdown>(wParam));
     switch (message) {
     case WM_CREATE: return Create() ? 0 : -1;
     case WM_SETFOCUS: if (active_) ActivateEditorTab(active_); return 0;

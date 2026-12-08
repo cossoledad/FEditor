@@ -63,7 +63,7 @@ public:
     bool WriteSearchHistory(const std::vector<SearchHistoryEntry>& entries) const;
     bool WriteDrafts(const std::vector<RecoveryDraft>& drafts, std::size_t active = 0);
     std::vector<Recovery> ReadRecoveries() const;
-    void RemoveRecovery(Recovery& recovery) const;
+    bool RemoveRecovery(Recovery& recovery) const;
     void Finish();
 
 private:

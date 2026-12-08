@@ -98,6 +98,14 @@ function Install-Package {
     try {
         $parent = Get-Process -Id $ownerPid -ErrorAction SilentlyContinue
         if ($parent -and !$parent.WaitForExit(60000)) { throw 'FEditor is still running.' }
+        $name = [IO.Path]::GetFileNameWithoutExtension($executable)
+        $timer = [Diagnostics.Stopwatch]::StartNew()
+        do {
+            $peers = @(Get-Process -Name $name -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $executable })
+            if (!$peers.Count) { break }
+            if ($timer.ElapsedMilliseconds -ge 60000) { throw 'Another FEditor instance is still running.' }
+            Start-Sleep -Milliseconds 200
+        } while ($true)
         $restart = $true
 
         $lockPath = Join-Path ([IO.Path]::GetDirectoryName($stage)) 'install.lock'

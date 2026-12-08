@@ -222,7 +222,7 @@
     {L"FEditor is up to date.", L"FEditor 已是最新版本。"},
     {L"Install {}? FEditor will restart and restore your workspace.", L"安装 {}？FEditor 将重启并恢复工作区。"},
     {L"Could not download or verify the update.", L"无法下载或验证更新。"},
-    {L"Could not keep the workspace. Save your documents before updating.", L"无法暂存工作区。请先保存文档再更新。"},
+    {L"Save your documents and close any other FEditor instances before updating.", L"请保存文档并关闭其他 FEditor 实例后再更新。"},
     {L"Could not install the update.", L"无法安装更新。"},
     {L"Read-only", L"只读"},
     {L"Save conflict", L"保存冲突"},
