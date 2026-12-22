@@ -2,10 +2,18 @@
 
 #include <filesystem>
 #include <string>
+#include <string_view>
 
 enum class UiLanguage { system, english, simplifiedChinese };
 
 inline constexpr int minEditorZoom = 50, maxEditorZoom = 200;
+
+// GDI exposes vertical East Asian fonts as @Family. Editor text is horizontal.
+constexpr std::wstring_view HorizontalFontFace(std::wstring_view face) {
+    while (face.starts_with(L'@'))
+        face.remove_prefix(1);
+    return face;
+}
 
 struct EditorSettings {
     bool wrap = true;

@@ -35,13 +35,14 @@ EditorSettings ReadEditorSettings(const std::filesystem::path& directory) {
     const auto zoom = GetPrivateProfileIntW(section, L"ZoomPercent", settings.zoomPercent, path.c_str());
     if (zoom >= minEditorZoom && zoom <= maxEditorZoom)
         settings.zoomPercent = static_cast<int>(zoom);
-    std::array<wchar_t, LF_FACESIZE> face{};
-    if (GetPrivateProfileStringW(section, L"FontFace", settings.fontFace.c_str(), face.data(),
-                                 static_cast<DWORD>(face.size()), path.c_str()))
-        settings.fontFace = face.data();
-    if (GetPrivateProfileStringW(section, L"ChineseFontFace", L"", face.data(),
-                                 static_cast<DWORD>(face.size()), path.c_str()))
-        settings.chineseFontFace = face.data();
+    const auto readFace = [&](const wchar_t* key, std::wstring& face) {
+        std::array<wchar_t, LF_FACESIZE> name{};
+        GetPrivateProfileStringW(section, key, L"", name.data(), static_cast<DWORD>(name.size()), path.c_str());
+        if (const auto horizontal = HorizontalFontFace(name.data()); !horizontal.empty())
+            face = horizontal;
+    };
+    readFace(L"FontFace", settings.fontFace);
+    readFace(L"ChineseFontFace", settings.chineseFontFace);
     return settings;
 }
 
@@ -57,8 +58,8 @@ bool SaveEditorSettings(const std::filesystem::path& directory, const EditorSett
         for (const auto& setting : settingsList)
             contents += std::format(L"{}={}\r\n", setting.key, settings.*setting.value ? 1 : 0);
         contents += std::format(L"Language={}\r\nFontFace={}\r\nFontSize={}\r\nChineseFontFace={}\r\nZoomPercent={}\r\n",
-                                static_cast<unsigned>(settings.uiLanguage), settings.fontFace, settings.fontSize,
-                                settings.chineseFontFace, settings.zoomPercent);
+                                static_cast<unsigned>(settings.uiLanguage), HorizontalFontFace(settings.fontFace),
+                                settings.fontSize, HorizontalFontFace(settings.chineseFontFace), settings.zoomPercent);
         return SaveText(directory / L"settings.ini", ToUtf8(contents), Encoding::utf16LE, true).status ==
             SaveStatus::saved;
     } catch (...) {

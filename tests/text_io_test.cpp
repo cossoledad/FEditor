@@ -533,6 +533,19 @@ void TestPortablePreferences() {
     } cleanup{directory, registry};
     Check(ReadEditorSettings(directory).chineseFontFace == L"Microsoft YaHei",
           "Default Chinese font must not depend on Latin font fallback.");
+    std::filesystem::create_directories(directory);
+    const auto profile = directory / L"settings.ini";
+    Check(SaveText(profile, "[Editor]\r\nFontFace=@宋体\r\nChineseFontFace=@Microsoft YaHei UI Light\r\n",
+                   Encoding::utf16LE).status == SaveStatus::saved, "Could not write legacy font settings.");
+    const auto legacy = ReadEditorSettings(directory);
+    Check(legacy.fontFace == L"宋体" && legacy.chineseFontFace == L"Microsoft YaHei UI Light",
+          "A vertical font alias survived loading or lost its family or weight.");
+    auto vertical = legacy;
+    vertical.chineseFontFace = L"@微软雅黑";
+    Check(SaveEditorSettings(directory, vertical), "Could not normalize a vertical font on save.");
+    wchar_t savedFace[LF_FACESIZE]{};
+    GetPrivateProfileStringW(L"Editor", L"ChineseFontFace", L"", savedFace, LF_FACESIZE, profile.c_str());
+    Check(std::wstring_view(savedFace) == L"微软雅黑", "Saved a vertical CJK font alias.");
     EditorSettings settings;
     settings.wrap = false;
     settings.tabsAtBottom = true;

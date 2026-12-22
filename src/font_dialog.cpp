@@ -53,10 +53,13 @@ struct FontDialog {
         CHOOSEFONTW picker{sizeof(picker)};
         picker.hwndOwner = dialog;
         picker.lpLogFont = &font;
-        picker.Flags = CF_SCREENFONTS | CF_INITTOLOGFONTSTRUCT | CF_NOSIZESEL |
+        picker.Flags = CF_SCREENFONTS | CF_INITTOLOGFONTSTRUCT | CF_NOSIZESEL | CF_NOVERTFONTS |
                        (chinese ? 0 : CF_FIXEDPITCHONLY);
         if (ChooseFontW(&picker)) {
-            (chinese ? settings.chineseFontFace : settings.fontFace) = font.lfFaceName;
+            const auto face = HorizontalFontFace(font.lfFaceName);
+            if (face.empty())
+                return;
+            (chinese ? settings.chineseFontFace : settings.fontFace) = face;
             Refresh(dialog);
         }
     }
