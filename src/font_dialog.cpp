@@ -49,7 +49,7 @@ struct FontDialog {
     void Choose(HWND dialog, bool chinese) {
         auto font = Font(dialog, chinese);
         if (chinese && settings.chineseFontFace.empty())
-            lstrcpynW(font.lfFaceName, L"Microsoft YaHei UI", LF_FACESIZE);
+            lstrcpynW(font.lfFaceName, L"Microsoft YaHei", LF_FACESIZE);
         CHOOSEFONTW picker{sizeof(picker)};
         picker.hwndOwner = dialog;
         picker.lpLogFont = &font;
@@ -74,7 +74,7 @@ INT_PTR CALLBACK FontDialogProc(HWND dialog, UINT message, WPARAM wParam, LPARAM
                 {IDC_FONT_CHINESE_CHOOSE, L"Choose"}, {IDC_FONT_RESET, L"Reset"},
                 {IDOK, L"OK"}, {IDCANCEL, L"Cancel"}})
             SetDlgItemTextW(dialog, id, Tr(label));
-        SetDlgItemTextW(dialog, IDC_FONT_CHINESE_PREVIEW, L"中文");
+        SetDlgItemTextW(dialog, IDC_FONT_CHINESE_PREVIEW, L"将要");
         SendDlgItemMessageW(dialog, IDC_FONT_SIZE, EM_SETLIMITTEXT, 2, 0);
         SetDlgItemInt(dialog, IDC_FONT_SIZE, data->settings.fontSize, FALSE);
         data->Refresh(dialog);

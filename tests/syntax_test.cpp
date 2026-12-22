@@ -4,6 +4,35 @@
 #include "Scintilla.h"
 #include "SciLexer.h"
 #include "syntax.h"
+#include "editor_fonts.h"
+#include "editor_settings.h"
+#include <dwrite.h>
+#include <wrl/client.h>
+
+bool CheckChineseLayout() {
+    using Microsoft::WRL::ComPtr;
+    ComPtr<IDWriteFactory> factory;
+    ComPtr<IDWriteTextFormat> format;
+    ComPtr<IDWriteTextLayout> layout;
+    if (FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
+                                   reinterpret_cast<IUnknown**>(factory.GetAddressOf()))) ||
+        FAILED(factory->CreateTextFormat(L"Consolas", nullptr, DWRITE_FONT_WEIGHT_NORMAL,
+            DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 16, L"en-US", &format)) ||
+        FAILED(factory->CreateTextLayout(L"A将要B", 4, format.Get(), 150, 40, &layout)))
+        return false;
+    SetChineseEditorFace(EditorSettings{}.chineseFontFace);
+    ApplyChineseEditorFace(layout.Get(), L"A将要B");
+    wchar_t name[64]{};
+    for (UINT32 i = 0; i < 4; ++i) {
+        const bool chinese = i == 1 || i == 2;
+        if (FAILED(layout->GetFontFamilyName(i, name, 64)) ||
+            std::wstring_view(name) != (chinese ? L"Microsoft YaHei" : L"Consolas") ||
+            FAILED(layout->GetLocaleName(i, name, 64)) ||
+            lstrcmpiW(name, chinese ? L"zh-CN" : L"en-US") != 0)
+            return false;
+    }
+    return true;
+}
 
 int main() {
     const auto instance = GetModuleHandleW(nullptr);
@@ -25,6 +54,9 @@ int main() {
         std::cerr << "Wrong style for " << token << ": expected " << expected << ", got " << actual << '\n';
         return false;
     };
+    const bool fonts = CheckChineseLayout();
+    if (!fonts)
+        std::cerr << "Unexpected DirectWrite font or locale for Chinese text.\n";
     bool passed =
         check(Language::html, "<p class=\"lead\">Hi</p>", "class", SCE_H_ATTRIBUTE) &&
         check(Language::html, "<script>const x = [1];</script>", "const", SCE_HJ_KEYWORD) &&
@@ -56,5 +88,5 @@ int main() {
     }
     DestroyWindow(editor);
     Scintilla_ReleaseResources();
-    return passed ? 0 : 1;
+    return passed && fonts ? 0 : 1;
 }

@@ -45,6 +45,7 @@ void TextViewportIndex::EndLine() {
     if (column_ == maxWidth_)
         ++maxWidthCount_;
     column_ = 0;
+    blockHasTab_ = false;
     checkpointByte_ = byte_;
 }
 
@@ -62,10 +63,12 @@ void TextViewportIndex::Append(std::string_view utf8) {
             continue;
         }
         if (byte_ - checkpointByte_ >= checkpointStride) {
-            checkpoints_.push_back({widths_.size(), byte_, column_});
+            checkpoints_.push_back({widths_.size(), byte_, column_, blockHasTab_});
+            blockHasTab_ = false;
             checkpointByte_ = byte_;
         }
         lastWasCr_ = false;
+        blockHasTab_ |= byte == '\t';
         const auto [length, cells] = Glyph(utf8, i, column_);
         i += length;
         byte_ += length;
@@ -74,6 +77,102 @@ void TextViewportIndex::Append(std::string_view utf8) {
 }
 
 void TextViewportIndex::Finish() { EndLine(); }
+
+// Rebuild the blocks touching the edit, including a few bytes of UTF-8 context.
+// Subsequent blocks only shift. The first tab absorbs any change in alignment.
+bool TextViewportIndex::EditLine(const Read& read, std::size_t line, std::size_t begin, std::size_t end,
+                                 std::size_t position, std::size_t removed, std::size_t added) {
+    if (position < begin || position + added > end || end - begin < 2 * checkpointStride ||
+        end - begin >= wideLine || Width(line) >= wideLine || added > checkpointStride)
+        return false;
+    const auto byByte = [](std::size_t byte, const Checkpoint& point) { return byte < point.byte; };
+    const auto left = std::upper_bound(checkpoints_.begin(), checkpoints_.end(),
+                                       position - std::min(position - begin, std::size_t{4}), byByte);
+    const auto right = std::upper_bound(left, checkpoints_.end(), position + removed + 4, byByte);
+    const auto delta = static_cast<std::ptrdiff_t>(added) - static_cast<std::ptrdiff_t>(removed);
+    const auto oldWidth = Width(line);
+    const auto start = left != checkpoints_.begin() && (left - 1)->line == line ?
+        *(left - 1) : Checkpoint{line, begin, 0, false};
+    const bool hasNext = right != checkpoints_.end() && right->line == line;
+    const auto stop = hasNext ? right->byte + delta : end;
+    if (stop < start.byte || stop > end)
+        return false;
+    const auto bytes = read(start.byte, stop - start.byte);
+    if (bytes.size() != stop - start.byte || bytes.find_first_of("\r\n") != std::string_view::npos)
+        return false;
+    auto column = start.column;
+    auto last = start.byte;
+    bool tab = false;
+    std::vector<Checkpoint> rebuilt;
+    for (std::size_t i = 0; i < bytes.size();) {
+        if (start.byte + i - last >= checkpointStride) {
+            last = start.byte + i;
+            rebuilt.push_back({line, last, column, tab});
+            tab = false;
+        }
+        tab |= bytes[i] == '\t';
+        const auto [size, advance] = Glyph(bytes, i, column);
+        column += advance;
+        i += size;
+    }
+    if (hasNext)
+        rebuilt.push_back({line, stop, column, tab});
+    auto offset = static_cast<std::int64_t>(column) - static_cast<std::int64_t>(hasNext ? right->column : oldWidth);
+    const auto initialShift = offset;
+    const auto resume = right + (hasNext ? 1 : 0);
+    auto at = resume;
+    auto previous = stop;
+    for (; at != checkpoints_.end() && at->line == line && offset % 4; ++at) {
+        if (at->tabBefore) {
+            const auto block = read(previous, at->byte + delta - previous);
+            if (block.size() != at->byte + delta - previous)
+                return false;
+            for (std::size_t i = 0; i < block.size();) {
+                const auto [size, advance] = Glyph(block, i, column);
+                column += advance;
+                i += size;
+            }
+            offset = static_cast<std::int64_t>(column) - static_cast<std::int64_t>(at->column);
+            break;
+        }
+        column = at->column + offset;
+        previous = at->byte + delta;
+    }
+    auto width = oldWidth + offset;
+    if (previous < end && offset % 4 && (at == checkpoints_.end() || at->line != line)) {
+        const auto tail = read(previous, end - previous);
+        if (tail.size() != end - previous)
+            return false;
+        width = column;
+        for (std::size_t i = 0; i < tail.size();) {
+            const auto [size, advance] = Glyph(tail, i, width);
+            width += advance;
+            i += size;
+        }
+    }
+    if (width >= wideLine)
+        return false;
+    for (auto it = resume; it != checkpoints_.end(); ++it) {
+        it->byte += delta;
+        if (it->line == line)
+            it->column += it < at ? initialShift : offset;
+    }
+    checkpoints_.insert(checkpoints_.erase(left, resume), rebuilt.begin(), rebuilt.end());
+    widths_[line] = static_cast<std::uint32_t>(width);
+    if (oldWidth == maxWidth_)
+        --maxWidthCount_;
+    if (width > maxWidth_) {
+        maxWidth_ = width;
+        maxWidthCount_ = 0;
+    }
+    if (width == maxWidth_)
+        ++maxWidthCount_;
+    if (!maxWidthCount_) {
+        maxWidth_ = *std::max_element(widths_.begin(), widths_.end());
+        maxWidthCount_ = std::count(widths_.begin(), widths_.end(), maxWidth_);
+    }
+    return true;
+}
 
 void TextViewportIndex::ReplaceLines(std::size_t first, std::size_t last, std::size_t begin, std::size_t end,
                                      std::string_view utf8) {

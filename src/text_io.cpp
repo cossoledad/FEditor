@@ -292,8 +292,40 @@ LoadResult LoadText(const std::filesystem::path& path, Loader loader,
     return result;
 }
 
+LoadResult LoadSnapshot(const TextSource& source, Loader loader) {
+    LoadResult result;
+    result.viewport = std::make_shared<TextViewportIndex>();
+    LineInfo lines;
+    std::string buffer(std::min(source.size, chunkSize), '\0');
+    while (result.length < source.size) {
+        const auto size = std::min(buffer.size(), source.size - result.length);
+        if (!source.read(result.length, std::span(buffer).first(size)))
+            return {};
+        const auto count = CompleteBytes({buffer.data(), size}, Encoding::mixedUtf8,
+                                         result.length + size == source.size);
+        const std::string_view bytes(buffer.data(), count);
+        if (!count || loader->AddData(bytes.data(), bytes.size()) != SC_STATUS_OK)
+            return {};
+        lines.Scan(bytes, result);
+        result.viewport->Append(bytes);
+        result.length += count;
+    }
+    result.longestLine = std::max(result.longestLine, lines.lineLength);
+    result.viewport->Finish();
+    result.loader = std::move(loader);
+    return result;
+}
+
 SaveResult SaveText(const std::filesystem::path& path, std::string_view text, Encoding encoding,
                     bool writeBom, const FileSnapshot* expected) {
+    return SaveStream(path, {text.size(), [text](std::size_t offset, std::span<char> bytes) {
+        text.copy(bytes.data(), bytes.size(), offset);
+        return true;
+    }}, encoding, writeBom, expected);
+}
+
+SaveResult SaveStream(const std::filesystem::path& path, const TextSource& source, Encoding encoding,
+                      bool writeBom, const FileSnapshot* expected) {
     try {
         if (expected) {
             const auto current = SnapshotFile(path);
@@ -314,9 +346,14 @@ SaveResult SaveText(const std::filesystem::path& path, std::string_view text, En
         if (writeBom)
             file.Write(Bom(encoding));
 
-        while (!text.empty()) {
-            auto length = std::min(chunkSize, text.size());
-            while (encoding != Encoding::mixedUtf8 && length < text.size() && length > 0 && IsContinuation(text[length]))
+        std::vector<char> buffer(std::min(chunkSize + 1, source.size));
+        for (std::size_t offset = 0; offset < source.size;) {
+            const auto requested = std::min(chunkSize + 1, source.size - offset);
+            if (!source.read(offset, std::span(buffer).first(requested)))
+                throw TextError{Tr(L"Could not read the document to save it.")};
+            const std::string_view text(buffer.data(), requested);
+            auto length = std::min(chunkSize, requested);
+            while (encoding != Encoding::mixedUtf8 && length < requested && length > 0 && IsContinuation(text[length]))
                 --length;
             if (!length)
                 throw TextError{Tr(L"The document contains invalid Unicode text.")};
@@ -338,7 +375,7 @@ SaveResult SaveText(const std::filesystem::path& path, std::string_view text, En
                     file.Write(utf16);
                 }
             }
-            text.remove_prefix(length);
+            offset += length;
         }
         if (!FlushFileBuffers(file.handle) || !file.Close())
             throw TextError{Tr(L"Could not finish writing the temporary file.")};

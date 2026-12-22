@@ -24,6 +24,7 @@
 #include "Scintilla.h"
 #include "document_format.h"
 #include "binary_view.h"
+#include "background_writer.h"
 #include "editor_tab.h"
 #include "editor_fonts.h"
 #include "utf8_unit.h"
@@ -47,6 +48,7 @@ using Position = Sci_Position;
 using Path = std::filesystem::path;
 constexpr wchar_t windowClass[] = L"FEditor.EditorTab";
 constexpr wchar_t findWindowClass[] = L"FEditor.FindWindow";
+constexpr UINT saveProgress = WM_APP + 71;
 constexpr UINT findWindowLayout = WM_APP + 70;
 
 LRESULT CALLBACK FindWindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
@@ -203,6 +205,9 @@ INT_PTR CALLBACK LineDialogProc(HWND dialog, UINT message, WPARAM wParam, LPARAM
     return FALSE;
 }
 
+// Unique within this UI thread. Each workspace uses a separate journal namespace.
+std::uint64_t nextDraftId = 0;
+
 class Editor {
 public:
     HWND window = nullptr;
@@ -210,10 +215,14 @@ public:
 
     LRESULT Dispatch(UINT message, WPARAM wParam, LPARAM lParam);
     void Open(DocumentPath file, OpenOptions options = {}, bool discardConfirmed = false);
-    bool MatchesFile(const DocumentPath& file) const { return document_.Matches(file); }
+    bool MatchesFile(const DocumentPath& file) const {
+        return document_.Matches(file) || (saving_.Running() && savingTo_.SameFile(file));
+    }
+    bool FlushSave() { return !saving_.Running() || FinishSave(true); }
     SessionTab Session() const;
-    std::optional<std::size_t> DraftSize() const;
-    std::optional<RecoveryDraft> CaptureDraft(std::size_t limit) const;
+    RecoveryDraft CaptureDraft(const SessionStore& store);
+    void RestoreView(ViewPosition view);
+    void DraftWarning(bool failed) { draftWarning_ = failed; UpdateStatus(); }
     bool RestoreDraft(RecoveryDraft draft);
     void SetLanguage(std::optional<Language> language);
     void UpdateHistoryMenu();
@@ -257,6 +266,24 @@ private:
     std::future<FormatResult> formatting_;
     std::stop_source stopFormatting_;
     DocumentFile document_;
+    struct SaveOutcome { SaveResult result; DocumentFile document; bool copy = false; };
+    BackgroundWriter<SaveOutcome> saving_;
+    DocumentPath savingTo_;
+    std::optional<Encoding> savingEncoding_;
+    std::shared_ptr<std::uint64_t> revision_ = std::make_shared<std::uint64_t>(0);
+    TextSource Source() const;
+    const std::uint64_t documentId_ = ++nextDraftId;
+    DraftBase draftBase_;
+    bool draftWarning_ = false;
+    std::optional<ViewPosition> pendingView_;
+    std::optional<ViewportRows::Location> restoreAnchor_;
+    bool reverseSelection_ = false;
+    ViewPosition View() const;
+    void Changed(const SCNotification& change);
+    bool AttachDocument(LoadResult result, RecoveryDraft* draft);
+    bool FinishSave(bool wait);
+    bool StartSave(DocumentPath destination, std::optional<Encoding> conversion,
+                   std::optional<FileSnapshot> confirmed = {}, std::optional<std::string> copy = {});
     unsigned untitledNumber_ = 1;
     bool recovered_ = false;
     Path recoveredSource_;
@@ -927,7 +954,9 @@ void Editor::UpdateStatus() {
         if (selection.second > selection.first)
             detail += L"  ·  " + TrFormat(L"{} selected", DisplayBytes(selection.second - selection.first));
     }
-    if (loading_.valid())
+    if (saving_.Running())
+        detail += Tr(L"    ·    Saving…");
+    else if (loading_.valid())
         detail += Tr(L"    ·    Opening ") + document_.PendingPath().filename().wstring() + L"…";
     else {
         if (!searchStatus_.empty())
@@ -935,6 +964,8 @@ void Editor::UpdateStatus() {
         if (!formatStatus_.empty())
             detail += L"    ·    " + formatStatus_;
     }
+    if (draftWarning_)
+        detail += std::wstring(L"    ·    ") + Tr(L"Draft not saved");
     const auto encoding = binarySize_ ? std::wstring{} : std::wstring(EncodingName(document_.TextEncoding())) +
         L"  ·  " + (eol == SC_EOL_LF ? L"LF" : eol == SC_EOL_CR ? L"CR" : L"CRLF");
     matchList_.Update(matches_ ? matches_->Size() : 0, searchStatus_);
@@ -970,7 +1001,7 @@ void Editor::UpdateMenu() {
     const auto enable = [&](UINT command, bool enabled) {
         EnableMenuItem(menu, command, MF_BYCOMMAND | (enabled ? MF_ENABLED : MF_GRAYED));
     };
-    const bool ready = !loading_.valid();
+    const bool ready = !loading_.valid() && !saving_.Running();
     enable(printDocument, ready);
     const auto selected = viewport_ ? viewportSelection_.value_or(std::pair<Position, Position>{}) :
         std::pair{Sci(SCI_GETSELECTIONSTART), Sci(SCI_GETSELECTIONEND)};
@@ -985,6 +1016,7 @@ void Editor::UpdateMenu() {
     for (const auto command : {saveFile, saveFileAs, cut, paste})
         enable(command, editable);
     enable(showReplace, editable && !viewport_);
+    EnableWindow(expandReplaceButton_, editable && !viewport_);
     UpdateHistoryMenu();
     for (std::size_t i = 0; i < std::size(saveEncodings); ++i)
         enable(static_cast<UINT>(firstSaveEncoding + i), editable && document_.TextEncoding() != Encoding::mixedUtf8);
@@ -1092,52 +1124,138 @@ void Editor::WorkspaceChanged() {
 }
 
 bool Editor::IsEmpty() const {
-    return FilePath().empty() && document_.FailedPath().empty() && !loading_.valid() && !Dirty();
+    return FilePath().empty() && document_.FailedPath().empty() && !loading_.valid() && !saving_.Running() && !Dirty();
 }
 
 bool Editor::ConfirmClose() {
     return loading_.valid() || ConfirmDiscard();
 }
 
+ViewPosition Editor::View() const {
+    if (pendingView_)
+        return *pendingView_;
+    const auto get = [&](UINT command) { return static_cast<std::uint64_t>(Sci(command)); };
+    if (viewport_) {
+        const auto here = SourcePosition(Sci(SCI_GETCURRENTPOS));
+        const auto [start, end] = viewportSelection_.value_or(std::pair{here, here});
+        auto top = viewportRows_.Locate(*viewport_, topRow_);
+        if (!viewportRows_.WrapColumns())
+            top.column = leftColumn_;
+        if (restoreAnchor_)
+            top = *restoreAnchor_;
+        return {static_cast<std::uint64_t>(reverseSelection_ ? end : start),
+                static_cast<std::uint64_t>(reverseSelection_ ? start : end), top.line, top.column};
+    }
+    if (binarySize_)
+        return {get(SCI_GETANCHOR), get(SCI_GETCURRENTPOS), topRow_, get(SCI_GETXOFFSET)};
+    const auto row = get(SCI_GETFIRSTVISIBLELINE);
+    const auto line = static_cast<std::uint64_t>(Sci(SCI_DOCLINEFROMVISIBLE, row));
+    const auto subline = row - Sci(SCI_VISIBLEFROMDOCLINE, line);
+    return {get(SCI_GETANCHOR), get(SCI_GETCURRENTPOS), line, get(SCI_GETXOFFSET), subline};
+}
+
+void Editor::RestoreView(ViewPosition view) {
+    if (loading_.valid()) {
+        pendingView_ = view;
+        return;
+    }
+    pendingView_.reset();
+    if (binarySize_) {
+        topRow_ = std::min(view.top, ScrollLimit(false));
+        RenderHexWindow();
+    }
+    const auto length = static_cast<std::uint64_t>(Doc(SCI_GETLENGTH));
+    const auto start = static_cast<Position>(std::min(view.anchor, length));
+    const auto end = static_cast<Position>(std::min(view.caret, length));
+    if (viewport_) {
+        viewportSelection_ = std::minmax(start, end);
+        reverseSelection_ = start > end;
+        const auto line = std::min<std::size_t>(view.top, viewport_->Lines() - 1);
+        leftColumn_ = viewportRows_.WrapColumns() ? 0 : std::min(view.left, viewport_->MaxWidth());
+        topRow_ = viewportRows_.Row(*viewport_, line, view.left);
+        if (settings_.wrap && !viewportRows_.WrapColumns())
+            restoreAnchor_ = ViewportRows::Location{line, view.left};
+        RenderViewport();
+    } else {
+        Sci(SCI_SETSEL, start, end);
+        if (!binarySize_)
+            Sci(SCI_SCROLLVERTICAL, std::min<std::uint64_t>(view.top, Sci(SCI_GETLINECOUNT) - 1),
+                std::min(view.subline, length));
+        Sci(SCI_SETXOFFSET, std::min<std::uint64_t>(view.left, INT_MAX));
+    }
+    UpdateStatus();
+}
+
 SessionTab Editor::Session() const {
-    return loading_.valid() ? SessionTab{document_.PendingPath(), document_.PendingOptions(), languageOverride_} :
-        SessionTab{FilePath(), document_.CurrentOptions(), languageOverride_};
+    return loading_.valid() ? SessionTab{document_.PendingPath(), document_.PendingOptions(), languageOverride_,
+                                         pendingView_.value_or(ViewPosition{})} :
+        SessionTab{FilePath(), document_.CurrentOptions(), languageOverride_, View()};
 }
 
-std::optional<std::size_t> Editor::DraftSize() const {
-    if (!Dirty() || binarySize_)
-        return std::nullopt;
-    return static_cast<std::size_t>(Doc(SCI_GETLENGTH));
+void Editor::Changed(const SCNotification& change) {
+    ++*revision_;
+    if (draftBase_.id)
+        draftBase_.Edit(change.position, change.modificationType & SC_MOD_INSERTTEXT ? change.length : 0,
+                        Doc(SCI_GETLENGTH));
 }
 
-std::optional<RecoveryDraft> Editor::CaptureDraft(std::size_t limit) const {
-    const auto size = DraftSize();
-    if (!size || *size > limit)
-        return std::nullopt;
-    const auto pointer = reinterpret_cast<const char*>(Doc(SCI_GETCHARACTERPOINTER));
-    if (!pointer && *size)
-        return std::nullopt;
-    return RecoveryDraft{FilePath().empty() ? recoveredSource_ : FilePath(), document_.TextEncoding(),
-        document_.HasBom(), static_cast<int>(Sci(SCI_GETEOLMODE)), languageOverride_,
-        std::string(pointer ? pointer : "", *size), untitledNumber_};
+RecoveryDraft Editor::CaptureDraft(const SessionStore& store) {
+    RecoveryDraft draft;
+    draft.documentId = documentId_;
+    const auto session = Session();
+    draft.source = session.path;
+    draft.options = session.options;
+    draft.language = session.language;
+    draft.view = session.view;
+    draft.untitledNumber = session.path.empty() ? untitledNumber_ : 0;
+    if (!Dirty() || binarySize_) {
+        draft.clean = true;
+        return draft;
+    }
+    draft.source = FilePath().empty() ? recoveredSource_ : FilePath();
+    draft.encoding = document_.TextEncoding();
+    draft.hasBom = document_.HasBom();
+    draft.eol = static_cast<int>(Sci(SCI_GETEOLMODE));
+    const auto source = Source();
+    if (source.size <= inlineDraftLimit) {
+        draftBase_ = {};
+    } else {
+        auto base = draftBase_;
+        base.suffix = std::min(base.suffix, base.size - base.prefix);
+        if (!store.HasBase(base.id) || base.prefix + base.suffix > source.size ||
+            source.size - base.prefix - base.suffix > inlineDraftLimit) {
+            draftBase_ = {++nextDraftId, source.size, source.size, source.size};
+            draft.base = {draftBase_.id, source.size, source.size, 0};
+            draft.snapshot = source;
+            return draft;
+        }
+        draft.base = base;
+    }
+    draft.text.resize(source.size - draft.base.prefix - draft.base.suffix);
+    if (!source.read(draft.base.prefix, draft.text))
+        throw std::runtime_error("Draft snapshot unavailable");
+    return draft;
 }
 
 bool Editor::RestoreDraft(RecoveryDraft draft) {
     if (!IsEmpty())
         return false;
-    recovered_ = true;
-    recoveredSource_ = std::move(draft.source);
-    document_.SetDraftEncoding(draft.encoding, draft.hasBom);
-    languageOverride_ = draft.language;
-    if (!languageOverride_ && !recoveredSource_.empty())
-        extensionLanguage_ = DetectLanguage(recoveredSource_);
-    Sci(SCI_SETEOLMODE, draft.eol);
-    if (!draft.text.empty())
-        Sci(SCI_ADDTEXT, draft.text.size(), reinterpret_cast<LPARAM>(draft.text.data()));
-    Sci(SCI_SETSEL, 0, 0);
-    RefreshLanguage(true);
-    UpdateTitle();
-    return true;
+    try {
+        const auto size = draft.Size();
+        const auto flags = (size >= INT_MAX / 2u ? SC_DOCUMENTOPTION_TEXT_LARGE : 0) |
+                           (size >= sectionedDocumentThreshold ? SC_DOCUMENTOPTION_STYLES_NONE : 0);
+        Loader loader(reinterpret_cast<Scintilla::ILoader*>(Sci(SCI_CREATELOADER, 0, flags)));
+        if (!loader)
+            return false;
+        auto result = LoadDraft(draft, std::move(loader));
+        if (!result.loader)
+            return false;
+        result.eolMode = draft.eol;
+        pendingView_ = draft.view;
+        return AttachDocument(std::move(result), &draft);
+    } catch (...) {
+        return false;
+    }
 }
 
 void Editor::SetLanguage(std::optional<Language> language) {
@@ -1200,17 +1318,19 @@ void Editor::Error(const std::wstring& text) const {
 }
 
 bool Editor::ConfirmDiscard() {
+    if (!FlushSave())
+        return false;
     if (!Dirty())
         return true;
     const auto& path = FilePath().empty() ? recoveredSource_ : FilePath();
     const auto prompt = TrFormat(L"Save changes to {}?", path.empty() ? UntitledName() : path.filename().wstring());
     const auto choice = MessageBoxW(Owner(), prompt.c_str(),
                                     L"FEditor", MB_YESNOCANCEL | MB_ICONQUESTION);
-    return choice == IDNO || (choice == IDYES && Save(false));
+    return choice == IDNO || (choice == IDYES && Save(false) && FlushSave());
 }
 
 void Editor::Open(DocumentPath file, OpenOptions options, bool discardConfirmed) {
-    if (file.path.empty() || loading_.valid())
+    if (file.path.empty() || loading_.valid() || saving_.Running())
         return;
     if (FileInOtherTab(file)) {
         Error(Tr(L"File already open."));
@@ -1271,6 +1391,7 @@ void Editor::FinishOpen() {
     }
     if (!result.loader && !result.binarySize) {
         document_.OpenFailed();
+        pendingView_.reset();
         UpdateTitle();
         UpdateMenu();
         UpdateStatus();
@@ -1280,6 +1401,10 @@ void Editor::FinishOpen() {
             loadError_ = std::move(result.error);
         return;
     }
+    AttachDocument(std::move(result), nullptr);
+}
+
+bool Editor::AttachDocument(LoadResult result, RecoveryDraft* draft) {
     ResetMatchIndex();
     StopFind();
     StopReplace();
@@ -1298,21 +1423,32 @@ void Editor::FinishOpen() {
             UpdateMenu();
             UpdateStatus();
             Error(Tr(L"Could not create the large file view."));
-            return;
+            return false;
         }
     } else if (!sectioned) {
         LeaveSectionedView();
     }
-    document_.Opened(result);
-    recovered_ = false;
-    recoveredSource_.clear();
+    ++*revision_;
+    draftBase_ = {};
+    restoreAnchor_.reset();
+    reverseSelection_ = false;
+    recovered_ = draft != nullptr;
+    if (draft) {
+        recoveredSource_ = draft->source;
+        document_.SetDraftEncoding(draft->encoding, draft->hasBom);
+        languageOverride_ = draft->language;
+    } else {
+        document_.Opened(result);
+        recoveredSource_.clear();
+    }
     loadError_.clear();
     binarySize_ = result.binarySize;
     topRow_ = renderedHexRow_ = 0;
     automaticSyntax_ = result.longestLine < longLineHighlightLimit;
     syntaxOverride_.reset();
-    extensionLanguage_ = DetectLanguage(FilePath());
-    SendMessageW(Owner(), editorFileOpened, reinterpret_cast<WPARAM>(window), 0);
+    extensionLanguage_ = DetectLanguage(draft ? recoveredSource_ : FilePath());
+    if (!draft)
+        SendMessageW(Owner(), editorFileOpened, reinterpret_cast<WPARAM>(window), 0);
     if ((binarySize_ || sectioned) && replaceVisible_)
         ShowFind(true);
     highlighted_ = false;
@@ -1325,8 +1461,10 @@ void Editor::FinishOpen() {
         Sci(SCI_SETVSCROLLBAR, 0);
         Layout();
         RenderHexWindow();
+        if (pendingView_)
+            RestoreView(*pendingView_);
         QueryChanged();
-        return;
+        return true;
     }
     const auto doc = reinterpret_cast<LPARAM>(result.loader.release()->ConvertToDocument());
     if (sectioned) {
@@ -1361,7 +1499,10 @@ void Editor::FinishOpen() {
     ConfigureDocument();
     if (sectioned)
         UpdateViewport();
+    if (pendingView_)
+        RestoreView(*pendingView_);
     QueryChanged();
+    return true;
 }
 
 void Editor::RefreshLanguage(bool force) {
@@ -1397,7 +1538,7 @@ void Editor::RefreshLanguage(bool force) {
 
 bool Editor::FormatAvailable() const {
     const auto language = language_;
-    return !loading_.valid() && !formatting_.valid() && !binarySize_ &&
+    return !loading_.valid() && !saving_.Running() && !formatting_.valid() && !binarySize_ &&
            document_.TextEncoding() != Encoding::mixedUtf8 && CanFormat(language) &&
            (!storage_ || language == Language::json);
 }
@@ -1488,14 +1629,7 @@ void Editor::FinishFormat() {
             Error(Tr(L"Choose a different file for the formatted copy."));
             return;
         }
-        const auto saved = SaveText(destination.path, result.text, document_.TextEncoding(),
-                                    document_.HasBom(), &destination.snapshot);
-        if (saved.status != SaveStatus::saved) {
-            Error(saved.status == SaveStatus::conflict ? Tr(L"Destination changed. Choose it again.") :
-                                                        saved.error);
-            return;
-        }
-        Open(std::move(destination), OpenOptions{document_.TextEncoding()});
+        StartSave(std::move(destination), {}, {}, std::move(result.text));
         return;
     }
     const auto location = [&](LRESULT position) {
@@ -1570,34 +1704,98 @@ bool Editor::FileInOtherTab(const DocumentPath& file) const {
                         reinterpret_cast<LPARAM>(&file)) != 0;
 }
 
+TextSource Editor::Source() const {
+    // Never pass a gap-buffer pointer to a worker or move the gap to take a snapshot.
+    return {static_cast<std::size_t>(Doc(SCI_GETLENGTH)),
+        [this, alive = std::weak_ptr(revision_), version = *revision_](std::size_t offset, std::span<char> data) {
+            const auto current = alive.lock();
+            if (!current || *current != version)
+                return false;
+            const auto gap = static_cast<std::size_t>(Doc(SCI_GETGAPPOSITION));
+            while (!data.empty()) {
+                const auto size = offset < gap ? std::min(gap - offset, data.size()) : data.size();
+                const auto bytes = reinterpret_cast<const char*>(Doc(SCI_GETRANGEPOINTER, offset, size));
+                if (!bytes)
+                    return false;
+                std::memcpy(data.data(), bytes, size);
+                offset += size;
+                data = data.subspan(size);
+            }
+            return true;
+        }};
+}
+
 bool Editor::Save(bool as, std::optional<Encoding> conversion) {
-    if (loading_.valid() || binarySize_ || (conversion && document_.TextEncoding() == Encoding::mixedUtf8))
+    if (saving_.Running() || loading_.valid() || binarySize_ || (conversion && document_.TextEncoding() == Encoding::mixedUtf8))
         return false;
     const auto suggestion = !FilePath().empty() ? FilePath().filename() :
         recovered_ && !recoveredSource_.empty() ? Path(Tr(L"Recovered ") + recoveredSource_.filename().wstring()) :
         Path(UntitledName() + L".txt");
-    const auto chooseDestination = [&] { return DocumentPath::Inspect(ChoosePath(true, suggestion)); };
-    auto destination = as || FilePath().empty() ? chooseDestination() : DocumentPath::Inspect(FilePath());
-    std::optional<FileSnapshot> confirmed;
-    while (!destination.path.empty()) {
-        if (FileInOtherTab(destination)) {
-            Error(Tr(L"Destination already open."));
+    auto destination = DocumentPath::Inspect(as || FilePath().empty() ? ChoosePath(true, suggestion) : FilePath());
+    return StartSave(std::move(destination), conversion);
+}
+
+bool Editor::StartSave(DocumentPath destination, std::optional<Encoding> conversion,
+                       std::optional<FileSnapshot> confirmed, std::optional<std::string> copy) {
+    if (destination.path.empty())
+        return false;
+    if (FileInOtherTab(destination)) {
+        Error(Tr(L"Destination already open."));
+        return false;
+    }
+    StopReplace();
+    InvalidateFormat();
+    savingTo_ = destination;
+    savingEncoding_ = conversion;
+    Doc(SCI_SETREADONLY, 1);
+    try {
+        saving_.Start(window, saveProgress,
+            [this, document = document_, source = Source(), destination = std::move(destination),
+             confirmed, conversion, copy = std::move(copy)]() mutable {
+                if (copy) {
+                    auto result = SaveText(destination.path, *copy, document.TextEncoding(),
+                                           document.HasBom(), &destination.snapshot);
+                    return SaveOutcome{std::move(result), {}, true};
+                }
+                TextSource stream{source.size, [&](std::size_t offset, std::span<char> data) {
+                    return saving_.Read(source, offset, data);
+                }};
+                auto result = document.SaveFrom(destination, stream, confirmed ? &*confirmed : nullptr, conversion);
+                return SaveOutcome{std::move(result), std::move(document)};
+            });
+    } catch (...) {
+        Doc(SCI_SETREADONLY, 0);
+        Error(Tr(L"Could not save the document."));
+        return false;
+    }
+    UpdateMenu();
+    UpdateStatus();
+    return true;
+}
+
+bool Editor::FinishSave(bool wait) {
+    while (saving_.Running()) {
+        if (!wait && !saving_.Poll())
             return false;
+        auto [saved, document, copy] = saving_.Wait();
+        Doc(SCI_SETREADONLY, 0);
+        const auto destination = std::exchange(savingTo_, {});
+        const auto conversion = savingEncoding_;
+        if (copy) {
+            UpdateMenu();
+            UpdateStatus();
+            if (saved.status != SaveStatus::saved) {
+                Error(saved.status == SaveStatus::conflict ? Tr(L"Destination changed. Choose it again.") : saved.error);
+                return false;
+            }
+            if (!wait)
+                Open(destination, OpenOptions{document_.TextEncoding()});
+            return true;
         }
-        const auto length = static_cast<std::size_t>(Doc(SCI_GETLENGTH));
-        const auto pointer = reinterpret_cast<const char*>(Doc(SCI_GETCHARACTERPOINTER));
-        if (!pointer && length) {
-            Error(Tr(L"Could not read the document to save it."));
-            return false;
-        }
-        const bool pathChanged = FilePath() != destination.path;
-        const auto saved = document_.Save(destination, {pointer ? pointer : "", length},
-                                          confirmed ? &*confirmed : nullptr, conversion);
         if (saved.status == SaveStatus::saved) {
+            document_ = std::move(document);
             recovered_ = false;
             recoveredSource_.clear();
-            if (pathChanged)
-                InvalidateFormat();
             extensionLanguage_ = DetectLanguage(FilePath());
             RefreshLanguage();
             Doc(SCI_SETSAVEPOINT);
@@ -1607,8 +1805,10 @@ bool Editor::Save(bool as, std::optional<Encoding> conversion) {
             SendMessageW(Owner(), editorFileOpened, reinterpret_cast<WPARAM>(window), 0);
             return true;
         }
+        UpdateMenu();
+        UpdateStatus();
         if (saved.status == SaveStatus::failed) {
-            Error(saved.error);
+            Error(saved.error.empty() ? Tr(L"Could not save the document.") : saved.error);
             return false;
         }
         const bool canReload = document_.Current().SameFile(destination);
@@ -1617,18 +1817,18 @@ bool Editor::Save(bool as, std::optional<Encoding> conversion) {
             Open(DocumentPath::Inspect(FilePath()), document_.CurrentOptions(), true);
             return false;
         case ConflictChoice::saveAs:
-            destination = chooseDestination();
-            confirmed.reset();
+            if (!Save(true, conversion))
+                return false;
             break;
         case ConflictChoice::overwrite:
-            destination.snapshot = saved.snapshot;
-            confirmed = saved.snapshot;
+            if (!StartSave({destination.path, saved.snapshot}, conversion, saved.snapshot))
+                return false;
             break;
         default:
             return false;
         }
     }
-    return false;
+    return true;
 }
 
 void Editor::ConvertEol(int mode) {
@@ -2791,6 +2991,8 @@ void Editor::ShowRange(Position start, Position end) {
         Sci(SCI_SCROLLCARET);
         return;
     }
+    restoreAnchor_.reset();
+    reverseSelection_ = false;
     viewportSelection_ = {start, end};
     const auto row = RowAtPosition(start);
     if (row < topRow_ || row >= topRow_ + rowsOnScreen_) {
@@ -2893,6 +3095,8 @@ std::uint64_t Editor::RowAtPosition(Position source) const {
 
 void Editor::CaptureViewportSelection() {
     const std::pair<Position, Position> local{Sci(SCI_GETSELECTIONSTART), Sci(SCI_GETSELECTIONEND)};
+    if (local.first != local.second)
+        reverseSelection_ = Sci(SCI_GETANCHOR) > Sci(SCI_GETCURRENTPOS);
     if (local != projectedSelection_) {
         viewportSelection_ = {SourcePosition(local.first), SourcePosition(local.second)};
         projectedSelection_ = local;
@@ -2918,9 +3122,28 @@ void Editor::ViewportModified(const SCNotification& notification) {
         editedLines_ = {first, last, Doc(SCI_POSITIONFROMLINE, first),
                         last == count ? length : Doc(SCI_POSITIONFROMLINE, last)};
     } else if (editedLines_ && (flags & (SC_MOD_DELETETEXT | SC_MOD_INSERTTEXT))) {
+        restoreAnchor_.reset();
+        Changed(notification);
         const auto region = *std::exchange(editedLines_, std::nullopt);
         const auto lineCount = viewport_->Lines();
         const auto delta = (flags & SC_MOD_DELETETEXT) ? -notification.length : notification.length;
+        if (!notification.linesAdded) {
+            const auto line = static_cast<std::size_t>(Doc(SCI_LINEFROMPOSITION, notification.position));
+            // Copy only touched blocks. A range pointer across the gap would move the entire suffix.
+            std::string block;
+            const auto read = [&](std::size_t from, std::size_t size) -> std::string_view {
+                block.resize(size + 1);
+                Sci_TextRangeFull range{{static_cast<Position>(from), static_cast<Position>(from + size)}, block.data()};
+                if (Doc(SCI_GETTEXTRANGEFULL, 0, reinterpret_cast<LPARAM>(&range)) != static_cast<Position>(size))
+                    return {};
+                return {block.data(), size};
+            };
+            if (viewport_->EditLine(read, line, Doc(SCI_POSITIONFROMLINE, line), Doc(SCI_GETLINEENDPOSITION, line),
+                                    notification.position, delta < 0 ? -delta : 0, delta > 0 ? delta : 0)) {
+                viewportRows_.Update(*viewport_, line, 1, 1);
+                return;
+            }
+        }
         const auto bytes = viewportRead_(region.begin, region.end + delta - region.begin);
         viewport_->ReplaceLines(region.first, region.last, region.begin, region.end, bytes);
         const auto oldCount = region.last - region.first;
@@ -2930,7 +3153,7 @@ void Editor::ViewportModified(const SCNotification& notification) {
 }
 
 void Editor::EditViewport(UINT message, WPARAM command, std::string_view replacement) {
-    if (loading_.valid() || !viewport_)
+    if (loading_.valid() || saving_.Running() || !viewport_)
         return;
     CaptureViewportSelection();
     const auto local = SourcePosition(Sci(SCI_GETCURRENTPOS));
@@ -3076,7 +3299,11 @@ void Editor::UpdateViewport() {
         if (!layout.WrapColumns())
             leftColumn_ = anchor.column;
         viewportRows_ = std::move(layout);
-        topRow_ = atBottom ? ScrollLimit(false) : viewportRows_.Row(*viewport_, anchor.line, anchor.column);
+        if (restoreAnchor_) {
+            anchor = *std::exchange(restoreAnchor_, std::nullopt);
+            topRow_ = viewportRows_.Row(*viewport_, anchor.line, anchor.column);
+        } else
+            topRow_ = atBottom ? ScrollLimit(false) : viewportRows_.Row(*viewport_, anchor.line, anchor.column);
         viewportDirty_ = true;
     };
     if (viewportReflow_.valid() && viewportReflow_.wait_for(0ms) == std::future_status::ready) {
@@ -3144,19 +3371,24 @@ void Editor::RenderViewport() {
     paintingViewport_ = true;
     PutReadOnlyPage(text);
     if (!settings_.chineseFontFace.empty()) {
-        std::vector<char> styles(text.size(), STYLE_DEFAULT);
+        std::vector<char> styles;
         for (std::size_t i = 0; i < text.size();) {
             const auto lead = static_cast<unsigned char>(text[i]);
             const auto size = Utf8Unit(text, i);
             unsigned cp = size == 1 ? lead : lead & (0x7f >> size);
             for (std::size_t j = 1; j < size; ++j)
                 cp = (cp << 6) | (static_cast<unsigned char>(text[i + j]) & 0x3f);
-            if (IsCjkEditorCharacter(cp))
+            if (IsCjkEditorCharacter(cp)) {
+                if (styles.empty())
+                    styles.resize(text.size(), STYLE_DEFAULT);
                 std::fill_n(styles.data() + i, size, static_cast<char>(viewportChineseStyle));
+            }
             i += size;
         }
-        Sci(SCI_STARTSTYLING, 0);
-        Sci(SCI_SETSTYLINGEX, styles.size(), reinterpret_cast<LPARAM>(styles.data()));
+        if (!styles.empty()) {
+            Sci(SCI_STARTSTYLING, 0);
+            Sci(SCI_SETSTYLINGEX, styles.size(), reinterpret_cast<LPARAM>(styles.data()));
+        }
     }
     for (std::size_t i = 0; i < displayed_.size(); ++i) {
         const auto& line = displayed_[i];
@@ -3173,7 +3405,8 @@ void Editor::RenderViewport() {
     projectedSelection_ = viewportSelection_ ?
         std::pair{LocalPosition(viewportSelection_->first), LocalPosition(viewportSelection_->second)} :
         std::pair<Position, Position>{};
-    Sci(SCI_SETSEL, projectedSelection_.first, projectedSelection_.second);
+    Sci(SCI_SETSEL, reverseSelection_ ? projectedSelection_.second : projectedSelection_.first,
+        reverseSelection_ ? projectedSelection_.first : projectedSelection_.second);
     Sci(SCI_SETFIRSTVISIBLELINE, 0);
     Sci(SCI_SETXOFFSET, 0);
     paintingViewport_ = false;
@@ -3208,7 +3441,9 @@ void Editor::MoveViewport(bool horizontal, std::int64_t amount) {
     if (position != next) {
         if (!viewportDirty_)
             SetTimer(window, viewportTimer, 16, nullptr);
+        restoreAnchor_.reset();
         position = next;
+        SendMessageW(Owner(), editorDraftChanged, 0, 0);
         viewportDirty_ = true;
     }
 }
@@ -3546,6 +3781,7 @@ LRESULT Editor::Dispatch(UINT message, WPARAM wParam, LPARAM lParam) {
         SetFocus(editor_);
         return 0;
     case WM_SIZE: Layout(); return 0;
+    case saveProgress: FinishSave(false); return 0;
     case findWindowLayout:
         if (findHost_ && IsWindowVisible(findHost_)) {
             RECT area{};
@@ -3609,6 +3845,8 @@ LRESULT Editor::Dispatch(UINT message, WPARAM wParam, LPARAM lParam) {
         case SCN_UPDATEUI:
             if (paintingViewport_)
                 break;
+            if (notification.updated & (SC_UPDATE_SELECTION | SC_UPDATE_V_SCROLL | SC_UPDATE_H_SCROLL))
+                SendMessageW(Owner(), editorDraftChanged, 0, 0);
             if (syntaxEnabled_ && (notification.updated & (SC_UPDATE_CONTENT | SC_UPDATE_SELECTION)))
                 HighlightMatchingBrackets(editor_, language_);
             if (viewport_ && (notification.updated & SC_UPDATE_SELECTION))
@@ -3637,6 +3875,7 @@ LRESULT Editor::Dispatch(UINT message, WPARAM wParam, LPARAM lParam) {
                 SendMessageW(Owner(), editorDraftChanged, 0, 0);
             }
             if (notification.modificationType & (SC_MOD_INSERTTEXT | SC_MOD_DELETETEXT)) {
+                Changed(notification);
                 InvalidateFormat();
                 ResetMatchIndex();
                 StopFind();
@@ -3697,6 +3936,9 @@ LRESULT Editor::Dispatch(UINT message, WPARAM wParam, LPARAM lParam) {
     case WM_CLOSE: Close(); return 0;
     case WM_DPICHANGED_AFTERPARENT: UpdateDpi(); return 0;
     case WM_DESTROY:
+        if (saving_.Running())
+            saving_.Wait();
+        revision_.reset();
         if (findHost_)
             DestroyWindow(findHost_);
         stopLoading_.request_stop();
@@ -3789,14 +4031,20 @@ void SetEditorTabUntitledNumber(HWND tab, unsigned number) {
         editor->SetUntitledNumber(number);
 }
 
-std::optional<std::size_t> EditorDraftSize(HWND tab) {
-    const auto editor = TabController(tab);
-    return editor ? editor->DraftSize() : std::nullopt;
+RecoveryDraft CaptureEditorDraft(HWND tab, const SessionStore& store) {
+    if (const auto editor = TabController(tab))
+        return editor->CaptureDraft(store);
+    throw std::runtime_error("Tab closed while checkpointing");
 }
 
-std::optional<RecoveryDraft> CaptureEditorDraft(HWND tab, std::size_t limit) {
-    const auto editor = TabController(tab);
-    return editor ? editor->CaptureDraft(limit) : std::nullopt;
+void RestoreEditorView(HWND tab, ViewPosition view) {
+    if (const auto editor = TabController(tab))
+        editor->RestoreView(view);
+}
+
+void EditorDraftWarning(HWND tab, bool failed) {
+    if (const auto editor = TabController(tab))
+        editor->DraftWarning(failed);
 }
 
 bool RestoreEditorDraft(HWND tab, RecoveryDraft draft) {
@@ -3842,6 +4090,11 @@ bool EditorTabIsEmpty(HWND tab) {
 bool EditorTabHasUnsavedChanges(HWND tab) {
     const auto editor = TabController(tab);
     return editor && editor->Dirty();
+}
+
+bool FlushEditorSave(HWND tab) {
+    const auto editor = TabController(tab);
+    return !editor || editor->FlushSave();
 }
 
 bool ConfirmEditorTabClose(HWND tab) {

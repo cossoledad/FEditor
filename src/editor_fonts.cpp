@@ -23,8 +23,10 @@ void ApplyChineseEditorFace(IDWriteTextLayout* layout, std::wstring_view text) n
         return;
     UINT32 start = 0, length = 0;
     const auto apply = [&] {
-        if (length)
+        if (length) {
             layout->SetFontFamilyName(chineseFace.c_str(), {start, length});
+            layout->SetLocaleName(L"zh-CN", {start, length});
+        }
         length = 0;
     };
     for (UINT32 i = 0; i < text.size();) {

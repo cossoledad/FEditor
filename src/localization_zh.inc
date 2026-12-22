@@ -275,5 +275,7 @@
     {L"Keep the workspace to restore open tabs and unsaved changes next time.", L"暂存后，下次启动会恢复打开的标签和未保存的修改。"},
     {L"Could not keep the workspace. Save your documents before closing.", L"无法暂存工作区。请先保存文档再关闭。"},
 
+    {L"    ·    Saving…", L"    ·    保存中…"},
+    {L"Draft not saved", L"草稿未保存"},
     {L"Print Selection…", L"打印选区…"},
     {L"Could not prepare the document for printing.", L"无法准备打印文档。"},

@@ -175,8 +175,10 @@ void DrawPage(Graphics& graphics, const PrintContent& content, const Paper& pape
                 const bool pair = ch >= 0xd800 && ch <= 0xdbff && i + 1 < text.size();
                 const auto cp = pair ? 0x10000 + ((ch - 0xd800) << 10) + (text[i + 1] - 0xdc00) : ch;
                 const UINT32 length = pair ? 2u : 1u;
-                if (IsCjkEditorCharacter(cp))
+                if (IsCjkEditorCharacter(cp)) {
                     layout->SetFontFamilyName(content.chineseFont.c_str(), {i, length});
+                    layout->SetLocaleName(L"zh-CN", {i, length});
+                }
                 i += length;
             }
         }

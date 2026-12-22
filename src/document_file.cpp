@@ -59,12 +59,20 @@ void DocumentFile::SetDraftEncoding(Encoding encoding, bool hasBom) {
 
 SaveResult DocumentFile::Save(const DocumentPath& destination, std::string_view text,
                               const FileSnapshot* confirmed, std::optional<Encoding> conversion) {
+    return SaveFrom(destination, {text.size(), [text](std::size_t offset, std::span<char> bytes) {
+        text.copy(bytes.data(), bytes.size(), offset);
+        return true;
+    }}, confirmed, conversion);
+}
+
+SaveResult DocumentFile::SaveFrom(const DocumentPath& destination, const TextSource& source,
+                                  const FileSnapshot* confirmed, std::optional<Encoding> conversion) {
     const auto& expected = confirmed ? *confirmed :
         current_.SameFile(destination) ? current_.snapshot : destination.snapshot;
     const auto encoding = conversion.value_or(encoding_);
     const bool bom = conversion ? encoding == Encoding::utf8Bom || encoding == Encoding::utf16LE ||
                                    encoding == Encoding::utf16BE : hasBom_;
-    auto result = SaveText(destination.path, text, encoding, bom, &expected);
+    auto result = SaveStream(destination.path, source, encoding, bom, &expected);
     if (result.status == SaveStatus::saved) {
         current_ = {destination.path, result.snapshot};
         failed_.clear();

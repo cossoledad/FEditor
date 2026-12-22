@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(FEditor VERSION 1.0.1 LANGUAGES C CXX RC)
+project(FEditor VERSION 1.0.2 LANGUAGES C CXX RC)
 
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "Windows" OR NOT MSVC OR
    NOT CMAKE_CXX_COMPILER_ARCHITECTURE_ID STREQUAL "x64")
@@ -95,6 +95,8 @@ if(BUILD_TESTING)
     add_test(NAME document_file_conflicts COMMAND text_io_test --document-conflicts)
     add_test(NAME encoding_conversion COMMAND text_io_test --encoding-conversion)
     add_test(NAME binary_search_navigation COMMAND text_io_test --binary-navigation)
+    add_test(NAME streamed_draft_recovery COMMAND text_io_test --large-recovery)
+    set_tests_properties(streamed_draft_recovery PROPERTIES TIMEOUT 30)
     add_test(NAME workspace_session_recovery COMMAND text_io_test --session-recovery)
     add_test(NAME portable_preferences_and_shell_integration COMMAND text_io_test --portable-preferences)
     add_test(NAME large_text_viewport COMMAND text_io_test --large-viewport)

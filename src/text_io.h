@@ -1,6 +1,7 @@
 #pragma once
 
 #include <filesystem>
+#include <span>
 #include <memory>
 #include <optional>
 #include <cstdint>
@@ -41,8 +42,15 @@ struct LoadResult {
 
 enum class SaveStatus { saved, conflict, failed };
 
+struct TextSource {
+    std::size_t size = 0;
+    std::function<bool(std::size_t, std::span<char>)> read;
+};
+
+LoadResult LoadSnapshot(const TextSource& source, Loader loader);
+
 struct SaveResult {
-    SaveStatus status;
+    SaveStatus status = SaveStatus::failed;
     FileSnapshot snapshot;
     std::wstring error;
 };
@@ -53,5 +61,7 @@ const wchar_t* EncodingName(Encoding encoding);
 LoadResult LoadText(const std::filesystem::path& path, Loader loader,
                     OpenOptions options, std::stop_token stop, bool indexViewport = false,
                     std::uintmax_t minimumSize = 0);
+SaveResult SaveStream(const std::filesystem::path& path, const TextSource& source, Encoding encoding,
+                      bool writeBom, const FileSnapshot* expected = nullptr);
 SaveResult SaveText(const std::filesystem::path& path, std::string_view text, Encoding encoding,
                     bool writeBom = true, const FileSnapshot* expected = nullptr);

@@ -12,6 +12,8 @@ public:
     using Read = std::function<std::string_view(std::size_t, std::size_t)>;
     void Append(std::string_view utf8);
     void Finish();
+    bool EditLine(const Read& read, std::size_t line, std::size_t begin, std::size_t end,
+                  std::size_t position, std::size_t removed, std::size_t added);
     void ReplaceLines(std::size_t first, std::size_t last, std::size_t begin, std::size_t end,
                       std::string_view utf8);
     std::size_t Lines() const { return widths_.size(); }
@@ -28,6 +30,7 @@ private:
     struct Checkpoint {
         std::size_t line, byte;
         std::uint64_t column;
+        bool tabBefore;
     };
     std::vector<std::uint32_t> widths_;
     std::vector<std::pair<std::size_t, std::uint64_t>> wideLines_;
@@ -35,7 +38,7 @@ private:
     std::size_t byte_ = 0, checkpointByte_ = 0;
     std::uint64_t column_ = 0, maxWidth_ = 0;
     std::size_t maxWidthCount_ = 0;
-    bool lastWasCr_ = false;
+    bool lastWasCr_ = false, blockHasTab_ = false;
     void EndLine();
 };
 

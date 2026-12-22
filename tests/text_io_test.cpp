@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <exception>
 #include <fstream>
 #include <functional>
@@ -9,12 +10,14 @@
 #include "ILoader.h"
 #include "Scintilla.h"
 #include "binary_view.h"
+#include "background_writer.h"
 #include "document_file.h"
 #include "editor_settings.h"
 #include "localization.h"
 #include "session_store.h"
 #include "shell_integration.h"
 #include "text_io.h"
+#include "utf8_unit.h"
 
 namespace {
 class CaptureLoader final : public Scintilla::ILoader {
@@ -121,7 +124,39 @@ void RoundTrip(const char* name, std::string text, Encoding encoding,
     std::filesystem::remove(path);
 }
 
+void TestLongLineEdits() {
+    std::string text(200'000, 'a');
+    text[86'432] = '\t';
+    text[199'990] = '\t';
+    TextViewportIndex index;
+    index.Append(text);
+    index.Finish();
+    for (std::size_t i = 0; i < 180; ++i) {
+        const auto pos = i % 3 == 0 ? text.size() : i % 3 == 1 ? 2048 : 91'234;
+        const std::string added = i % 2 ? "中🙂\t" : "x";
+        const auto removed = pos == text.size() ? 0 : Utf8Unit(text, pos);
+        text.replace(pos, removed, added);
+        std::size_t scanned = 0;
+        Check(index.EditLine([&](auto from, auto size) {
+            scanned += size;
+            return std::string_view(text).substr(from, size);
+        }, 0, 0, text.size(), pos, removed, added.size()), "Incremental line edit failed.");
+        Check(scanned < 12000, "A local edit scanned too many blocks.");
+        TextViewportIndex reference;
+        reference.Append(text);
+        reference.Finish();
+        Check(index.MaxWidth() == reference.MaxWidth(), "Tab alignment changed after editing.");
+        for (std::size_t col = 0; col < reference.Width(0); col += 1031) {
+            const auto byte = reference.ByteAtColumn(text, 0, 0, text.size(), col);
+            Check(index.ByteAtColumn(text, 0, 0, text.size(), col) == byte &&
+                  index.ColumnAtByte(text, 0, byte) == reference.ColumnAtByte(text, 0, byte),
+                  "An edited block lost the source position.");
+        }
+    }
+}
+
 void TestLargeViewport() {
+    TestLongLineEdits();
     TextViewportIndex index;
     std::string text = "first\r";
     index.Append(text);
@@ -346,6 +381,71 @@ void TestBinaryNavigation() {
     std::filesystem::remove(file);
 }
 
+void TestLargeRecovery() {
+    const auto directory = std::filesystem::current_path() /
+        (L"stream-test-" + std::to_wstring(GetCurrentProcessId()));
+    constexpr std::size_t size = 65 * 1024 * 1024;
+    constexpr auto position = 256 * 1024 - 1;
+    const ViewPosition view{size + 2, 42, 12, 1ull << 34};
+    {
+        SessionStore store(directory);
+        RecoveryDraft note, large;
+        note.documentId = 1;
+        note.text = "old";
+        large.documentId = 2;
+        large.base = {10, size, size, 0};
+        large.view = view;
+        const auto owner = GetCurrentThreadId();
+        BackgroundWriter<bool> writer;
+        const TextSource source{size, [owner](std::size_t, std::span<char> bytes) {
+            if (GetCurrentThreadId() != owner || bytes.size() > 256 * 1024 + 1)
+                return false;
+            std::ranges::fill(bytes, 'x');
+            return true;
+        }};
+        const auto window = CreateWindowW(L"STATIC", L"", WS_POPUP, 0, 0, 10, 10,
+                                           nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+        Check(window != nullptr, "Could not create the writer message target.");
+        large.snapshot = {size, [&](std::size_t offset, std::span<char> bytes) {
+            return GetCurrentThreadId() != owner && writer.Read(source, offset, bytes);
+        }};
+        writer.Start(window, WM_APP, [&] { return store.WriteDrafts({note, large}, 1); });
+        Check(writer.Wait() && store.HasBase(10), "A large draft was not streamed from the owner thread.");
+        DestroyWindow(window);
+
+        large.snapshot = {};
+        large.base.suffix = size;
+        large.base.Edit(position, 0, size - 1);
+        large.text = "将要";
+        large.base.Edit(position, large.text.size(), size - 1 + large.text.size());
+        Check(large.base.prefix == position && large.base.suffix == size - position - 1 &&
+              store.WriteDrafts({note, large}, 1), "Incremental draft did not reuse its snapshot.");
+
+        note.text = "oldnew";
+        large.base = {11, size, size, 0};
+        large.snapshot = {size, [](std::size_t, std::span<char>) { return false; }};
+        Check(!store.WriteDrafts({note, large}, 1), "An interrupted draft reported success.");
+    }
+    SessionStore reopened(directory);
+    auto states = reopened.ReadRecoveries();
+    Check(states.size() == 1 && states[0].active == 1 && states[0].drafts.size() == 2 &&
+          states[0].drafts[0].text == "oldnew", "A failed large draft blocked another document.");
+    const auto& draft = states[0].drafts[1];
+    Check(draft.view == view && draft.base.id == 10 && draft.text == "将要" &&
+          std::filesystem::file_size(states[0].file) < 1024, "Lost view or copied a large snapshot into the journal.");
+    std::string restored;
+    const auto result = LoadDraft(draft, Loader(new CaptureLoader(restored)));
+    Check(result.loader && result.viewport && restored.size() == size + 5 &&
+          restored.substr(position - 1, 8) == "x将要x" && result.viewport->Width(0) == size + 3 &&
+          restored.back() == 'x', "UTF-8 edit at a block boundary failed to recover.");
+    std::filesystem::resize_file(draft.backing, 1);
+    Check(!LoadDraft(draft, Loader(new CaptureLoader(restored))).loader, "Accepted a truncated draft.");
+    Check(reopened.RemoveRecovery(states[0]) && !std::filesystem::exists(draft.backing),
+          "Removed journal left a document snapshot behind.");
+    reopened.Finish();
+    Check(std::filesystem::remove(directory), "Unexpected files left after recovery.");
+}
+
 void TestSessionRecovery() {
     GUID id{};
     wchar_t name[40]{};
@@ -367,7 +467,7 @@ void TestSessionRecovery() {
     const auto other = directory / L"other.bin";
     {
         SessionStore running(directory);
-        const WorkspaceSession state{1, {{source, {Encoding::gb18030}, Language::cpp},
+        const WorkspaceSession state{1, {{source, {Encoding::gb18030}, Language::cpp, {35, 12, 8, 26}},
                                          {other, {{}, true}, Language::powerShell}}};
         Check(running.WriteSession(state) && running.WriteRecent({other, source}), "Could not save session metadata.");
         const std::vector<SearchHistoryEntry> history{{L"(中文)\r\n(🙂)", SearchMode::regex, true, false, false, false},
@@ -384,6 +484,7 @@ void TestSessionRecovery() {
         SessionStore concurrent(directory);
         const auto session = concurrent.ReadSession();
         Check(session.active == 1 && session.tabs.size() == 2 && session.tabs[0].path == source &&
+              session.tabs[0].view == ViewPosition{35, 12, 8, 26} &&
               session.tabs[0].options.encoding == Encoding::gb18030 && session.tabs[0].language == Language::cpp &&
               session.tabs[1].options.binary && session.tabs[1].language == Language::powerShell &&
               concurrent.ReadRecent() == std::vector{other, source},
@@ -430,6 +531,8 @@ void TestPortablePreferences() {
             std::filesystem::remove(directory, ignored);
         }
     } cleanup{directory, registry};
+    Check(ReadEditorSettings(directory).chineseFontFace == L"Microsoft YaHei",
+          "Default Chinese font must not depend on Latin font fallback.");
     EditorSettings settings;
     settings.wrap = false;
     settings.tabsAtBottom = true;
@@ -483,6 +586,10 @@ int main(int argc, char** argv) {
         }
         if (argc > 1 && std::string_view(argv[1]) == "--binary-navigation") {
             TestBinaryNavigation();
+            return 0;
+        }
+        if (argc > 1 && std::string_view(argv[1]) == "--large-recovery") {
+            TestLargeRecovery();
             return 0;
         }
         if (argc > 1 && std::string_view(argv[1]) == "--session-recovery") {

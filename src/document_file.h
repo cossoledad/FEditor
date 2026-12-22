@@ -25,6 +25,8 @@ public:
     void BeginOpen(DocumentPath file, OpenOptions options);
     void OpenFailed();
     void Opened(const LoadResult& result);
+    SaveResult SaveFrom(const DocumentPath& destination, const TextSource& source,
+                        const FileSnapshot* confirmed = nullptr, std::optional<Encoding> conversion = {});
     SaveResult Save(const DocumentPath& destination, std::string_view text,
                     const FileSnapshot* confirmed = nullptr, std::optional<Encoding> conversion = {});
 

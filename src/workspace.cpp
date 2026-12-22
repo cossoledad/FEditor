@@ -1,4 +1,5 @@
 #include "editor_tab.h"
+#include "background_writer.h"
 #include "editor_fonts.h"
 #include "font_dialog.h"
 
@@ -30,6 +31,7 @@
 namespace {
 using Path = std::filesystem::path;
 constexpr wchar_t workspaceClass[] = L"FEditor.Workspace";
+constexpr UINT draftProgress = WM_APP + 72;
 constexpr UINT updateTabButtons = WM_APP + 3;
 constexpr UINT_PTR draftTimer = 1;
 constexpr UINT_PTR updateTimer = 2;
@@ -308,7 +310,8 @@ private:
     std::vector<Path> recent_ = session_.ReadRecent();
     std::vector<SearchHistoryEntry> searchHistory_ = session_.ReadSearchHistory();
     HMENU recentMenu_ = nullptr;
-    bool draftsDirty_ = false;
+    bool draftsDirty_ = false, draftWarning_ = false;
+    BackgroundWriter<bool> draftWriter_;
     int zoomWheel_ = 0;
     bool shuttingDown_ = false;
     enum class UpdateState { idle, checking, downloading, installing };
@@ -373,7 +376,8 @@ private:
     void RestoreSession();
     bool RestoreDraftWindow(SessionStore::Recovery& recovery);
     void SaveSession(HWND selected);
-    bool WriteDrafts(bool keepEmpty = false);
+    bool WriteDrafts(bool keepEmpty = false, bool background = false);
+    bool FinishDrafts(bool wait);
 };
 
 bool Workspace::Create() {
@@ -1279,7 +1283,8 @@ void Workspace::PollUpdate() {
 
 bool Workspace::PrepareUpdateShutdown() {
     return std::ranges::all_of(workspaces, [](Workspace* workspace) {
-        return IsWindowEnabled(workspace->window) && workspace->WriteDrafts(true);
+        return IsWindowEnabled(workspace->window) && std::ranges::all_of(workspace->tabs_, FlushEditorSave) &&
+               workspace->WriteDrafts(true);
     });
 }
 
@@ -1314,6 +1319,8 @@ LRESULT Workspace::ReceiveUpdateShutdown(UpdateShutdown action) {
 
 void Workspace::Close() {
     CancelTabDrag();
+    if (!std::ranges::all_of(tabs_, FlushEditorSave))
+        return;
     const auto selected = active_;
     constexpr int stash = 100, closeNormally = 101;
     int choice = closeNormally;
@@ -1345,6 +1352,7 @@ void Workspace::Close() {
             if (!ConfirmEditorTabClose(tab))
                 return;
         }
+        FinishDrafts(true);
         session_.Finish();
     } else {
         return;
@@ -1421,6 +1429,7 @@ void Workspace::RestoreSession() {
         if (file.snapshot.status != FileStatus::present)
             continue;
         if (const auto restored = Open(tab.path, tab.options)) {
+            RestoreEditorView(restored, tab.view);
             ++opened;
             if (tab.language)
                 SetEditorTabLanguage(restored, tab.language);
@@ -1437,37 +1446,56 @@ void Workspace::RestoreSession() {
         MessageBoxW(window, Tr(L"No files to restore."), L"FEditor", MB_OK | MB_ICONINFORMATION);
 }
 
-bool Workspace::WriteDrafts(bool keepEmpty) {
-    std::vector<RecoveryDraft> drafts;
-    std::size_t active = 0;
-    auto remaining = maxDraftBytes;
-    for (const auto tab : tabs_) {
-        if (!keepEmpty && tabs_.size() == 1 && EditorTabIsEmpty(tab))
-            continue;
-        if (tab == active_)
-            active = drafts.size();
-        if (const auto size = EditorDraftSize(tab)) {
-            if (*size > remaining)
-                return false;
-            auto draft = CaptureEditorDraft(tab, remaining);
-            if (!draft)
-                return false;
-            remaining -= *size;
-            drafts.push_back(std::move(*draft));
-        } else {
-            auto state = EditorTabSession(tab);
-            RecoveryDraft entry;
-            entry.source = std::move(state.path);
-            entry.language = state.language;
-            entry.untitledNumber = EditorTabUntitledNumber(tab);
-            entry.clean = true;
-            entry.options = state.options;
-            drafts.push_back(std::move(entry));
-        }
+bool Workspace::FinishDrafts(bool wait) {
+    if (!draftWriter_.Running())
+        return true;
+    if (!wait && !draftWriter_.Poll())
+        return false;
+    const bool saved = draftWriter_.Wait();
+    draftsDirty_ |= !saved;
+    if (draftWarning_ != !saved) {
+        draftWarning_ = !saved;
+        for (const auto tab : tabs_)
+            EditorDraftWarning(tab, draftWarning_);
     }
-    const bool written = session_.WriteDrafts(drafts, active);
-    draftsDirty_ = !written;
-    return written;
+    return saved;
+}
+
+bool Workspace::WriteDrafts(bool keepEmpty, bool background) {
+    if (background && draftWriter_.Running())
+        return false;
+    FinishDrafts(true);
+    try {
+        std::vector<RecoveryDraft> drafts;
+        std::size_t active = 0;
+        for (const auto tab : tabs_) {
+            if (!keepEmpty && tabs_.size() == 1 && EditorTabIsEmpty(tab))
+                continue;
+            if (tab == active_)
+                active = drafts.size();
+            drafts.push_back(CaptureEditorDraft(tab, session_));
+        }
+        // Each source is versioned. A changed or closed tab aborts only its own
+        // snapshot. The next timer retries with the new revision.
+        draftsDirty_ = false;
+        draftWriter_.Start(window, draftProgress, [this, drafts = std::move(drafts), active]() mutable {
+            for (auto& draft : drafts) {
+                if (draft.snapshot.read) {
+                    auto source = std::move(draft.snapshot);
+                    draft.snapshot = {source.size, [this, source](std::size_t offset, std::span<char> bytes) {
+                        return draftWriter_.Read(source, offset, bytes);
+                    }};
+                }
+            }
+            return session_.WriteDrafts(std::move(drafts), active);
+        });
+        return background || FinishDrafts(true);
+    } catch (...) {
+        draftsDirty_ = draftWarning_ = true;
+        for (const auto tab : tabs_)
+            EditorDraftWarning(tab, true);
+        return false;
+    }
 }
 
 void Workspace::RecoverDrafts() {
@@ -1521,8 +1549,10 @@ bool Workspace::RestoreDraftWindow(SessionStore::Recovery& recovery) {
                 break;
             }
             if (draft.clean) {
-                if (!file.path.empty())
+                if (!file.path.empty()) {
                     OpenInEditorTab(tab, file, draft.options);
+                    RestoreEditorView(tab, draft.view);
+                }
                 if (draft.language)
                     SetEditorTabLanguage(tab, draft.language);
             } else {
@@ -1599,6 +1629,7 @@ LRESULT Workspace::Dispatch(UINT message, WPARAM wParam, LPARAM lParam) {
     }
     case WM_DROPFILES: Drop(reinterpret_cast<HDROP>(wParam)); return 0;
     case editorTabChanged: UpdateTab(reinterpret_cast<HWND>(wParam)); return 0;
+    case draftProgress: FinishDrafts(false); return 0;
     case editorDraftChanged: draftsDirty_ = true; return 0;
     case WM_MOUSEWHEEL:
         if (GET_KEYSTATE_WPARAM(wParam) & MK_CONTROL)
@@ -1634,7 +1665,7 @@ LRESULT Workspace::Dispatch(UINT message, WPARAM wParam, LPARAM lParam) {
     case WM_CLOSE: Close(); return 0;
     case WM_ACTIVATEAPP:
         if (!wParam && draftsDirty_ && !shuttingDown_)
-            WriteDrafts();
+            WriteDrafts(false, true);
         break;
     case WM_TIMER:
         if (wParam == tabDragTimer && drag_.started) {
@@ -1642,8 +1673,11 @@ LRESULT Workspace::Dispatch(UINT message, WPARAM wParam, LPARAM lParam) {
             if (GetCursorPos(&cursor))
                 TrackTabDrag(cursor, true);
         }
-        if (wParam == draftTimer && draftsDirty_ && !drag_.started)
-            WriteDrafts();
+        if (wParam == draftTimer && !shuttingDown_) {
+            FinishDrafts(false);
+            if (draftsDirty_ && !drag_.started)
+                WriteDrafts(false, true);
+        }
         if (wParam == updateTimer)
             PollUpdate();
         return 0;
@@ -1655,6 +1689,7 @@ LRESULT Workspace::Dispatch(UINT message, WPARAM wParam, LPARAM lParam) {
         return 0;
     case WM_DESTROY:
         shuttingDown_ = true;
+        FinishDrafts(true);
         CancelTabDrag();
         if (font_)
             DeleteObject(font_);
