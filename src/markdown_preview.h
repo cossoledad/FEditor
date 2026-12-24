@@ -1,0 +1,46 @@
+#pragma once
+
+#include <windows.h>
+#include <future>
+#include <optional>
+#include "editor_settings.h"
+#include "markdown_render.h"
+
+inline constexpr UINT markdownResize = WM_APP + 90;
+inline constexpr UINT markdownScroll = WM_APP + 91;
+inline constexpr UINT_PTR markdownTimer = 14;
+
+struct MarkdownLocation {
+    std::size_t byte;
+    bool bottom;
+};
+
+class MarkdownPreview {
+public:
+    explicit MarkdownPreview(HWND owner);
+    ~MarkdownPreview();
+    MarkdownPreview(const MarkdownPreview&) = delete;
+    MarkdownPreview& operator=(const MarkdownPreview&) = delete;
+
+    HWND Pane() const { return pane_; }
+    int Place(int width, int top, int height, int split);
+    void Changed(UINT delay = 170);
+    void Tick(HWND source, MarkdownLocation top, const EditorSettings& settings);
+    void Follow(MarkdownLocation top);
+    std::optional<MarkdownLocation> ReadScroll();
+
+private:
+    HWND owner_, pane_ = nullptr, divider_ = nullptr;
+    HMODULE module_ = nullptr;
+    MarkdownPage page_;
+    std::stop_source stop_;
+    std::future<MarkdownPage> parsing_;
+    std::size_t begin_ = 0, end_ = 0, length_ = 0;
+    std::size_t refreshBefore_ = 0, refreshAfter_ = 0;
+    bool pending_ = false, applying_ = false;
+    int lastLine_ = -1;
+    void Start(HWND source, MarkdownLocation top, const EditorSettings& settings);
+    void Display(MarkdownPage page, MarkdownLocation top);
+    bool NeedsWindow(std::size_t byte) const;
+    LRESULT Rich(UINT message, WPARAM w = 0, LPARAM l = 0) const;
+};

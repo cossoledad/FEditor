@@ -22,6 +22,7 @@ Windows x64 便携文本编辑器。支持中英文。
 | 查找 / 替换 | `Ctrl+F` / `Ctrl+H` |
 | 缩放编辑区 / 重置 | `Ctrl+滚轮` / `Ctrl+0` |
 | 跳转 / 打印 | `Ctrl+G` / `Ctrl+P` |
+| Markdown 预览 | `Ctrl+Shift+V` |
 | 格式化 | `Shift+Alt+F` |
 
 - **文件**提供打开历史、文件信息、所在文件夹、完整路径、编码和打印选区。Windows 打印界面内可预览，预览和输出使用同一套分页并保留编辑区软折行。
@@ -67,7 +68,11 @@ svn diff --diff-cmd "C:\Tools\FEditor\FEditor.exe" working.txt
 
 仅当前标签自动刷新。筛选和匹配列表打开时暂停刷新，关闭后继续。文件被删除时保留已读内容，恢复后继续检查。未保存的修改不会被自动重载覆盖。
 
-[Markdown 即时预览技术评估](docs/markdown-preview.md)
+## Markdown 预览
+
+**视图 → Markdown 预览**开启左右分栏。左侧编辑并高亮 Markdown 源码，右侧自动刷新，滚动任一侧即可联动。拖动分隔条调宽，双击恢复等宽。查找面板关闭时按 F6 切换焦点。
+
+大文档只预览阅读位置附近的内容，跨区的代码块或列表可能显示不完整。图片显示替代文字，不加载外部资源。[实现与限制](docs/markdown-preview.md)
 
 ## 构建
 
@@ -80,4 +85,4 @@ ctest --test-dir build/vs -C Release --output-on-failure
 cpack --config build/vs/CPackConfig.cmake -C Release -B build/dist
 ```
 
-离线构建可指定 `-DFEDITOR_DEPENDENCY_ARCHIVES=<目录>`。VS Code 按 `F5` 调试。推送与 CMake 版本一致的 `vX.Y.Z` 标签会自动发布 ZIP 和 SHA-256。
+离线构建可指定 `-DFEDITOR_DEPENDENCY_ARCHIVES=<目录>`，目录中需包含 `scintilla569.zip`、`lexilla555.zip`、`pcre2-10.49.zip` 和 `md4c-0.6.0.zip`。VS Code 按 `F5` 调试。推送与 CMake 版本一致的 `vX.Y.Z` 标签会自动发布 ZIP 和 SHA-256。

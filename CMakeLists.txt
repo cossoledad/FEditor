@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(FEditor VERSION 1.2.0 LANGUAGES C CXX RC)
+project(FEditor VERSION 1.2.1 LANGUAGES C CXX RC)
 
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "Windows" OR NOT MSVC OR
    NOT CMAKE_CXX_COMPILER_ARCHITECTURE_ID STREQUAL "x64")
@@ -28,8 +28,10 @@ FetchContent_Declare(lexilla
     URL "${dependency_url}/lexilla555.zip"
     URL_HASH SHA256=713ADA097B7DA0594638E2C5723D8DEA486653C23EC2E0C12631DF7E5B7F0991)
 if(FEDITOR_DEPENDENCY_ARCHIVES)
+    set(md4c_archive "${FEDITOR_DEPENDENCY_ARCHIVES}/md4c-0.6.0.zip")
     set(pcre2_archive "${FEDITOR_DEPENDENCY_ARCHIVES}/pcre2-10.49.zip")
 else()
+    set(md4c_archive "https://codeload.github.com/mity/md4c/zip/refs/tags/v0.6.0")
     set(pcre2_archive "https://github.com/PCRE2Project/pcre2/releases/download/pcre2-10.49/pcre2-10.49.zip")
 endif()
 set(PCRE2_BUILD_PCRE2GREP OFF)
@@ -39,7 +41,13 @@ FetchContent_Declare(pcre2
     URL "${pcre2_archive}"
     URL_HASH SHA256=40FA9173E167648FB872BEAAEAB667C8778EB37FABEEFFFA99A7753EDB1A9479
     SOURCE_SUBDIR feditor-fetch-only)
-FetchContent_MakeAvailable(scintilla lexilla pcre2)
+FetchContent_Declare(md4c
+    URL "${md4c_archive}"
+    URL_HASH SHA256=D7A4646572EB7D289AC2BC165307DD539EC33A394BF4A17B3860B3CC55B8F696
+    SOURCE_SUBDIR feditor-fetch-only)
+FetchContent_MakeAvailable(scintilla lexilla pcre2 md4c)
+add_library(markdown_parser STATIC "${md4c_SOURCE_DIR}/src/md4c.c" "${md4c_SOURCE_DIR}/src/entity.c")
+target_include_directories(markdown_parser PUBLIC "${md4c_SOURCE_DIR}/src")
 add_subdirectory("${pcre2_SOURCE_DIR}" "${pcre2_BINARY_DIR}" EXCLUDE_FROM_ALL)
 
 file(GLOB scintilla_core CONFIGURE_DEPENDS "${scintilla_SOURCE_DIR}/src/*.cxx")
@@ -55,7 +63,7 @@ target_include_directories(scintilla_win PUBLIC "${scintilla_SOURCE_DIR}/include
 target_link_libraries(scintilla_win PUBLIC gdi32 imm32 ole32 oleaut32 advapi32)
 
 file(GLOB lexilla_support CONFIGURE_DEPENDS "${lexilla_SOURCE_DIR}/lexlib/*.cxx")
-set(lexers LexCPP LexPython LexBash LexJSON LexHTML LexSQL LexVB LexPowerShell)
+set(lexers LexCPP LexPython LexBash LexJSON LexHTML LexSQL LexVB LexPowerShell LexMarkdown)
 list(TRANSFORM lexers PREPEND "${lexilla_SOURCE_DIR}/lexers/")
 list(TRANSFORM lexers APPEND ".cxx")
 add_library(editor_lexers STATIC ${lexilla_support} ${lexers})
@@ -63,7 +71,8 @@ target_include_directories(editor_lexers PUBLIC "${lexilla_SOURCE_DIR}/include"
     PRIVATE "${lexilla_SOURCE_DIR}/lexlib" "${scintilla_SOURCE_DIR}/include")
 
 add_library(editor_localization STATIC src/localization.cpp)
-add_library(editor_core STATIC src/editor.cpp src/file_compare.cpp src/compare_window.cpp src/replacement_plan.cpp src/log_analysis.cpp src/file_monitor.cpp src/line_edit.cpp src/match_list.cpp src/editor_settings.cpp src/font_dialog.cpp src/owned_window_chrome.cpp
+add_library(editor_core STATIC src/editor.cpp src/markdown_render.cpp src/markdown_preview.cpp
+     src/file_compare.cpp src/compare_window.cpp src/replacement_plan.cpp src/log_analysis.cpp src/file_monitor.cpp src/line_edit.cpp src/match_list.cpp src/editor_settings.cpp src/font_dialog.cpp src/owned_window_chrome.cpp
     src/document_file.cpp src/file_version.cpp src/text_io.cpp src/binary_view.cpp src/session_store.cpp
     src/language_detection.cpp src/syntax.cpp src/document_format.cpp src/search_pattern.cpp src/multiline_regex.cpp src/search_matches.cpp
     src/portable.cpp src/print_document.cpp src/system_print.cpp src/shell_integration.cpp src/text_viewport.cpp)
@@ -79,12 +88,19 @@ target_compile_definitions(FEditor PRIVATE FEDITOR_VERSION="${PROJECT_VERSION}"
     FEDITOR_VERSION_MAJOR=${PROJECT_VERSION_MAJOR} FEDITOR_VERSION_MINOR=${PROJECT_VERSION_MINOR}
     FEDITOR_VERSION_PATCH=${PROJECT_VERSION_PATCH})
 target_link_libraries(FEditor PRIVATE editor_core)
-target_link_libraries(editor_core PUBLIC scintilla_win editor_lexers editor_localization pcre2-8-static
+target_link_libraries(editor_core PUBLIC markdown_parser scintilla_win editor_lexers editor_localization pcre2-8-static
     comdlg32 comctl32 shell32 uxtheme d2d1 d3d11 dwrite windowscodecs runtimeobject crypt32)
 include(cmake/BundleClangFormat.cmake)
 
 include(CTest)
 if(BUILD_TESTING)
+    add_executable(markdown_test tests/markdown_test.cpp src/editor.manifest)
+    target_include_directories(markdown_test PRIVATE src)
+    target_link_libraries(markdown_test PRIVATE editor_core)
+    target_compile_options(markdown_test PRIVATE /W4)
+    add_test(NAME markdown_live_preview COMMAND markdown_test)
+    set_tests_properties(markdown_live_preview PROPERTIES TIMEOUT 35)
+
     add_executable(compare_test tests/compare_test.cpp)
     target_include_directories(compare_test PRIVATE src)
     target_link_libraries(compare_test PRIVATE editor_core)
@@ -156,6 +172,7 @@ if(BUILD_TESTING)
 endif()
 
 install(TARGETS FEditor RUNTIME DESTINATION .)
+install(FILES "${md4c_SOURCE_DIR}/LICENSE.md" DESTINATION licenses RENAME MD4C.txt)
 install(FILES "${scintilla_SOURCE_DIR}/License.txt" DESTINATION licenses RENAME Scintilla.txt)
 install(FILES "${lexilla_SOURCE_DIR}/License.txt" DESTINATION licenses RENAME Lexilla.txt)
 install(FILES "${pcre2_SOURCE_DIR}/LICENCE.md" DESTINATION licenses RENAME PCRE2.txt)

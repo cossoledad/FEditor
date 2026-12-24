@@ -23,13 +23,13 @@ enum Command : WORD {
     duplicateLines, deleteLines, moveLinesUp, moveLinesDown, indentLines, unindentLines,
     toggleComment, trimLines, removeBlankLines, uniqueLines, sortLines, sortLinesDescending,
     toggleBookmark, nextBookmark, previousBookmark, clearBookmarks, copyBookmarkedLines,
-    markMatches, autoReload, followFile, highlightLog, filterLines, compareFiles,
+    markMatches, autoReload, followFile, highlightLog, filterLines, compareFiles, toggleMarkdown,
     firstOpenEncoding = 1100, firstReopenEncoding = 1120, firstSaveEncoding = 1140,
     eolCrLf = 1160, eolLf, eolCr, languageAuto = 1170, firstLanguage,
     firstRecentFile = 1200, firstEditorZoom = 1300, editorZoomIn = 1320, editorZoomOut, resetEditorZoom, printSelectedText
 };
 
-static_assert(compareFiles < firstOpenEncoding);
+static_assert(toggleMarkdown < firstOpenEncoding);
 
 inline constexpr Encoding openEncodings[]{
     Encoding::utf8, Encoding::utf16LE, Encoding::utf16BE, Encoding::gb18030, Encoding::big5,
@@ -41,7 +41,7 @@ inline constexpr Encoding saveEncodings[]{
 };
 inline constexpr Language editorLanguages[]{Language::plain, Language::c, Language::cpp,
     Language::javascript, Language::python, Language::bash, Language::json, Language::xml,
-    Language::html, Language::sql, Language::java, Language::visualBasic, Language::powerShell};
+    Language::html, Language::sql, Language::java, Language::visualBasic, Language::powerShell, Language::markdown};
 static_assert(std::size(editorLanguages) == static_cast<std::size_t>(Language::count));
 
 inline constexpr UINT editorTabChanged = WM_APP + 1;

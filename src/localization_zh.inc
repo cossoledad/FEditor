@@ -347,3 +347,5 @@
     {L"Same text, different encodings", L"文本相同，编码不同"},
     {L"Usage: FEditor.exe --diff LEFT RIGHT", L"用法：FEditor.exe --diff 左侧文件 右侧文件"},
     {L"{} differences", L"共 {} 处差异"},
+    {L"Markdown Preview\tCtrl+Shift+V", L"Markdown 预览\tCtrl+Shift+V"},
+    {L"Markdown preview unavailable.", L"无法显示 Markdown 预览。"},

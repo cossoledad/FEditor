@@ -6,6 +6,8 @@
 Language DetectLanguage(const std::filesystem::path& path) {
     auto ext = path.extension().wstring();
     std::ranges::transform(ext, ext.begin(), [](wchar_t c) { return static_cast<wchar_t>(std::towlower(c)); });
+    if (ext == L".md" || ext == L".markdown" || ext == L".mdown" || ext == L".mkd" || ext == L".mkdn")
+        return Language::markdown;
     if (ext == L".c") return Language::c;
     if (ext == L".cpp" || ext == L".cxx" || ext == L".cc" || ext == L".h" || ext == L".hpp" ||
         ext == L".hxx" || ext == L".hh" || ext == L".ixx") return Language::cpp;

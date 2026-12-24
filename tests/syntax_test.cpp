@@ -58,6 +58,8 @@ int main() {
     if (!fonts)
         std::cerr << "Unexpected DirectWrite font or locale for Chinese text.\n";
     bool passed =
+        check(Language::markdown, "# Title\n\n**bold**", "Title", SCE_MARKDOWN_HEADER1) &&
+        check(Language::markdown, "# Title\n\n**bold**", "bold", SCE_MARKDOWN_STRONG1) &&
         check(Language::html, "<p class=\"lead\">Hi</p>", "class", SCE_H_ATTRIBUTE) &&
         check(Language::html, "<script>const x = [1];</script>", "const", SCE_HJ_KEYWORD) &&
         check(Language::sql, "SELECT 42 FROM orders;", "SELECT", SCE_SQL_WORD) &&

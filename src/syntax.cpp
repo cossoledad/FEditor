@@ -9,7 +9,7 @@
 #include "SciLexer.h"
 #include "LexerModule.h"
 
-extern const Lexilla::LexerModule lmCPP, lmPython, lmBash, lmJSON, lmXML, lmHTML, lmSQL, lmVB, lmPowerShell;
+extern const Lexilla::LexerModule lmCPP, lmPython, lmBash, lmJSON, lmXML, lmHTML, lmSQL, lmVB, lmPowerShell, lmMarkdown;
 
 namespace {
 constexpr COLORREF keyword = RGB(25, 58, 194);
@@ -70,6 +70,7 @@ const wchar_t* LanguageName(Language language) {
     case Language::java: return L"Java";
     case Language::visualBasic: return L"Visual Basic";
     case Language::powerShell: return L"PowerShell";
+    case Language::markdown: return L"Markdown";
     case Language::count:
     case Language::plain: return Tr(L"Plain text");
     }
@@ -91,6 +92,7 @@ void ApplySyntax(HWND editor, Language language) {
     case Language::sql: module = &lmSQL; break;
     case Language::visualBasic: module = &lmVB; break;
     case Language::powerShell: module = &lmPowerShell; break;
+    case Language::markdown: module = &lmMarkdown; break;
     case Language::count:
     case Language::plain: break;
     }
@@ -211,6 +213,16 @@ void ApplySyntax(HWND editor, Language language) {
         Paint(editor, comment, {SCE_B_COMMENT, SCE_B_COMMENTBLOCK, SCE_B_DOCLINE, SCE_B_DOCBLOCK});
         Paint(editor, string, {SCE_B_STRING, SCE_B_DATE});
         Paint(editor, number, {SCE_B_NUMBER, SCE_B_HEXNUMBER, SCE_B_BINNUMBER});
+    } else if (module == &lmMarkdown) {
+        SendMessageW(editor, SCI_SETPROPERTY, reinterpret_cast<WPARAM>("lexer.markdown.header.eolfill"),
+                     reinterpret_cast<LPARAM>("1"));
+        Paint(editor, keyword, {SCE_MARKDOWN_HEADER1, SCE_MARKDOWN_HEADER2, SCE_MARKDOWN_HEADER3,
+                               SCE_MARKDOWN_HEADER4, SCE_MARKDOWN_HEADER5, SCE_MARKDOWN_HEADER6}, true);
+        Paint(editor, GetSysColor(COLOR_WINDOWTEXT), {SCE_MARKDOWN_STRONG1, SCE_MARKDOWN_STRONG2}, true);
+        Paint(editor, directive, {SCE_MARKDOWN_EM1, SCE_MARKDOWN_EM2, SCE_MARKDOWN_LINK});
+        Paint(editor, type, {SCE_MARKDOWN_CODE, SCE_MARKDOWN_CODE2, SCE_MARKDOWN_CODEBK});
+        Paint(editor, comment, {SCE_MARKDOWN_BLOCKQUOTE, SCE_MARKDOWN_STRIKEOUT});
+        Paint(editor, punctuation, {SCE_MARKDOWN_ULIST_ITEM, SCE_MARKDOWN_OLIST_ITEM, SCE_MARKDOWN_HRULE}, true);
     } else if (module == &lmPowerShell) {
         Keywords(editor, "begin break catch class continue data do dynamicparam else elseif end enum exit filter finally "
                          "for foreach function if in param process return switch throw trap try until using while workflow");

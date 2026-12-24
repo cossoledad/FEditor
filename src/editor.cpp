@@ -26,6 +26,7 @@
 #include "binary_view.h"
 #include "background_writer.h"
 #include "editor_tab.h"
+#include "markdown_preview.h"
 #include "bookmarks.h"
 #include "line_edit.h"
 #include "log_analysis.h"
@@ -428,6 +429,14 @@ private:
     void BeginFormat();
     void FinishFormat();
     void InvalidateFormat();
+    std::unique_ptr<MarkdownPreview> preview_;
+    int previewSplit_ = 500;
+    bool previewEnabled_ = false;
+    std::optional<std::uint64_t> previewScrollRow_;
+    void ShowPreview(bool show);
+    MarkdownLocation MarkdownTop() const;
+    void ScrollFromPreview();
+    void FollowEditor();
     HWND syntaxBuffer_ = nullptr;
     void ConfigureSyntax();
     void StyleViewport(std::vector<char>& styles);
@@ -792,7 +801,6 @@ bool Editor::CreateControls() {
     Sci(SCI_SETWRAPMODE, SC_WRAP_NONE);
     Sci(SCI_SETTABWIDTH, jsonIndentWidth);
     Sci(SCI_SETINDENT, jsonIndentWidth);
-    Sci(SCI_SETIDLESTYLING, SC_IDLESTYLING_TOVISIBLE);
     Sci(SCI_SETMODEVENTMASK, SC_MOD_INSERTTEXT | SC_MOD_DELETETEXT | SC_MOD_CONTAINER);
     Sci(SCI_INDICSETSTYLE, matchIndicator, INDIC_STRAIGHTBOX);
     Sci(SCI_INDICSETFORE, matchIndicator, RGB(222, 139, 18));
@@ -822,6 +830,83 @@ void Editor::UpdateDpi() {
     Layout();
 }
 
+void Editor::ShowPreview(bool show) {
+    if (preview_ && GetFocus() == preview_->Pane())
+        SetFocus(editor_);
+    previewScrollRow_.reset();
+    previewEnabled_ = show;
+    if (show) {
+        preview_ = std::make_unique<MarkdownPreview>(window);
+        if (!preview_->Pane()) {
+            preview_.reset();
+            previewEnabled_ = false;
+            Error(Tr(L"Markdown preview unavailable."));
+        }
+    } else {
+        preview_.reset();
+    }
+    Layout();
+    UpdateMenu();
+}
+
+MarkdownLocation Editor::MarkdownTop() const {
+    if (viewport_) {
+        const auto byte = displayed_.empty() ? 0 : displayed_.front().begin;
+        return {static_cast<std::size_t>(byte), topRow_ > 0 && topRow_ >= ScrollLimit(false)};
+    }
+    const auto first = Sci(SCI_GETFIRSTVISIBLELINE);
+    const auto line = Sci(SCI_DOCLINEFROMVISIBLE, first);
+    const auto start = Sci(SCI_POSITIONFROMLINE, line);
+    const auto subrow = first - Sci(SCI_VISIBLEFROMDOCLINE, line);
+    auto byte = std::max<Position>(0, start);
+    if (subrow > 0)
+        byte += (Sci(SCI_GETLINEENDPOSITION, line) - start) * subrow / std::max<Position>(1, Sci(SCI_WRAPCOUNT, line));
+    const auto last = Sci(SCI_GETLINECOUNT) - 1;
+    return {static_cast<std::size_t>(byte), first > 0 && first + Sci(SCI_LINESONSCREEN) >=
+        Sci(SCI_VISIBLEFROMDOCLINE, last) + Sci(SCI_WRAPCOUNT, last)};
+}
+
+void Editor::FollowEditor() {
+    if (!preview_ || loading_.valid())
+        return;
+    // Do not snap a partially visible preview paragraph back to its start.
+    if (previewScrollRow_) {
+        const auto row = viewport_ ? topRow_ : static_cast<std::uint64_t>(Sci(SCI_GETFIRSTVISIBLELINE));
+        if (*previewScrollRow_ == row)
+            return;
+        previewScrollRow_.reset();
+    }
+    preview_->Follow(MarkdownTop());
+}
+
+void Editor::ScrollFromPreview() {
+    const auto target = preview_->ReadScroll();
+    if (!target)
+        return;
+    const auto byte = std::min(static_cast<Position>(target->byte), Doc(SCI_GETLENGTH));
+    if (viewport_) {
+        topRow_ = target->bottom ? ScrollLimit(false) : std::min(RowAtPosition(byte), ScrollLimit(false));
+        previewScrollRow_ = topRow_;
+        restoreAnchor_.reset();
+        viewportDirty_ = true;
+        UpdateViewport();
+    } else {
+        const auto line = Sci(SCI_LINEFROMPOSITION, byte);
+        auto row = Sci(SCI_VISIBLEFROMDOCLINE, line);
+        if (target->bottom) {
+            const auto last = Sci(SCI_GETLINECOUNT) - 1;
+            row = Sci(SCI_VISIBLEFROMDOCLINE, last) + Sci(SCI_WRAPCOUNT, last);
+        } else if (settings_.wrap) {
+            const auto start = Sci(SCI_POSITIONFROMLINE, line);
+            const auto width = std::max<Position>(1, Sci(SCI_GETLINEENDPOSITION, line) - start);
+            const auto count = std::max<Position>(1, Sci(SCI_WRAPCOUNT, line));
+            row += std::min(count - 1, (byte - start) * count / width);
+        }
+        Sci(SCI_SETFIRSTVISIBLELINE, row);
+        previewScrollRow_ = Sci(SCI_GETFIRSTVISIBLELINE);
+    }
+}
+
 void Editor::Layout() {
     if (!status_)
         return;
@@ -841,10 +926,12 @@ void Editor::Layout() {
     const int bottom = area.bottom - (footer.bottom - footer.top);
     const int verticalWidth = viewport_ || binarySize_ ? GetSystemMetricsForDpi(SM_CXVSCROLL, dpi) : 0;
     const int horizontalHeight = viewport_ && !settings_.wrap ? GetSystemMetricsForDpi(SM_CYHSCROLL, dpi) : 0;
-    const int editorWidth = std::max(0, static_cast<int>(area.right) - verticalWidth);
+    const int sourceWidth = preview_ ? preview_->Place(area.right, top, std::max(0, bottom - top), previewSplit_) :
+        static_cast<int>(area.right);
+    const int editorWidth = std::max(0, sourceWidth - verticalWidth);
     const int height = std::max(0, bottom - top - horizontalHeight);
     MoveWindow(editor_, 0, top, editorWidth, height, TRUE);
-    filter_.PlaceFilter(area.right, bottom);
+    filter_.PlaceFilter(sourceWidth, bottom);
     ShowWindow(verticalBar_, viewport_ || binarySize_ ? SW_SHOWNA : SW_HIDE);
     ShowWindow(horizontalBar_, horizontalHeight ? SW_SHOWNA : SW_HIDE);
     if (viewport_ || binarySize_) {
@@ -860,6 +947,7 @@ void Editor::Layout() {
         }
     }
     QueueLogPaint();
+    FollowEditor();
     if (findVisible_ && GetParent(queryBox_) == window)
         LayoutFind(area, dpi);
     QueueHighlight();
@@ -1290,6 +1378,8 @@ void Editor::UpdateMenu() {
                 formatCopy ? Tr(L"&Format to Copy…\tShift+Alt+F") : Tr(L"&Format Document\tShift+Alt+F"));
     const auto formatReady = FormatAvailable();
     enable(formatDocument, formatReady);
+    enable(toggleMarkdown, !loading_.valid() && !binarySize_ && document_.TextEncoding() != Encoding::mixedUtf8);
+    CheckMenuItem(menu, toggleMarkdown, MF_BYCOMMAND | (previewEnabled_ ? MF_CHECKED : MF_UNCHECKED));
     enable(toggleSyntax, editable && language_ != Language::plain);
     enable(previousSection, (viewport_ || binarySize_) && topRow_ > 0);
     enable(nextSection, (viewport_ || binarySize_) && topRow_ < ScrollLimit(false));
@@ -1309,6 +1399,8 @@ void Editor::ApplySettings(const EditorSettings& settings) {
     const bool moveFind = settings_.floatingSearch != settings.floatingSearch;
     const bool fontChanged = settings_.fontFace != settings.fontFace || settings_.fontSize != settings.fontSize ||
                              settings_.chineseFontFace != settings.chineseFontFace;
+    if (preview_ && (fontChanged || settings_.zoomPercent != settings.zoomPercent))
+        preview_->Changed(1);
     settings_ = settings;
     if (fontChanged) {
         const auto font = ToUtf8(settings_.fontFace);
@@ -1461,6 +1553,10 @@ SessionTab Editor::Session() const {
 
 void Editor::Changed(const SCNotification& change) {
     ++*revision_;
+    if (preview_) {
+        previewScrollRow_.reset();
+        preview_->Changed();
+    }
     if (!appending_) {
         filter_.Close();
         if (reloadEnabled_)
@@ -1759,6 +1855,13 @@ bool Editor::AttachDocument(LoadResult result, RecoveryDraft* draft) {
     }
     loadError_.clear();
     binarySize_ = result.binarySize;
+    previewScrollRow_.reset();
+    if (binarySize_ || document_.TextEncoding() == Encoding::mixedUtf8) {
+        preview_.reset();
+        previewEnabled_ = false;
+    } else if (preview_) {
+        preview_->Changed(1);
+    }
     logCursor_ = {result.source, std::move(result.rawTail)};
     external_ = DiskChange::unchanged;
     if (binarySize_ || document_.TextEncoding() == Encoding::mixedUtf8)
@@ -1832,6 +1935,9 @@ bool Editor::AttachDocument(LoadResult result, RecoveryDraft* draft) {
 }
 
 void Editor::ConfigureSyntax() {
+    // A plain document has no lexer to advance SCI_GETENDSTYLED. Repeated
+    // idle styling after a long scroll would starve the UI's refresh timers.
+    Sci(SCI_SETIDLESTYLING, syntaxEnabled_ && !viewport_ ? SC_IDLESTYLING_TOVISIBLE : SC_IDLESTYLING_NONE);
     ApplySyntax(editor_, syntaxEnabled_ ? language_ : Language::plain);
     if (syntaxBuffer_)
         DestroyWindow(std::exchange(syntaxBuffer_, nullptr));
@@ -4002,6 +4108,7 @@ void Editor::RenderViewport() {
     UpdateStatus();
     QueueHighlight();
     UpdateScrollbars();
+    FollowEditor();
 }
 
 void Editor::UpdateScrollbars() {
@@ -4316,6 +4423,15 @@ void Editor::BookmarkCommand(WORD command, Position position) {
 }
 
 void Editor::CommandReceived(WORD command) {
+    if (preview_ && GetFocus() == preview_->Pane()) {
+        if (command == copy)
+            SendMessageW(preview_->Pane(), WM_COPY, 0, 0);
+        if (command == selectAll)
+            SendMessageW(preview_->Pane(), EM_SETSEL, 0, -1);
+        if (command == copy || command == selectAll || command == cut || command == paste ||
+            command == undo || command == redo)
+            return;
+    }
     if (command == filterLines) {
         if (filter_.Visible()) {
             filter_.Close();
@@ -4488,6 +4604,10 @@ void Editor::CommandReceived(WORD command) {
         break;
     case documentStart: JumpDocument(false); break;
     case documentEnd: JumpDocument(true); break;
+    case toggleMarkdown:
+        if (!loading_.valid() && !binarySize_ && document_.TextEncoding() != Encoding::mixedUtf8)
+            ShowPreview(!previewEnabled_);
+        break;
     case toggleSyntax:
         if (!loading_.valid() && !binarySize_ && language_ != Language::plain) {
             syntaxOverride_ = !syntaxEnabled_;
@@ -4521,6 +4641,10 @@ void Editor::CommandReceived(WORD command) {
 }
 
 bool Editor::NavigateControls(const MSG& message) {
+    if (preview_ && message.message == WM_KEYDOWN && message.wParam == VK_F6 && !findVisible_) {
+        SetFocus(GetFocus() == editor_ ? preview_->Pane() : editor_);
+        return true;
+    }
     if (message.hwnd == editor_ && (message.message == WM_KEYDOWN || message.message == WM_SYSKEYDOWN)) {
         const bool ctrl = GetKeyState(VK_CONTROL) < 0, shift = GetKeyState(VK_SHIFT) < 0;
         const bool alt = GetKeyState(VK_MENU) < 0;
@@ -4587,7 +4711,24 @@ LRESULT Editor::Dispatch(UINT message, WPARAM wParam, LPARAM lParam) {
             LayoutFind(area, GetDpiForWindow(findHost_));
         }
         return 0;
+    case markdownResize:
+        if (preview_) {
+            RECT area{};
+            GetClientRect(window, &area);
+            previewSplit_ = wParam ? 500 : std::clamp(MulDiv(static_cast<int>(lParam), 1000,
+                std::max(1L, area.right)), 150, 850);
+            Layout();
+        }
+        return 0;
+    case markdownScroll:
+        if (preview_ && reinterpret_cast<HWND>(wParam) == preview_->Pane() && !loading_.valid())
+            ScrollFromPreview();
+        return 0;
     case WM_SHOWWINDOW:
+        if (!wParam)
+            preview_.reset();
+        else if (previewEnabled_ && !preview_)
+            ShowPreview(true);
         matchList_.SetTabVisible(wParam != 0);
         filter_.SetTabVisible(wParam != 0);
         if (findHost_) {
@@ -4606,6 +4747,8 @@ LRESULT Editor::Dispatch(UINT message, WPARAM wParam, LPARAM lParam) {
         }
         break;
     case WM_SYSCOLORCHANGE:
+        if (preview_)
+            preview_->Changed(1);
         if (editor_) {
             ConfigureSyntax();
             LogPalette();
@@ -4614,7 +4757,9 @@ LRESULT Editor::Dispatch(UINT message, WPARAM wParam, LPARAM lParam) {
         }
         break;
     case WM_COMMAND:
-        if (LOWORD(wParam) == findInput && HIWORD(wParam) == EN_CHANGE)
+        if (preview_ && reinterpret_cast<HWND>(lParam) == preview_->Pane() && HIWORD(wParam) == EN_VSCROLL)
+            PostMessageW(window, markdownScroll, static_cast<WPARAM>(lParam), 0);
+        else if (LOWORD(wParam) == findInput && HIWORD(wParam) == EN_CHANGE)
             QueryChanged();
         else if (LOWORD(wParam) == searchPatternMode && HIWORD(wParam) == CBN_SELCHANGE)
             QueryChanged();
@@ -4651,6 +4796,8 @@ LRESULT Editor::Dispatch(UINT message, WPARAM wParam, LPARAM lParam) {
         case SCN_UPDATEUI:
             if (paintingViewport_)
                 break;
+            if (!viewport_ && (notification.updated & SC_UPDATE_V_SCROLL))
+                FollowEditor();
             if (notification.updated & (SC_UPDATE_V_SCROLL | SC_UPDATE_H_SCROLL))
                 QueueLogPaint();
             if (notification.updated & (SC_UPDATE_SELECTION | SC_UPDATE_V_SCROLL | SC_UPDATE_H_SCROLL))
@@ -4708,7 +4855,9 @@ LRESULT Editor::Dispatch(UINT message, WPARAM wParam, LPARAM lParam) {
         return 0;
     }
     case WM_TIMER:
-        if (wParam == fileTimer)
+        if (wParam == markdownTimer && preview_ && !loading_.valid())
+            preview_->Tick(storage_ ? storage_ : editor_, MarkdownTop(), settings_);
+        else if (wParam == fileTimer)
             PollFile();
         else if (wParam == logStyleTimer)
             PaintVisibleLog();
@@ -4753,6 +4902,7 @@ LRESULT Editor::Dispatch(UINT message, WPARAM wParam, LPARAM lParam) {
     case WM_DESTROY:
         if (saving_.Running())
             saving_.Wait();
+        preview_.reset();
         revision_.reset();
         if (findHost_)
             DestroyWindow(findHost_);

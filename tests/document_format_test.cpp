@@ -40,6 +40,9 @@ int main(int argc, char** argv) {
               GuessLanguage(" \r\n") == Language::plain, "Plain text was misclassified.");
         Check(DetectLanguage(L"FILE.CPP") == Language::cpp && DetectLanguage(L"Untitled.txt") == Language::plain,
               "File extension detection changed.");
+        Check(DetectLanguage(L"README.MD") == Language::markdown &&
+              DetectLanguage(L"notes.markdown") == Language::markdown && !CanFormat(Language::markdown),
+              "Markdown files should not use the language of embedded snippets.");
         Check(DetectLanguage(L"index.HTML") == Language::html &&
               DetectLanguage(L"query.sql") == Language::sql && DetectLanguage(L"Example.java") == Language::java &&
               DetectLanguage(L"Module.vb") == Language::visualBasic && DetectLanguage(L"Module.psm1") == Language::powerShell,

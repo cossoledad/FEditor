@@ -174,7 +174,8 @@ HMENU WorkspaceMenu(HMENU& recent) {
     const auto view = CreatePopupMenu();
     AddItems(view, {{toggleWrap, Tr(L"&Wrap to Window")}, {toggleLineNumbers, Tr(L"&Line Numbers")},
                     {toggleEol, Tr(L"Show Line &Endings")}, {toggleWhitespace, Tr(L"Show Spaces and &Tabs")},
-                    {toggleSyntax, Tr(L"&Syntax Highlighting")}, {0, nullptr},
+                    {toggleSyntax, Tr(L"&Syntax Highlighting")},
+                    {toggleMarkdown, Tr(L"Markdown Preview\tCtrl+Shift+V")}, {0, nullptr},
                     {previousSection, Tr(L"Scroll Up\tCtrl+Page Up")},
                     {nextSection, Tr(L"Scroll Down\tCtrl+Page Down")}});
     AddItems(view, {{0, nullptr}, {autoReload, Tr(L"Auto Reload")},
@@ -2049,6 +2050,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
         app->Open(file);
 
     ACCEL shortcuts[] = {
+        {FVIRTKEY | FCONTROL | FSHIFT, 'V', toggleMarkdown},
         {FVIRTKEY | FCONTROL | FSHIFT, 'F', filterLines}, {FVIRTKEY | FCONTROL | FSHIFT, 'L', followFile},
         {FVIRTKEY | FCONTROL | FSHIFT, 'T', reopenClosed}, {FVIRTKEY | FCONTROL | FALT, 'S', saveAll},
         {FVIRTKEY, VK_F5, reloadFile}, {FVIRTKEY | FCONTROL, VK_F2, toggleBookmark},
