@@ -23,13 +23,13 @@ enum Command : WORD {
     duplicateLines, deleteLines, moveLinesUp, moveLinesDown, indentLines, unindentLines,
     toggleComment, trimLines, removeBlankLines, uniqueLines, sortLines, sortLinesDescending,
     toggleBookmark, nextBookmark, previousBookmark, clearBookmarks, copyBookmarkedLines,
-    markMatches,
+    markMatches, autoReload, followFile, highlightLog, filterLines,
     firstOpenEncoding = 1100, firstReopenEncoding = 1120, firstSaveEncoding = 1140,
     eolCrLf = 1160, eolLf, eolCr, languageAuto = 1170, firstLanguage,
     firstRecentFile = 1200, firstEditorZoom = 1300, editorZoomIn = 1320, editorZoomOut, resetEditorZoom, printSelectedText
 };
 
-static_assert(markMatches < firstOpenEncoding);
+static_assert(filterLines < firstOpenEncoding);
 
 inline constexpr Encoding openEncodings[]{
     Encoding::utf8, Encoding::utf16LE, Encoding::utf16BE, Encoding::gb18030, Encoding::big5,
@@ -53,6 +53,8 @@ inline constexpr UINT editorRecordSearch = WM_APP + 7;
 inline constexpr UINT editorChooseSearch = WM_APP + 8;
 inline constexpr UINT editorZoomWheel = WM_APP + 9;
 inline constexpr UINT editorWillClose = WM_APP + 10;
+inline constexpr UINT editorNewResults = WM_APP + 11;
+inline constexpr UINT editorCheckFile = WM_APP + 12;
 
 bool RegisterEditorTab(HINSTANCE instance);
 HWND CreateEditorTab(HWND parent, HINSTANCE instance, const EditorSettings& settings, unsigned untitledNumber);
@@ -65,6 +67,7 @@ RecoveryDraft CaptureEditorDraft(HWND tab, const SessionStore& store);
 void RestoreEditorView(HWND tab, ViewPosition view);
 void EditorDraftWarning(HWND tab, bool failed);
 bool RestoreEditorDraft(HWND tab, RecoveryDraft draft);
+bool LoadEditorResults(HWND tab, const TextSource& source);
 void SetEditorTabLanguage(HWND tab, std::optional<Language> language);
 void ApplyEditorTabSettings(HWND tab, const EditorSettings& settings);
 void EditorTabWorkspaceChanged(HWND tab);

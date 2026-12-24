@@ -29,6 +29,7 @@ using Loader = std::unique_ptr<Scintilla::ILoader, ReleaseLoader>;
 struct LoadResult {
     Loader loader;
     FileSnapshot source;
+    std::string rawTail;
     Encoding encoding = Encoding::utf8;
     bool hasBom = false;
     std::optional<std::uint64_t> binarySize;
@@ -60,7 +61,8 @@ std::wstring ToWide(std::string_view text);
 const wchar_t* EncodingName(Encoding encoding);
 LoadResult LoadText(const std::filesystem::path& path, Loader loader,
                     OpenOptions options, std::stop_token stop, bool indexViewport = false,
-                    std::uintmax_t minimumSize = 0);
+                    std::uintmax_t minimumSize = 0, bool growing = false);
+std::string DecodeAppend(std::string_view input, Encoding encoding, std::size_t& consumed);
 SaveResult SaveStream(const std::filesystem::path& path, const TextSource& source, Encoding encoding,
                       bool writeBom, const FileSnapshot* expected = nullptr);
 SaveResult SaveText(const std::filesystem::path& path, std::string_view text, Encoding encoding,

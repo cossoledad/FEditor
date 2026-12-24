@@ -313,6 +313,18 @@ ViewportRows::ViewportRows(const TextViewportIndex& index, int wrapColumns) : wr
 
 void ViewportRows::Update(const TextViewportIndex& index, std::size_t first, std::size_t oldCount,
                           std::size_t newCount) {
+    if (wrapColumns_ && oldCount && first + newCount == index.Lines() && first / lineBlock < blocks_.size()) {
+        // An append changes only the final block and any newly created blocks.
+        const auto block = first / lineBlock;
+        total_ = blocks_[block];
+        blocks_.resize(block);
+        for (auto line = block * lineBlock; line < index.Lines(); ++line) {
+            if (line % lineBlock == 0)
+                blocks_.push_back(total_);
+            total_ += RowsFor(index.Width(line));
+        }
+        return;
+    }
     if (!wrapColumns_ || oldCount != newCount || !oldCount) {
         *this = ViewportRows(index, wrapColumns_);
         return;

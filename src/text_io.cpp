@@ -208,8 +208,14 @@ const wchar_t* EncodingName(Encoding encoding) {
     return L"";
 }
 
+std::string DecodeAppend(std::string_view input, Encoding encoding, std::size_t& consumed) {
+    consumed = CompleteBytes(input, encoding, false);
+    return DecodeChunk(input.substr(0, consumed), encoding);
+}
+
 LoadResult LoadText(const std::filesystem::path& path, Loader loader,
-                    OpenOptions options, std::stop_token stop, bool indexViewport, std::uintmax_t minimumSize) {
+                    OpenOptions options, std::stop_token stop, bool indexViewport, std::uintmax_t minimumSize,
+                    bool growing) {
     LoadResult result;
     try {
         const FileHandle input(CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE |
@@ -222,7 +228,12 @@ LoadResult LoadText(const std::filesystem::path& path, Loader loader,
         if (result.source.version.size < minimumSize)
             throw TextError{Tr(L"File changed while opening. Reopen it.")};
         const auto verifySource = [&] {
-            if (!result.source.Matches(SnapshotFile(path)))
+            const auto current = SnapshotFile(path);
+            const auto& initial = result.source.version;
+            if (growing && !options.binary && initial.identity && current.version.identity == initial.identity &&
+                current.version.size > initial.size)
+                return;
+            if (!result.source.Matches(current))
                 throw TextError{Tr(L"File changed while opening. Reopen it.")};
         };
 
@@ -231,15 +242,18 @@ LoadResult LoadText(const std::filesystem::path& path, Loader loader,
             result.viewport = std::make_shared<TextViewportIndex>();
         std::string buffer(chunkSize + 4, '\0');
         std::size_t carry = 0;
+        auto remaining = result.source.version.size;
         bool first = true;
         bool eof = false;
         do {
             if (stop.stop_requested())
                 return result;
             DWORD read = 0;
-            if (!ReadFile(input.get(), buffer.data() + carry, static_cast<DWORD>(chunkSize), &read, nullptr))
+            const auto wanted = static_cast<DWORD>(std::min<std::uint64_t>(chunkSize, remaining));
+            if (!ReadFile(input.get(), buffer.data() + carry, wanted, &read, nullptr) || read != wanted)
                 throw TextError{Tr(L"Could not read the file completely.")};
-            eof = read < chunkSize;
+            remaining -= read;
+            eof = remaining == 0;
             std::string_view bytes(buffer.data(), carry + read);
             if (first) {
                 result.encoding = options.encoding.value_or(Encoding::utf8);
@@ -263,7 +277,14 @@ LoadResult LoadText(const std::filesystem::path& path, Loader loader,
                 }
                 first = false;
             }
-            const auto complete = CompleteBytes(bytes, result.encoding, eof);
+            const auto complete = CompleteBytes(bytes, result.encoding, eof && !growing);
+            if (complete >= 128)
+                result.rawTail.assign(bytes.substr(complete - 128, 128));
+            else {
+                result.rawTail.append(bytes.substr(0, complete));
+                if (result.rawTail.size() > 128)
+                    result.rawTail.erase(0, result.rawTail.size() - 128);
+            }
             const auto text = result.encoding == Encoding::mixedUtf8 ? std::string(bytes.substr(0, complete)) :
                               DecodeChunk(bytes.substr(0, complete), result.encoding);
             lines.Scan(text, result);
@@ -278,6 +299,7 @@ LoadResult LoadText(const std::filesystem::path& path, Loader loader,
                 std::char_traits<char>::move(buffer.data(), tail.data(), carry);
         } while (!eof);
         verifySource();
+        result.source.version.size -= carry;
         if (!lines.foundEol && lines.pendingCR)
             result.eolMode = SC_EOL_CR;
         result.longestLine = std::max(result.longestLine, lines.lineLength);

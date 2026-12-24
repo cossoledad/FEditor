@@ -28,6 +28,8 @@
 #include "editor_tab.h"
 #include "bookmarks.h"
 #include "line_edit.h"
+#include "log_analysis.h"
+#include "file_monitor.h"
 #include "editor_fonts.h"
 #include "utf8_unit.h"
 #include "match_list.h"
@@ -78,6 +80,7 @@ constexpr UINT_PTR loadTimer = 1, highlightTimer = 2, countTimer = 3, findTimer 
 constexpr UINT_PTR formatTimer = 5, languageTimer = 6;
 constexpr UINT_PTR replaceTimer = 7, binarySearchTimer = 8;
 constexpr UINT_PTR viewportTimer = 9, binaryIndexTimer = 10, bookmarkTimer = 11;
+constexpr UINT_PTR fileTimer = 12, logStyleTimer = 13;
 constexpr int matchIndicator = 8;
 constexpr int viewportEolStyle = 64;
 constexpr int viewportChineseStyle = 65;
@@ -125,6 +128,11 @@ struct ViewportLine {
     std::size_t number;
     const char* eol;
 };
+
+bool LogExtension(const Path& file) {
+    const auto ext = file.extension().wstring();
+    return !_wcsicmp(ext.c_str(), L".log") || !_wcsicmp(ext.c_str(), L".trace") || !_wcsicmp(ext.c_str(), L".out");
+}
 
 std::wstring DisplayBytes(std::uint64_t bytes) {
     if (bytes >= 1024ull * 1024 * 1024)
@@ -225,7 +233,7 @@ public:
     RecoveryDraft CaptureDraft(const SessionStore& store);
     void RestoreView(ViewPosition view);
     void DraftWarning(bool failed) { draftWarning_ = failed; UpdateStatus(); }
-    bool RestoreDraft(RecoveryDraft draft);
+    bool RestoreDraft(RecoveryDraft draft, const TextSource* results = nullptr);
     void SetLanguage(std::optional<Language> language);
     void UpdateHistoryMenu();
     void Relocalize();
@@ -269,6 +277,20 @@ private:
     std::future<FormatResult> formatting_;
     std::stop_source stopFormatting_;
     DocumentFile document_;
+    LogCursor logCursor_;
+    std::future<FileUpdate> fileCheck_;
+    std::uint64_t monitorGeneration_ = 0, checkGeneration_ = 0;
+    DiskChange external_ = DiskChange::unchanged;
+    bool reloadEnabled_ = false, following_ = false, appending_ = false, automaticOpen_ = false;
+    bool resumeEnd_ = false, logColors_ = false;
+    std::optional<bool> logOverride_;
+    bool AtBottom() const;
+    void PollFile();
+    void StopMonitoring();
+    void ApplyFileUpdate(FileUpdate update);
+    void LogPalette();
+    void PaintVisibleLog();
+    void QueueLogPaint();
     struct SaveOutcome { SaveResult result; DocumentFile document; bool copy = false; };
     BackgroundWriter<SaveOutcome> saving_;
     DocumentPath savingTo_;
@@ -318,7 +340,14 @@ private:
     bool highlightQueued_ = false;
     MatchListWindow matchList_{
         [this](std::uint64_t row) { return MatchExcerpt(row); },
-        [this](std::uint64_t row) { JumpToMatch(row); }};
+        [this](std::uint64_t row) { JumpToMatch(row); },
+        [this](std::size_t line) { RevealLine(line); }};
+    MatchListWindow filter_{{}, {}, [this](std::size_t line) { RevealLine(line); }};
+    void RevealLine(std::size_t line) {
+        const auto pos = Doc(SCI_POSITIONFROMLINE, line);
+        ShowRange(pos, pos);
+        SetFocus(editor_);
+    }
     std::string query_;
     SearchMode searchMode_ = SearchMode::literal;
     MultilineRegex multilineRegex_;
@@ -803,6 +832,7 @@ void Editor::Layout() {
     const int editorWidth = std::max(0, static_cast<int>(area.right) - verticalWidth);
     const int height = std::max(0, bottom - top - horizontalHeight);
     MoveWindow(editor_, 0, top, editorWidth, height, TRUE);
+    filter_.PlaceFilter(area.right, bottom);
     ShowWindow(verticalBar_, viewport_ || binarySize_ ? SW_SHOWNA : SW_HIDE);
     ShowWindow(horizontalBar_, horizontalHeight ? SW_SHOWNA : SW_HIDE);
     if (viewport_ || binarySize_) {
@@ -817,6 +847,7 @@ void Editor::Layout() {
             ResizeViewport();
         }
     }
+    QueueLogPaint();
     if (findVisible_ && GetParent(queryBox_) == window)
         LayoutFind(area, dpi);
     QueueHighlight();
@@ -943,6 +974,179 @@ void Editor::UpdateTitle() {
     SendMessageW(Owner(), editorTabChanged, reinterpret_cast<WPARAM>(window), 0);
 }
 
+bool Editor::AtBottom() const {
+    if (viewport_)
+        return topRow_ >= ScrollLimit(false) &&
+            (!viewportSelection_ || viewportSelection_->first == viewportSelection_->second);
+    const auto last = Sci(SCI_GETLINECOUNT) - 1;
+    return Sci(SCI_GETSELECTIONEMPTY) && Sci(SCI_GETFIRSTVISIBLELINE) + Sci(SCI_LINESONSCREEN) >=
+        Sci(SCI_VISIBLEFROMDOCLINE, last) + Sci(SCI_WRAPCOUNT, last);
+}
+
+void Editor::StopMonitoring() {
+    reloadEnabled_ = following_ = false;
+    ++monitorGeneration_;
+    if (!fileCheck_.valid())
+        KillTimer(window, fileTimer);
+}
+
+void Editor::PollFile() {
+    KillTimer(window, fileTimer);
+    const auto defer = [&](UINT ms) { SetTimer(window, fileTimer, ms, nullptr); };
+    if (FilePath().empty() || loading_.valid() || saving_.Running() || binarySize_ ||
+        !(GetWindowLongPtrW(window, GWL_STYLE) & WS_VISIBLE))
+        return;
+    if (filter_.Visible() || matchList_.Visible()) {
+        if (reloadEnabled_)
+            defer(450);
+        return;
+    }
+    if (!IsWindowEnabled(Owner()) || viewportReflow_.valid() || replacing_) {
+        defer(200);
+        return;
+    }
+    try {
+        if (!fileCheck_.valid()) {
+            checkGeneration_ = monitorGeneration_;
+            std::packaged_task<FileUpdate()> job([path = FilePath(), cursor = logCursor_,
+                encoding = document_.TextEncoding(), append = reloadEnabled_ && !Dirty()] {
+                return CheckFile(path, cursor, encoding, append);
+            });
+            fileCheck_ = job.get_future();
+            std::thread(std::move(job)).detach();
+            defer(30);
+            return;
+        }
+        if (fileCheck_.wait_for(0ms) != std::future_status::ready) {
+            defer(30);
+            return;
+        }
+        auto change = fileCheck_.get();
+        if (checkGeneration_ == monitorGeneration_) {
+            const bool more = change.more;
+            ApplyFileUpdate(std::move(change));
+            if (more && reloadEnabled_ && !loading_.valid()) {
+                defer(10);
+                return;
+            }
+        } else if (reloadEnabled_) {
+            defer(10);
+            return;
+        }
+    } catch (...) {
+        external_ = DiskChange::unavailable;
+        UpdateStatus();
+    }
+    if (reloadEnabled_ && !loading_.valid())
+        defer(450);
+}
+
+void Editor::ApplyFileUpdate(FileUpdate update) {
+    const bool live = reloadEnabled_ && !Dirty();
+    const bool scroll = following_ && AtBottom();
+    if (live && update.change == DiskChange::appended) {
+        const auto length = Doc(SCI_GETLENGTH);
+        const auto newLength = static_cast<std::size_t>(length) + update.text.size();
+        const bool switchView = !viewport_ && (newLength >= sectionedDocumentThreshold ||
+            Doc(SCI_GETLINECOUNT) + std::ranges::count(update.text, '\n') >= sectionedLineCount ||
+            newLength - Doc(SCI_POSITIONFROMLINE, Doc(SCI_GETLINECOUNT) - 1) >= sectionedLineThreshold);
+        if (switchView || Doc(SCI_CANUNDO) || Doc(SCI_CANREDO)) {
+            update.change = DiskChange::reload;
+        } else {
+            StopFind();
+            ResetMatchIndex();
+            InvalidateFormat();
+            emptyMatch_.reset();
+            searchStatus_.clear();
+            appending_ = true;
+            Doc(SCI_SETUNDOCOLLECTION, 0);
+            Doc(SCI_APPENDTEXT, update.text.size(), reinterpret_cast<LPARAM>(update.text.data()));
+            Doc(SCI_SETUNDOCOLLECTION, 1);
+            Doc(SCI_SETSAVEPOINT);
+            appending_ = false;
+            if (static_cast<std::size_t>(Doc(SCI_GETLENGTH)) != newLength) {
+                StopMonitoring();
+                external_ = DiskChange::unavailable;
+            } else {
+                logCursor_ = std::move(update.cursor);
+                external_ = DiskChange::unchanged;
+            }
+            UpdateMargin();
+            if (viewport_) {
+                viewportDirty_ = true;
+                ResizeViewport();
+                UpdateViewport();
+            }
+            if (scroll)
+                JumpDocument(true);
+            UpdateTitle();
+            UpdateStatus();
+            return;
+        }
+    }
+    if (live && update.change == DiskChange::reload) {
+        const auto view = View();
+        Open({FilePath(), update.cursor.source}, OpenOptions{document_.TextEncoding()}, true);
+        if (loading_.valid()) {
+            automaticOpen_ = true;
+            resumeEnd_ = scroll;
+            if (!scroll)
+                pendingView_ = view;
+        }
+        return;
+    }
+    if (external_ != update.change || reloadEnabled_) {
+        external_ = update.change;
+        UpdateStatus();
+    }
+}
+
+void Editor::LogPalette() {
+    if (!logColors_)
+        return;
+    HIGHCONTRASTW contrast{sizeof(contrast)};
+    const bool high = SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(contrast), &contrast, 0) &&
+        (contrast.dwFlags & HCF_HIGHCONTRASTON);
+    constexpr COLORREF colors[]{RGB(145, 0, 24), RGB(210, 22, 30), RGB(177, 83, 0), RGB(0, 88, 190),
+                                RGB(98, 105, 116), RGB(0, 119, 56), RGB(0, 110, 131), RGB(121, 56, 166)};
+    for (std::size_t i = 0; i < std::size(colors); ++i) {
+        const auto style = static_cast<unsigned>(LogStyle::critical) + i;
+        Sci(SCI_STYLESETFORE, style, high ? GetSysColor(COLOR_WINDOWTEXT) : colors[i]);
+        Sci(SCI_STYLESETBOLD, style, !i || (high && i < 3));
+    }
+    QueueLogPaint();
+}
+
+void Editor::QueueLogPaint() {
+    if (logColors_ && !viewport_ && !binarySize_)
+        SetTimer(window, logStyleTimer, 16, nullptr);
+}
+
+void Editor::PaintVisibleLog() {
+    KillTimer(window, logStyleTimer);
+    if (!logColors_ || viewport_ || binarySize_ || loading_.valid())
+        return;
+    const auto first = Sci(SCI_GETFIRSTVISIBLELINE);
+    const auto from = Sci(SCI_POSITIONFROMLINE, Sci(SCI_DOCLINEFROMVISIBLE, first));
+    const auto last = Sci(SCI_DOCLINEFROMVISIBLE, first + Sci(SCI_LINESONSCREEN) + 1);
+    const auto end = last < 0 || last >= Sci(SCI_GETLINECOUNT) ? Sci(SCI_GETLENGTH) :
+        Sci(SCI_GETLINEENDPOSITION, last);
+    if (end <= from || from < 0)
+        return;
+    try {
+        const auto length = static_cast<std::size_t>(end - from);
+        std::vector<char> styles(length);
+        const auto text = reinterpret_cast<const char*>(Sci(SCI_GETRANGEPOINTER, from, length));
+        if (text) {
+            StyleLog({text, length}, styles);
+            Sci(SCI_STARTSTYLING, from);
+            Sci(SCI_SETSTYLINGEX, length, reinterpret_cast<LPARAM>(styles.data()));
+        }
+    } catch (const std::bad_alloc&) {
+        // Highlighting is optional when memory is tight.
+    }
+}
+
 void Editor::UpdateStatus() {
     const auto position = SourcePosition(Sci(SCI_GETCURRENTPOS));
     const auto line = Doc(SCI_LINEFROMPOSITION, position) + 1;
@@ -977,11 +1181,21 @@ void Editor::UpdateStatus() {
         if (!formatStatus_.empty())
             detail += L"    ·    " + formatStatus_;
     }
+    if (external_ != DiskChange::unchanged) {
+        const auto label = external_ == DiskChange::missing ? Tr(L"File missing") :
+            external_ == DiskChange::invalid ? Tr(L"Check encoding") :
+            external_ == DiskChange::unavailable ? Tr(L"File unavailable") : Tr(L"Changed on disk · F5");
+        detail = std::wstring(label) + L"  ·  " + detail;
+    } else if (reloadEnabled_) {
+        const auto label = filter_.Visible() || matchList_.Visible() ? Tr(L"Refresh paused") :
+            !following_ ? Tr(L"Auto Reload") : AtBottom() ? Tr(L"Following") : Tr(L"Scroll paused");
+        detail = std::wstring(label) + L"  ·  " + detail;
+    }
     if (draftWarning_)
         detail += std::wstring(L"    ·    ") + Tr(L"Draft not saved");
     const auto encoding = binarySize_ ? std::wstring{} : std::wstring(EncodingName(document_.TextEncoding())) +
         L"  ·  " + (eol == SC_EOL_LF ? L"LF" : eol == SC_EOL_CR ? L"CR" : L"CRLF");
-    matchList_.Update(matches_ ? matches_->Size() : 0, searchStatus_);
+    matchList_.Update(matches_, matchIndexReady_, searchStatus_);
     if (findVisible_ && displayedFindStatus_ != searchStatus_) {
         displayedFindStatus_ = searchStatus_;
         SetWindowTextW(findStatus_, displayedFindStatus_.c_str());
@@ -1018,6 +1232,15 @@ void Editor::UpdateMenu() {
     const bool ready = !loading_.valid() && !saving_.Running();
     enable(printDocument, ready);
     enable(reloadFile, ready && !FilePath().empty());
+    const bool monitor = ready && !binarySize_ && !FilePath().empty() &&
+        document_.TextEncoding() != Encoding::mixedUtf8 && !Dirty();
+    enable(autoReload, monitor);
+    enable(followFile, monitor);
+    enable(highlightLog, ready && !binarySize_);
+    enable(filterLines, ready && !binarySize_ && document_.TextEncoding() != Encoding::mixedUtf8);
+    CheckMenuItem(menu, autoReload, MF_BYCOMMAND | (reloadEnabled_ ? MF_CHECKED : MF_UNCHECKED));
+    CheckMenuItem(menu, followFile, MF_BYCOMMAND | (following_ ? MF_CHECKED : MF_UNCHECKED));
+    CheckMenuItem(menu, highlightLog, MF_BYCOMMAND | (logColors_ ? MF_CHECKED : MF_UNCHECKED));
     const auto selected = viewport_ ? viewportSelection_.value_or(std::pair<Position, Position>{}) :
         std::pair{Sci(SCI_GETSELECTIONSTART), Sci(SCI_GETSELECTIONEND)};
     enable(printSelectedText, ready && selected.first < selected.second);
@@ -1080,6 +1303,7 @@ void Editor::ApplySettings(const EditorSettings& settings) {
         Sci(SCI_STYLESETFONT, STYLE_DEFAULT, reinterpret_cast<LPARAM>(font.c_str()));
         Sci(SCI_STYLESETSIZE, STYLE_DEFAULT, settings_.fontSize);
         ApplySyntax(editor_, syntaxEnabled_ ? language_ : Language::plain);
+        LogPalette();
         marginDigits_ = -1;
     }
     Sci(SCI_SETVSCROLLBAR, !viewport_ && !binarySize_);
@@ -1105,6 +1329,7 @@ void Editor::ApplySettings(const EditorSettings& settings) {
 
 void Editor::Relocalize() {
     matchList_.Relocalize();
+    filter_.Relocalize();
     const auto selection = std::max<LRESULT>(0, SendMessageW(modeBox_, CB_GETCURSEL, 0, 0));
     SendMessageW(modeBox_, CB_RESETCONTENT, 0, 0);
     for (const auto label : {Tr(L"Literal"), Tr(L"Wildcards"), Tr(L"Regular expression")})
@@ -1128,7 +1353,11 @@ void Editor::Relocalize() {
 }
 
 void Editor::Activate() {
-    SetFocus(editor_);
+    if (filter_.Visible())
+        filter_.Focus();
+    else
+        SetFocus(editor_);
+    PostMessageW(window, editorCheckFile, 0, 0);
     UpdateMenu();
     if (!loadError_.empty())
         Error(std::exchange(loadError_, {}));
@@ -1212,6 +1441,14 @@ SessionTab Editor::Session() const {
 
 void Editor::Changed(const SCNotification& change) {
     ++*revision_;
+    if (!appending_) {
+        filter_.Close();
+        if (reloadEnabled_)
+            StopMonitoring();
+        else
+            ++monitorGeneration_;
+    }
+    QueueLogPaint();
     if (viewport_ && change.linesAdded) {
         const auto line = Doc(SCI_LINEFROMPOSITION, change.position);
         const bool atStart = Doc(SCI_POSITIONFROMLINE, line) == change.position;
@@ -1260,20 +1497,21 @@ RecoveryDraft Editor::CaptureDraft(const SessionStore& store) {
     return draft;
 }
 
-bool Editor::RestoreDraft(RecoveryDraft draft) {
+bool Editor::RestoreDraft(RecoveryDraft draft, const TextSource* results) {
     if (!IsEmpty())
         return false;
     try {
-        const auto size = draft.Size();
+        const auto size = results ? results->size : draft.Size();
         const auto flags = (size >= INT_MAX / 2u ? SC_DOCUMENTOPTION_TEXT_LARGE : 0) |
                            (size >= sectionedDocumentThreshold ? SC_DOCUMENTOPTION_STYLES_NONE : 0);
         Loader loader(reinterpret_cast<Scintilla::ILoader*>(Sci(SCI_CREATELOADER, 0, flags)));
         if (!loader)
             return false;
-        auto result = LoadDraft(draft, std::move(loader));
+        auto result = results ? LoadSnapshot(*results, std::move(loader)) : LoadDraft(draft, std::move(loader));
         if (!result.loader)
             return false;
-        result.eolMode = draft.eol;
+        if (!results)
+            result.eolMode = draft.eol;
         pendingView_ = draft.view;
         return AttachDocument(std::move(result), &draft);
     } catch (...) {
@@ -1284,6 +1522,7 @@ bool Editor::RestoreDraft(RecoveryDraft draft) {
 void Editor::SetLanguage(std::optional<Language> language) {
     InvalidateFormat();
     languageOverride_ = language;
+    logOverride_.reset();
     syntaxOverride_.reset();
     RefreshLanguage(true);
     SendMessageW(Owner(), editorDraftChanged, 0, 0);
@@ -1361,6 +1600,8 @@ void Editor::Open(DocumentPath file, OpenOptions options, bool discardConfirmed)
     }
     if (!discardConfirmed && !ConfirmDiscard())
         return;
+    filter_.Close();
+    matchList_.Close();
     std::error_code error;
     const auto size = file.snapshot.status == FileStatus::present ?
         file.snapshot.version.size : std::filesystem::file_size(file.path, error);
@@ -1380,13 +1621,19 @@ void Editor::Open(DocumentPath file, OpenOptions options, bool discardConfirmed)
     stopLoading_ = std::stop_source{};
     try {
         loading_ = std::async(std::launch::async, LoadText, file.path, std::move(loader),
-                              options, stopLoading_.get_token(), !options.binary, unstyled ? unstyledThreshold : 0);
+                              options, stopLoading_.get_token(), !options.binary, unstyled ? unstyledThreshold : 0,
+                              (reloadEnabled_ || LogExtension(file.path)) && !options.binary &&
+                              options.encoding != Encoding::mixedUtf8);
     } catch (const std::exception&) {
         Error(Tr(L"Could not start the file loading thread."));
         return;
     }
-    if (!document_.Current().SameFile(file))
+    if (!document_.Current().SameFile(file)) {
         languageOverride_.reset();
+        logOverride_.reset();
+        StopMonitoring();
+    }
+    ++monitorGeneration_;
     document_.BeginOpen(std::move(file), options);
     InvalidateFormat();
     stopBinarySearch_.request_stop();
@@ -1402,6 +1649,8 @@ void Editor::FinishOpen() {
         return;
     KillTimer(window, loadTimer);
     auto result = loading_.get();
+    const bool automatic = std::exchange(automaticOpen_, false);
+    const bool toEnd = std::exchange(resumeEnd_, false);
     if (closing_) {
         DestroyWindow(window);
         return;
@@ -1418,13 +1667,22 @@ void Editor::FinishOpen() {
         UpdateTitle();
         UpdateMenu();
         UpdateStatus();
-        if (IsWindowVisible(window))
+        if (automatic) {
+            external_ = DiskChange::unavailable;
+            UpdateStatus();
+            SetTimer(window, fileTimer, 1000, nullptr);
+        } else if (IsWindowVisible(window))
             Error(result.error);
         else
             loadError_ = std::move(result.error);
         return;
     }
-    AttachDocument(std::move(result), nullptr);
+    if (AttachDocument(std::move(result), nullptr)) {
+        if (toEnd && following_)
+            JumpDocument(true);
+        if (reloadEnabled_)
+            SetTimer(window, fileTimer, 400, nullptr);
+    }
 }
 
 bool Editor::AttachDocument(LoadResult result, RecoveryDraft* draft) {
@@ -1477,6 +1735,10 @@ bool Editor::AttachDocument(LoadResult result, RecoveryDraft* draft) {
     }
     loadError_.clear();
     binarySize_ = result.binarySize;
+    logCursor_ = {result.source, std::move(result.rawTail)};
+    external_ = DiskChange::unchanged;
+    if (binarySize_ || document_.TextEncoding() == Encoding::mixedUtf8)
+        StopMonitoring();
     topRow_ = renderedHexRow_ = 0;
     automaticSyntax_ = result.longestLine < longLineHighlightLimit;
     syntaxOverride_.reset();
@@ -1558,16 +1820,25 @@ void Editor::RefreshLanguage(bool force) {
         if (Sci(SCI_GETTEXTRANGEFULL, 0, reinterpret_cast<LPARAM>(&range)) == end)
             detected = GuessLanguage({sample, static_cast<std::size_t>(end)});
     }
-    const bool enabled = !storage_ && document_.TextEncoding() != Encoding::mixedUtf8 && detected != Language::plain && syntaxOverride_.value_or(
+    bool log = logOverride_.value_or(!languageOverride_ && LogExtension(FilePath()));
+    if (!logOverride_ && !languageOverride_ && !log && detected == Language::plain && length && !binarySize_) {
+        const auto size = std::min<Position>(length, 4096);
+        if (auto sample = reinterpret_cast<const char*>(Doc(SCI_GETRANGEPOINTER, 0, size)))
+            log = LooksLikeLog({sample, static_cast<std::size_t>(size)});
+    }
+    log = log && !binarySize_;
+    const bool enabled = !log && !storage_ && document_.TextEncoding() != Encoding::mixedUtf8 && detected != Language::plain && syntaxOverride_.value_or(
         automaticSyntax_ && length < automaticHighlightLimit);
-    if (!force && detected == language_ && enabled == syntaxEnabled_)
+    if (!force && detected == language_ && enabled == syntaxEnabled_ && log == logColors_)
         return;
+    logColors_ = log;
     language_ = detected;
     syntaxEnabled_ = enabled;
     Doc(SCI_SETUSETABS, language_ != Language::json);
     Doc(SCI_SETINDENT, jsonIndentWidth);
     Doc(SCI_SETTABWIDTH, jsonIndentWidth);
     ApplySyntax(editor_, syntaxEnabled_ ? language_ : Language::plain);
+    LogPalette();
     marginDigits_ = -1;
     if (viewport_)
         ApplySettings(settings_);
@@ -1836,6 +2107,9 @@ bool Editor::FinishSave(bool wait) {
         }
         if (saved.status == SaveStatus::saved) {
             document_ = std::move(document);
+            ++monitorGeneration_;
+            logCursor_ = {document_.Current().snapshot, {}};
+            external_ = DiskChange::unchanged;
             recovered_ = false;
             recoveredSource_.clear();
             extensionLanguage_ = DetectLanguage(FilePath());
@@ -1927,6 +2201,8 @@ std::wstring Editor::SelectedFindText() const {
 }
 
 void Editor::ShowFind(bool show, bool useSelection, bool replacing) {
+    if (show)
+        filter_.Close();
     if (show && useSelection && (!findVisible_ || GetFocus() == editor_)) {
         const auto selection = SelectedFindText();
         if (!selection.empty() && (!binarySize_ || selection.find_first_of(L"\r\n") == std::wstring::npos)) {
@@ -2652,7 +2928,7 @@ void Editor::ResetMatchIndex() {
     matches_.reset();
     highlightedPatternCount_ = 0;
     std::string{}.swap(patternSnapshot_);
-    matchList_.Update(0, L"");
+    matchList_.Update({}, false, L"");
     stopBinaryIndex_.request_stop();
     binaryIndex_.reset();
 }
@@ -3421,7 +3697,7 @@ void Editor::RenderViewport() {
     paintingViewport_ = true;
     PutReadOnlyPage(text);
     ProjectBookmarks();
-    if (!settings_.chineseFontFace.empty()) {
+    if (!settings_.chineseFontFace.empty() || logColors_) {
         std::vector<char> styles;
         for (std::size_t i = 0; i < text.size();) {
             const auto lead = static_cast<unsigned char>(text[i]);
@@ -3429,12 +3705,16 @@ void Editor::RenderViewport() {
             unsigned cp = size == 1 ? lead : lead & (0x7f >> size);
             for (std::size_t j = 1; j < size; ++j)
                 cp = (cp << 6) | (static_cast<unsigned char>(text[i + j]) & 0x3f);
-            if (IsCjkEditorCharacter(cp)) {
+            if (!settings_.chineseFontFace.empty() && IsCjkEditorCharacter(cp)) {
                 if (styles.empty())
                     styles.resize(text.size(), STYLE_DEFAULT);
                 std::fill_n(styles.data() + i, size, static_cast<char>(viewportChineseStyle));
             }
             i += size;
+        }
+        if (logColors_) {
+            styles.resize(text.size(), STYLE_DEFAULT);
+            StyleLog(text, styles);
         }
         if (!styles.empty()) {
             Sci(SCI_STARTSTYLING, 0);
@@ -3778,6 +4058,27 @@ void Editor::BookmarkCommand(WORD command, Position position) {
 }
 
 void Editor::CommandReceived(WORD command) {
+    if (command == filterLines) {
+        if (filter_.Visible()) {
+            filter_.Close();
+        } else if (!binarySize_ && !loading_.valid() && !saving_.Running() &&
+                   document_.TextEncoding() != Encoding::mixedUtf8) {
+            ShowFind(false);
+            filter_.OpenFilter(instance, window, storage_ ? storage_ : editor_);
+            Layout();
+            UpdateStatus();
+        }
+        return;
+    }
+    if (filter_.Visible()) {
+        if (command == hideFind)
+            filter_.Close();
+        if (command == hideFind || command == undo || command == redo || command == paste || command == cut ||
+            command == formatDocument || (command >= duplicateLines && command <= markMatches) ||
+            (command >= eolCrLf && command <= eolCr))
+            return;
+        filter_.Close();
+    }
     if (command >= toggleBookmark && command <= markMatches) {
         BookmarkCommand(command, SourcePosition(Sci(SCI_GETCURRENTPOS)));
         return;
@@ -3817,6 +4118,28 @@ void Editor::CommandReceived(WORD command) {
         return;
     }
     switch (command) {
+    case highlightLog:
+        logOverride_ = !logColors_;
+        RefreshLanguage(true);
+        break;
+    case autoReload:
+    case followFile:
+        if (!loading_.valid() && !saving_.Running() && !binarySize_ && !FilePath().empty() &&
+            document_.TextEncoding() != Encoding::mixedUtf8 && !Dirty()) {
+            if (command == autoReload ? reloadEnabled_ : following_) {
+                StopMonitoring();
+            } else {
+                reloadEnabled_ = true;
+                following_ = command == followFile;
+                if (following_)
+                    JumpDocument(true);
+                ++monitorGeneration_;
+                PollFile();
+            }
+            UpdateStatus();
+            UpdateMenu();
+        }
+        break;
     case reloadFile:
         if (!loading_.valid() && !FilePath().empty() && ConfirmDiscard()) {
             const auto view = View();
@@ -3880,7 +4203,8 @@ void Editor::CommandReceived(WORD command) {
                 UpdateMatchStatus();
             else
                 UpdateStatus();
-            matchList_.Open(instance, Owner());
+            matchList_.Open(instance, Owner(), storage_ ? storage_ : editor_);
+            UpdateStatus();
         }
         break;
     case toggleReplacePane:
@@ -3959,7 +4283,7 @@ bool Editor::NavigateControls(const MSG& message) {
             return true;
         }
     }
-    if (matchList_.Translate(message))
+    if (filter_.Translate(message) || matchList_.Translate(message))
         return true;
     if (!findVisible_ || message.message != WM_KEYDOWN)
         return false;
@@ -3986,9 +4310,17 @@ LRESULT Editor::Dispatch(UINT message, WPARAM wParam, LPARAM lParam) {
     case WM_CREATE:
         return CreateControls() ? 0 : -1;
     case WM_SETFOCUS:
-        SetFocus(editor_);
+        if (filter_.Visible())
+            filter_.Focus();
+        else
+            SetFocus(editor_);
+        UpdateStatus();
         return 0;
     case WM_SIZE: Layout(); return 0;
+    case editorCheckFile:
+        if (!FilePath().empty())
+            PollFile();
+        return 0;
     case saveProgress: FinishSave(false); return 0;
     case findWindowLayout:
         if (findHost_ && IsWindowVisible(findHost_)) {
@@ -3999,6 +4331,7 @@ LRESULT Editor::Dispatch(UINT message, WPARAM wParam, LPARAM lParam) {
         return 0;
     case WM_SHOWWINDOW:
         matchList_.SetTabVisible(wParam != 0);
+        filter_.SetTabVisible(wParam != 0);
         if (findHost_) {
             if (!wParam)
                 ShowWindow(findHost_, SW_HIDE);
@@ -4017,6 +4350,7 @@ LRESULT Editor::Dispatch(UINT message, WPARAM wParam, LPARAM lParam) {
     case WM_SYSCOLORCHANGE:
         if (editor_) {
             ApplySyntax(editor_, syntaxEnabled_ ? language_ : Language::plain);
+            LogPalette();
             if (viewport_)
                 ApplySettings(settings_);
         }
@@ -4029,7 +4363,7 @@ LRESULT Editor::Dispatch(UINT message, WPARAM wParam, LPARAM lParam) {
         else if (LOWORD(wParam) == replacementInput && HIWORD(wParam) == EN_CHANGE) {
             StopReplace();
             UpdateStatus();
-        } else
+        } else if (LOWORD(wParam) && (!lParam || HIWORD(wParam) == BN_CLICKED))
             CommandReceived(LOWORD(wParam));
         return 0;
     case WM_NOTIFY: {
@@ -4037,8 +4371,10 @@ LRESULT Editor::Dispatch(UINT message, WPARAM wParam, LPARAM lParam) {
         if (viewport_ && notification.nmhdr.hwndFrom == storage_) {
             if (notification.nmhdr.code == SCN_MODIFIED)
                 ViewportModified(notification);
-            else if (notification.nmhdr.code == SCN_SAVEPOINTLEFT || notification.nmhdr.code == SCN_SAVEPOINTREACHED)
+            else if (notification.nmhdr.code == SCN_SAVEPOINTLEFT || notification.nmhdr.code == SCN_SAVEPOINTREACHED) {
                 UpdateTitle();
+                UpdateMenu();
+            }
             return 0;
         }
         if (notification.nmhdr.hwndFrom != editor_)
@@ -4057,6 +4393,8 @@ LRESULT Editor::Dispatch(UINT message, WPARAM wParam, LPARAM lParam) {
         case SCN_UPDATEUI:
             if (paintingViewport_)
                 break;
+            if (notification.updated & (SC_UPDATE_V_SCROLL | SC_UPDATE_H_SCROLL))
+                QueueLogPaint();
             if (notification.updated & (SC_UPDATE_SELECTION | SC_UPDATE_V_SCROLL | SC_UPDATE_H_SCROLL))
                 SendMessageW(Owner(), editorDraftChanged, 0, 0);
             if (syntaxEnabled_ && (notification.updated & (SC_UPDATE_CONTENT | SC_UPDATE_SELECTION)))
@@ -4105,13 +4443,18 @@ LRESULT Editor::Dispatch(UINT message, WPARAM wParam, LPARAM lParam) {
             break;
         case SCN_SAVEPOINTLEFT:
         case SCN_SAVEPOINTREACHED:
+            UpdateMenu();
             UpdateTitle();
             break;
         }
         return 0;
     }
     case WM_TIMER:
-        if (wParam == loadTimer && loading_.valid())
+        if (wParam == fileTimer)
+            PollFile();
+        else if (wParam == logStyleTimer)
+            PaintVisibleLog();
+        else if (wParam == loadTimer && loading_.valid())
             FinishOpen();
         else if (wParam == bookmarkTimer && marking_)
             MarkStep();
@@ -4259,6 +4602,11 @@ void RestoreEditorView(HWND tab, ViewPosition view) {
 void EditorDraftWarning(HWND tab, bool failed) {
     if (const auto editor = TabController(tab))
         editor->DraftWarning(failed);
+}
+
+bool LoadEditorResults(HWND tab, const TextSource& source) {
+    const auto editor = TabController(tab);
+    return editor && editor->RestoreDraft({}, &source);
 }
 
 bool RestoreEditorDraft(HWND tab, RecoveryDraft draft) {

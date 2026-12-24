@@ -167,6 +167,7 @@ HMENU WorkspaceMenu(HMENU& recent) {
                      {markMatches, Tr(L"Bookmark Matching Lines")},
                      {copyBookmarkedLines, Tr(L"Copy Bookmarked Lines")}});
     AddPopup(search, marks, Tr(L"Bookmarks"));
+    AddItems(search, {{filterLines, Tr(L"Filter Lines…\tCtrl+Shift+F")}});
     AddPopup(menu, search, Tr(L"&Search"));
 
     const auto view = CreatePopupMenu();
@@ -175,6 +176,9 @@ HMENU WorkspaceMenu(HMENU& recent) {
                     {toggleSyntax, Tr(L"&Syntax Highlighting")}, {0, nullptr},
                     {previousSection, Tr(L"Scroll Up\tCtrl+Page Up")},
                     {nextSection, Tr(L"Scroll Down\tCtrl+Page Down")}});
+    AddItems(view, {{0, nullptr}, {autoReload, Tr(L"Auto Reload")},
+                    {followFile, Tr(L"Follow File End\tCtrl+Shift+L")},
+                    {highlightLog, Tr(L"Highlight Logs")}, {0, nullptr}});
     const auto languages = CreatePopupMenu();
     AppendMenuW(languages, MF_STRING, languageAuto, Tr(L"Automatic"));
     for (std::size_t i = 0; i < std::size(editorLanguages); ++i)
@@ -1783,6 +1787,10 @@ LRESULT Workspace::Dispatch(UINT message, WPARAM wParam, LPARAM lParam) {
     switch (message) {
     case WM_CREATE: return Create() ? 0 : -1;
     case WM_SETFOCUS: if (active_) ActivateEditorTab(active_); return 0;
+    case WM_ACTIVATE:
+        if (LOWORD(wParam) != WA_INACTIVE && active_)
+            PostMessageW(active_, editorCheckFile, 0, 0);
+        break;
     case WM_SIZE: Layout(); return 0;
     case WM_DPICHANGED: {
         CancelTabDrag();
@@ -1858,6 +1866,18 @@ LRESULT Workspace::Dispatch(UINT message, WPARAM wParam, LPARAM lParam) {
             SetZoom(settings_.zoomPercent + steps * 10);
         }
         return 0;
+    case editorNewResults: {
+        const auto original = active_;
+        const auto tab = AddTab();
+        if (tab && LoadEditorResults(tab, *reinterpret_cast<const TextSource*>(lParam))) {
+            draftsDirty_ = true;
+            return TRUE;
+        }
+        if (tab)
+            DestroyWindow(tab);
+        Activate(original);
+        return FALSE;
+    }
     case editorRecordSearch: RememberSearch(*reinterpret_cast<const SearchHistoryEntry*>(lParam)); return 0;
     case editorChooseSearch:
         return PickSearch(reinterpret_cast<HWND>(wParam), *reinterpret_cast<SearchHistoryEntry*>(lParam));
@@ -1995,6 +2015,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     }
 
     ACCEL shortcuts[] = {
+        {FVIRTKEY | FCONTROL | FSHIFT, 'F', filterLines}, {FVIRTKEY | FCONTROL | FSHIFT, 'L', followFile},
         {FVIRTKEY | FCONTROL | FSHIFT, 'T', reopenClosed}, {FVIRTKEY | FCONTROL | FALT, 'S', saveAll},
         {FVIRTKEY, VK_F5, reloadFile}, {FVIRTKEY | FCONTROL, VK_F2, toggleBookmark},
         {FVIRTKEY, VK_F2, nextBookmark}, {FVIRTKEY | FSHIFT, VK_F2, previousBookmark},

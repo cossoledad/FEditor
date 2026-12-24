@@ -12,6 +12,7 @@
 #include "binary_view.h"
 #include "background_writer.h"
 #include "document_file.h"
+#include "file_monitor.h"
 #include "editor_settings.h"
 #include "localization.h"
 #include "session_store.h"
@@ -212,6 +213,63 @@ void TestLargeViewport() {
     Check(reflow.Total() == rebuilt.Total() && index.MaxWidth() == 408 &&
           reflow.Locate(index, reflow.Total() - 1).line == finalLine,
           "Replacing the longest line left stale dimensions.");
+}
+
+void TestLogFollow() {
+    const auto path = std::filesystem::path("live-append-test.log");
+    const auto append = [&](std::string_view bytes) {
+        std::ofstream file(path, std::ios::app | std::ios::binary);
+        file << bytes;
+        Check(file.good(), "append failed");
+    };
+    std::ofstream(path, std::ios::binary) << "old\r\n";
+    std::string text;
+    auto loaded = LoadText(path, Loader(new CaptureLoader(text, [&] { append("start "); })),
+                           {}, {}, true, 0, true);
+    Check(loaded.loader && text == "old\r\n", "Opening a growing file must stop at its original size.");
+    LogCursor cursor{loaded.source, loaded.rawTail};
+    Check(CheckFile(path, cursor, loaded.encoding, false).change == DiskChange::reload, "activation check");
+    const auto next = [&] {
+        auto update = CheckFile(path, cursor, loaded.encoding, true);
+        if (update.change == DiskChange::appended)
+            cursor = update.cursor;
+        return update;
+    };
+    Check(next().text == "start ", "lost data during initial load");
+    append("\xe4\xb8");
+    Check(next().change == DiskChange::unchanged, "partial UTF-8 must wait");
+    append("\xad\n");
+    Check(next().text == "中\n", "split UTF-8");
+    append(std::string(300000, 'a'));
+    auto burst = next();
+    Check(burst.more && burst.text.size() + next().text.size() == 300000, "bounded catch-up");
+    Check(next().change == DiskChange::unchanged, "duplicate append");
+    std::ofstream(path, std::ios::binary) << std::string(310000, 'b');
+    Check(next().change == DiskChange::reload, "truncate and regrow");
+    std::ofstream(path, std::ios::binary) << "new";
+    Check(next().change == DiskChange::reload, "truncate");
+    Check(SaveText(path, std::string(320000, 'c'), Encoding::utf8).status == SaveStatus::saved, "rotate");
+    Check(next().change == DiskChange::reload, "new file identity");
+    std::filesystem::remove(path);
+    Check(next().change == DiskChange::missing, "delete");
+    std::size_t consumed = 0;
+    Check(DecodeAppend(std::string_view("\x3d\xd8", 2), Encoding::utf16LE, consumed).empty() &&
+          consumed == 0, "partial UTF-16");
+    Check(DecodeAppend(std::string_view("\x3d\xd8\x00\xde", 4), Encoding::utf16LE, consumed) == "😀" &&
+          consumed == 4, "UTF-16 surrogate pair");
+
+    std::string initial;
+    TextViewportIndex index;
+    for (int i = 0; i < 5000; ++i) initial += "中abcd\n";
+    index.Append(initial);
+    index.Finish();
+    ViewportRows rows(index, 3);
+    const auto prior = index.Lines();
+    index.ReplaceLines(prior - 1, prior, initial.size(), initial.size(), "abcdefg\nab\n");
+    rows.Update(index, prior - 1, 1, 3);
+    const ViewportRows rebuilt(index, 3);
+    Check(rows.Total() == rebuilt.Total() && rows.Locate(index, rows.Total() - 1).line == index.Lines() - 1,
+          "append should only rebuild the last wrap block");
 }
 
 void TestDocumentConflicts() {
@@ -589,6 +647,10 @@ void TestPortablePreferences() {
 
 int main(int argc, char** argv) {
     try {
+        if (argc > 1 && std::string_view(argv[1]) == "--log-follow") {
+            TestLogFollow();
+            return 0;
+        }
         if (argc > 1 && std::string_view(argv[1]) == "--document-conflicts") {
             TestDocumentConflicts();
             return 0;
