@@ -16,6 +16,7 @@
 #include <memory>
 #include <span>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -97,6 +98,15 @@ HMENU EncodingMenu(UINT first, std::span<const Encoding> encodings = openEncodin
     return menu;
 }
 
+void AddTabActions(HMENU menu) {
+    AddItems(menu, {{reopenClosed, Tr(L"Reopen Closed Tab\tCtrl+Shift+T")},
+                    {pinTab, Tr(L"Pin Tab")},
+                    {0, nullptr},
+                    {closeOthers, Tr(L"Close Other Tabs")},
+                    {closeRight, Tr(L"Close Tabs to the Right")},
+                    {closeSaved, Tr(L"Close Saved Tabs")}});
+}
+
 HMENU WorkspaceMenu(HMENU& recent) {
     const auto menu = CreateMenu();
     const auto file = CreatePopupMenu();
@@ -105,9 +115,11 @@ HMENU WorkspaceMenu(HMENU& recent) {
     AddPopup(file, recent, Tr(L"Recent Files"));
     AddItems(file, {{openHistory, Tr(L"Open History…")}, {restoreSession, Tr(L"Restore Last Session")}});
     AddPopup(file, EncodingMenu(firstOpenEncoding), Tr(L"Open with &Encoding"));
+    AddItems(file, {{reloadFile, Tr(L"Reload from Disk\tF5")}});
     AddPopup(file, EncodingMenu(firstReopenEncoding), Tr(L"&Reopen with Encoding"));
     AddItems(file, {{openHex, Tr(L"Open as &Hexadecimal…")}, {0, nullptr},
                     {saveFile, Tr(L"&Save\tCtrl+S")}, {saveFileAs, Tr(L"Save &As…\tCtrl+Shift+S")}});
+    AddItems(file, {{saveAll, Tr(L"Save All\tCtrl+Alt+S")}});
     AddPopup(file, EncodingMenu(firstSaveEncoding, saveEncodings), Tr(L"Save with Encoding"));
     AddItems(file, {{0, nullptr}, {fileInformation, Tr(L"File Information…")},
                     {openFolder, Tr(L"Open Containing Folder")}, {copyPath, Tr(L"Copy Full Path")}});
@@ -120,6 +132,22 @@ HMENU WorkspaceMenu(HMENU& recent) {
                     {cut, Tr(L"Cu&t\tCtrl+X")}, {copy, Tr(L"&Copy\tCtrl+C")},
                     {paste, Tr(L"&Paste\tCtrl+V")}, {selectAll, Tr(L"Select &All\tCtrl+A")},
                     {0, nullptr}, {formatDocument, Tr(L"&Format Document\tShift+Alt+F")}});
+    const auto lines = CreatePopupMenu();
+    AddItems(lines, {{duplicateLines, Tr(L"Duplicate Lines\tCtrl+D")},
+                     {deleteLines, Tr(L"Delete Lines\tCtrl+Shift+K")},
+                     {moveLinesUp, Tr(L"Move Lines Up\tAlt+Up")},
+                     {moveLinesDown, Tr(L"Move Lines Down\tAlt+Down")},
+                     {0, nullptr},
+                     {indentLines, Tr(L"Indent Lines\tTab")},
+                     {unindentLines, Tr(L"Unindent Lines\tShift+Tab")},
+                     {toggleComment, Tr(L"Toggle Line Comment\tCtrl+/")},
+                     {0, nullptr},
+                     {trimLines, Tr(L"Trim Trailing Whitespace")},
+                     {removeBlankLines, Tr(L"Remove Blank Lines")},
+                     {uniqueLines, Tr(L"Remove Duplicate Lines")},
+                     {sortLines, Tr(L"Sort Ascending")},
+                     {sortLinesDescending, Tr(L"Sort Descending")}});
+    AddPopup(edit, lines, Tr(L"Line Operations"));
     const auto endings = CreatePopupMenu();
     AddItems(endings, {{eolCrLf, L"Windows (CRLF)"}, {eolLf, L"Unix (LF)"}, {eolCr, Tr(L"Classic Mac (CR)")}});
     AddPopup(edit, endings, Tr(L"Convert Line Endings"));
@@ -129,6 +157,15 @@ HMENU WorkspaceMenu(HMENU& recent) {
     AddItems(search, {{showFind, Tr(L"&Find…\tCtrl+F")}, {showReplace, Tr(L"&Replace…\tCtrl+H")},
                       {findNext, Tr(L"Find &Next\tF3")},
                       {findPrevious, Tr(L"Find &Previous\tShift+F3")}, {goToLine, Tr(L"&Go to Line / Byte Offset…\tCtrl+G")}});
+    const auto marks = CreatePopupMenu();
+    AddItems(marks, {{toggleBookmark, Tr(L"Toggle Bookmark\tCtrl+F2")},
+                     {nextBookmark, Tr(L"Next Bookmark\tF2")},
+                     {previousBookmark, Tr(L"Previous Bookmark\tShift+F2")},
+                     {clearBookmarks, Tr(L"Clear Bookmarks\tCtrl+Shift+F2")},
+                     {0, nullptr},
+                     {markMatches, Tr(L"Bookmark Matching Lines")},
+                     {copyBookmarkedLines, Tr(L"Copy Bookmarked Lines")}});
+    AddPopup(search, marks, Tr(L"Bookmarks"));
     AddPopup(menu, search, Tr(L"&Search"));
 
     const auto view = CreatePopupMenu();
@@ -149,6 +186,8 @@ HMENU WorkspaceMenu(HMENU& recent) {
                     {nextTab, Tr(L"Next Tab\tCtrl+Tab")}, {previousTab, Tr(L"Previous Tab\tCtrl+Shift+Tab")},
                     {moveTabLeft, Tr(L"Move Tab Left")}, {moveTabRight, Tr(L"Move Tab Right")}, {0, nullptr},
                     {tabsTop, Tr(L"Tabs at Top")}, {tabsBottom, Tr(L"Tabs at Bottom")}});
+    AppendMenuW(tabs, MF_SEPARATOR, 0, nullptr);
+    AddTabActions(tabs);
     AddPopup(menu, tabs, Tr(L"&Tabs"));
     const auto preferences = CreatePopupMenu();
     AddItems(preferences, {{chooseEditorFont, Tr(L"Editor &Font…")}, {0, nullptr},
@@ -303,6 +342,9 @@ private:
     HFONT font_ = nullptr;
     HWND active_ = nullptr;
     std::vector<HWND> tabs_;
+    std::vector<SessionTab> closed_;
+    std::unordered_set<HWND> pinned_;
+    std::wstring tabTip_;
     std::unordered_map<HWND, HWND> closeButtons_;
     Path dataDirectory_ = PortableDataDirectory();
     EditorSettings settings_;
@@ -347,6 +389,10 @@ private:
     void MoveTab(bool left);
     void ReorderTab(HWND tab, std::size_t slot);
     void SplitTab(HWND tab, POINT drop);
+    void TransferTab(HWND tab, Workspace* destination, std::size_t slot, bool created);
+    void CloseTabs(WORD command);
+    void ReopenClosed();
+    void UpdateTabActions(HMENU menu) const;
     bool TrackTabPress(POINT point);
     void TrackTabDrag(POINT screen, bool timer);
     void DropTab(POINT screen);
@@ -382,7 +428,7 @@ private:
 
 bool Workspace::Create() {
     tabBar_ = CreateWindowW(WC_TABCONTROLW, Tr(L"Documents"), WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN |
-                            WS_CLIPSIBLINGS | TCS_HOTTRACK,
+                            WS_CLIPSIBLINGS | TCS_HOTTRACK | TCS_TOOLTIPS,
                             0, 0, 0, 0, window, nullptr, instance, nullptr);
     addButton_ = CreateTabButton(window, instance, newFile, Tr(L"New Tab (+)"));
     if (!tabBar_ || !addButton_ || !SetWindowSubclass(tabBar_, TabBarProc, 1, reinterpret_cast<DWORD_PTR>(this)))
@@ -464,7 +510,7 @@ HWND Workspace::Open(const Path& path, OpenOptions options) {
         return existing;
     }
     auto tab = active_;
-    if (!tab || !EditorTabIsEmpty(tab))
+    if (!tab || pinned_.contains(tab) || !EditorTabIsEmpty(tab))
         tab = AddTab();
     if (tab)
         OpenInEditorTab(tab, file, options);
@@ -500,6 +546,7 @@ void Workspace::RemoveTab(HWND tab, bool replaceLast) {
     closeButtons_.erase(tab);
     TabCtrl_DeleteItem(tabBar_, static_cast<int>(index));
     tabs_.erase(it);
+    pinned_.erase(tab);
     draftsDirty_ = true;
     if (!wasActive) {
         Activate(active_);
@@ -627,6 +674,8 @@ void Workspace::UpdateTab(HWND tab, bool layoutButtons) {
             SelectObject(dc, oldFont);
         ReleaseDC(tabBar_, dc);
     }
+    if (pinned_.contains(tab))
+        tabCaption.insert(0, L"◆ ");
     TCITEMW item{};
     item.mask = TCIF_TEXT;
     item.pszText = tabCaption.data();
@@ -643,6 +692,7 @@ void Workspace::UpdateMenu() {
     const auto check = [&](UINT command, bool enabled) {
         CheckMenuItem(menu, command, MF_BYCOMMAND | (enabled ? MF_CHECKED : MF_UNCHECKED));
     };
+    UpdateTabActions(menu);
     check(tabsTop, !settings_.tabsAtBottom);
     check(tabsBottom, settings_.tabsAtBottom);
     check(toggleFloatingSearch, settings_.floatingSearch);
@@ -685,7 +735,8 @@ void Workspace::ReorderTab(HWND tab, std::size_t slot) {
     if (current == tabs_.end())
         return;
     const auto from = static_cast<std::size_t>(current - tabs_.begin());
-    const auto to = slot > from ? slot - 1 : slot;
+    const auto target = slot > from ? slot - 1 : slot;
+    const auto to = pinned_.contains(tab) ? std::min(target, pinned_.size() - 1) : std::max(target, pinned_.size());
     if (from != to) {
         const auto first = std::min(from, to);
         const auto last = std::max(from, to);
@@ -703,6 +754,16 @@ LRESULT CALLBACK Workspace::TabBarProc(HWND tabs, UINT message, WPARAM wParam, L
     auto& app = *reinterpret_cast<Workspace*>(data);
     POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
     switch (message) {
+    case WM_MBUTTONUP:
+    case WM_LBUTTONDBLCLK: {
+        TCHITTESTINFO hit{point};
+        const auto index = TabCtrl_HitTest(tabs, &hit);
+        if (message == WM_MBUTTONUP && index >= 0)
+            SendMessageW(app.tabs_[index], WM_CLOSE, 0, 0);
+        if (message == WM_LBUTTONDBLCLK && index < 0)
+            app.AddTab();
+        return 0;
+    }
     case WM_LBUTTONDOWN:
         if (app.TrackTabPress(point))
             return 0;
@@ -889,6 +950,18 @@ void Workspace::DropTab(POINT screen) {
         Activate(tab);
         return;
     }
+    const auto target = GetAncestor(WindowFromPoint(screen), GA_ROOT);
+    for (auto other : workspaces) {
+        if (other == this || other->window != target || other->shuttingDown_ || !IsWindowEnabled(target))
+            continue;
+        auto point = screen;
+        ScreenToClient(other->tabBar_, &point);
+        const auto area = other->TabArea();
+        if (PtInRect(&area, point)) {
+            TransferTab(tab, other, other->TabDropSlot(point.x).first, false);
+            return;
+        }
+    }
     RECT bounds{};
     GetWindowRect(window, &bounds);
     if (!PtInRect(&bounds, screen)) {
@@ -896,7 +969,9 @@ void Workspace::DropTab(POINT screen) {
         return;
     }
     ScreenToClient(tabBar_, &screen);
-    ReorderTab(tab, TabDropSlot(screen.x).first);
+    const auto area = TabArea();
+    if (PtInRect(&area, screen))
+        ReorderTab(tab, TabDropSlot(screen.x).first);
 }
 
 void Workspace::SplitTab(HWND tab, POINT drop) {
@@ -915,8 +990,13 @@ void Workspace::SplitTab(HWND tab, POINT drop) {
     const auto destination = New(instance, {left, top}, {width, height}, this);
     if (!destination)
         return;
+    TransferTab(tab, destination, 0, true);
+}
+
+void Workspace::TransferTab(HWND tab, Workspace* destination, std::size_t slot, bool created) {
     if (!destination->InsertTab(tab)) {
-        DestroyWindow(destination->window);
+        if (created)
+            DestroyWindow(destination->window);
         return;
     }
     const bool wasVisible = tab == active_;
@@ -924,20 +1004,76 @@ void Workspace::SplitTab(HWND tab, POINT drop) {
         ShowWindow(tab, SW_HIDE);
     if (!SetParent(tab, destination->window)) {
         destination->RemoveTab(tab, false);
-        DestroyWindow(destination->window);
+        if (created)
+            DestroyWindow(destination->window);
         if (wasVisible)
             ShowWindow(tab, SW_SHOW);
         return;
     }
-    EditorTabWorkspaceChanged(tab);
+    if (pinned_.contains(tab))
+        destination->pinned_.insert(tab);
     RemoveTab(tab, false);
+    if (const auto number = EditorTabUntitledNumber(tab))
+        SetEditorTabUntitledNumber(tab, destination->UntitledNumber(number, tab));
+    EditorTabWorkspaceChanged(tab);
+    if (!created)
+        ApplyEditorTabSettings(tab, destination->settings_);
+    destination->ReorderTab(tab, slot);
     // Journal the new owner before removing the moved document from the source journal.
     if (destination->WriteDrafts())
         WriteDrafts();
-    ShowWindow(destination->window, SW_SHOWNORMAL);
+    if (created)
+        ShowWindow(destination->window, SW_SHOWNORMAL);
+    else
+        SetForegroundWindow(destination->window);
     destination->Activate(tab);
     if (tabs_.empty())
         PostMessageW(window, WM_CLOSE, 0, 0);
+}
+
+void Workspace::UpdateTabActions(HMENU menu) const {
+    CheckMenuItem(menu, pinTab, MF_BYCOMMAND | (pinned_.contains(active_) ? MF_CHECKED : MF_UNCHECKED));
+    EnableMenuItem(menu, reopenClosed, MF_BYCOMMAND | (closed_.empty() ? MF_GRAYED : MF_ENABLED));
+}
+
+void Workspace::ReopenClosed() {
+    if (closed_.empty())
+        return;
+    auto state = std::move(closed_.back());
+    closed_.pop_back();
+    UpdateTabActions(GetMenu(window));
+    const auto file = DocumentPath::Inspect(state.path);
+    for (auto workspace : workspaces) {
+        if (workspace->FindOpenTab(file)) {
+            Open(state.path);
+            return;
+        }
+    }
+    if (const auto tab = Open(state.path, state.options)) {
+        SetEditorTabLanguage(tab, state.language);
+        RestoreEditorView(tab, state.view);
+    }
+}
+
+void Workspace::CloseTabs(WORD command) {
+    const auto original = active_;
+    const auto snapshot = tabs_;
+    for (auto it = snapshot.rbegin(); it != snapshot.rend(); ++it) {
+        const auto tab = *it;
+        if (command == closeRight && tab == original)
+            break;
+        if ((command == closeOthers && tab == original) || pinned_.contains(tab) || !IsWindow(tab))
+            continue;
+        const bool dirty = EditorTabHasUnsavedChanges(tab);
+        if (command == closeSaved && (dirty || EditorTabSession(tab).path.empty()))
+            continue;
+        if (dirty)
+            Activate(tab);
+        if (SendMessageW(tab, WM_CLOSE, 0, 0) != 0)
+            return;
+    }
+    if (IsWindow(original))
+        Activate(original);
 }
 
 void Workspace::CommandReceived(WORD command) {
@@ -952,6 +1088,30 @@ void Workspace::CommandReceived(WORD command) {
     }
     bool preferences = false;
     switch (command) {
+    case reopenClosed: ReopenClosed(); return;
+    case closeOthers: case closeRight: case closeSaved: CloseTabs(command); return;
+    case pinTab:
+        if (active_) {
+            if (!pinned_.erase(active_))
+                pinned_.insert(active_);
+            ReorderTab(active_, pinned_.size());
+        }
+        return;
+    case saveAll: {
+        const auto original = active_;
+        const auto snapshot = tabs_;
+        for (const auto tab : snapshot) {
+            if (!EditorTabHasUnsavedChanges(tab))
+                continue;
+            if (EditorTabSession(tab).path.empty())
+                Activate(tab);
+            if (!SaveEditorTab(tab))
+                return;
+        }
+        if (active_ != original)
+            Activate(original);
+        return;
+    }
     case editorZoomIn: SetZoom(settings_.zoomPercent + 10); return;
     case editorZoomOut: SetZoom(settings_.zoomPercent - 10); return;
     case resetEditorZoom: SetZoom(100); return;
@@ -1159,6 +1319,9 @@ void Workspace::ShowTabMenu() {
         EnableMenuItem(menu, moveTabRight, MF_BYCOMMAND |
                        (static_cast<std::size_t>(index + 1) < tabs_.size() ? MF_ENABLED : MF_GRAYED));
     }
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AddTabActions(menu);
+    UpdateTabActions(menu);
     const auto command = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, cursor.x, cursor.y, 0, window, nullptr);
     DestroyMenu(menu);
     if (command)
@@ -1615,6 +1778,12 @@ LRESULT Workspace::Dispatch(UINT message, WPARAM wParam, LPARAM lParam) {
         break;
     case WM_NOTIFY: {
         const auto& notification = *reinterpret_cast<const NMHDR*>(lParam);
+        if (notification.code == TTN_GETDISPINFOW && notification.hwndFrom == TabCtrl_GetToolTips(tabBar_) &&
+            notification.idFrom < tabs_.size()) {
+            tabTip_ = EditorTabSession(tabs_[notification.idFrom]).path.wstring();
+            reinterpret_cast<NMTTDISPINFOW*>(lParam)->lpszText = tabTip_.data();
+            return 0;
+        }
         if (notification.hwndFrom == tabBar_) {
             if (notification.code == TCN_SELCHANGE) {
                 const auto index = TabCtrl_GetCurSel(tabBar_);
@@ -1650,6 +1819,16 @@ LRESULT Workspace::Dispatch(UINT message, WPARAM wParam, LPARAM lParam) {
         draftsDirty_ = true;
         return 0;
     case updateTabButtons: LayoutTabButtons(); return 0;
+    case editorWillClose: {
+        auto state = EditorTabSession(reinterpret_cast<HWND>(wParam));
+        if (!state.path.empty()) {
+            if (closed_.size() >= 20)
+                closed_.erase(closed_.begin());
+            closed_.push_back(std::move(state));
+            UpdateTabActions(GetMenu(window));
+        }
+        return 0;
+    }
     case editorTabClosed:
         if (!shuttingDown_)
             RemoveTab(reinterpret_cast<HWND>(wParam));
@@ -1767,6 +1946,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     }
 
     ACCEL shortcuts[] = {
+        {FVIRTKEY | FCONTROL | FSHIFT, 'T', reopenClosed}, {FVIRTKEY | FCONTROL | FALT, 'S', saveAll},
+        {FVIRTKEY, VK_F5, reloadFile}, {FVIRTKEY | FCONTROL, VK_F2, toggleBookmark},
+        {FVIRTKEY, VK_F2, nextBookmark}, {FVIRTKEY | FSHIFT, VK_F2, previousBookmark},
+        {FVIRTKEY | FCONTROL | FSHIFT, VK_F2, clearBookmarks},
         {FVIRTKEY | FCONTROL, 'N', newFile}, {FVIRTKEY | FCONTROL, 'T', newFile},
         {FVIRTKEY | FCONTROL, 'O', openFile}, {FVIRTKEY | FCONTROL, 'W', closeTab},
         {FVIRTKEY | FCONTROL, VK_TAB, nextTab}, {FVIRTKEY | FCONTROL | FSHIFT, VK_TAB, previousTab},

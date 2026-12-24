@@ -26,6 +26,8 @@
 #include "binary_view.h"
 #include "background_writer.h"
 #include "editor_tab.h"
+#include "bookmarks.h"
+#include "line_edit.h"
 #include "editor_fonts.h"
 #include "utf8_unit.h"
 #include "match_list.h"
@@ -75,7 +77,7 @@ LRESULT CALLBACK FindWindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM l
 constexpr UINT_PTR loadTimer = 1, highlightTimer = 2, countTimer = 3, findTimer = 4;
 constexpr UINT_PTR formatTimer = 5, languageTimer = 6;
 constexpr UINT_PTR replaceTimer = 7, binarySearchTimer = 8;
-constexpr UINT_PTR viewportTimer = 9, binaryIndexTimer = 10;
+constexpr UINT_PTR viewportTimer = 9, binaryIndexTimer = 10, bookmarkTimer = 11;
 constexpr int matchIndicator = 8;
 constexpr int viewportEolStyle = 64;
 constexpr int viewportChineseStyle = 65;
@@ -236,8 +238,9 @@ public:
     unsigned UntitledNumber() const { return untitledNumber_; }
     void SetUntitledNumber(unsigned number) { untitledNumber_ = number; UpdateTitle(); }
     bool ConfirmClose();
+    bool SaveChanges() { return !Dirty() || saving_.Running() || Save(false); }
     bool owned = false;
-    bool NavigateFindControls(const MSG& message);
+    bool NavigateControls(const MSG& message);
     void InsertSearchText(HWND field, std::wstring_view text);
 
 private:
@@ -381,6 +384,11 @@ private:
     void BreakTyping();
     void ConfigureDocument();
     void CommandReceived(WORD command);
+    Bookmarks bookmarks_, pendingMarks_;
+    std::optional<std::size_t> marking_;
+    void BookmarkCommand(WORD command, Position position);
+    void MarkStep();
+    void ProjectBookmarks();
     void ShowFileInformation();
     PrintContent CapturePrintContent(std::wstring title, bool selectionOnly);
     void FinishOpen();
@@ -393,7 +401,7 @@ private:
     void ConvertEol(int mode);
     bool FileInOtherTab(const DocumentPath& file) const;
     bool ConfirmDiscard();
-    void Close();
+    bool Close();
     Path ChoosePath(bool save, const Path& suggestion = {});
     void Error(const std::wstring& text) const;
     void ShowFind(bool show, bool useSelection = false, bool replacing = false);
@@ -443,7 +451,7 @@ private:
     void CountStep();
     Position MatchCountAdvance(Position start, Position end, Position limit) const;
     void GoToLine();
-    void ShowRange(Position start, Position end);
+    void ShowRange(Position start, Position end, bool reverse = false);
     void RenderHexWindow();
     void UpdateScrollbars();
     void LeaveSectionedView();
@@ -729,7 +737,12 @@ bool Editor::CreateControls() {
     Sci(SCI_STYLESETFONT, STYLE_DEFAULT, reinterpret_cast<LPARAM>("Consolas"));
     Sci(SCI_STYLESETSIZE, STYLE_DEFAULT, 11);
     Sci(SCI_SETMARGINTYPEN, 0, SC_MARGIN_NUMBER);
-    Sci(SCI_SETMARGINWIDTHN, 1, 0);
+    Sci(SCI_MARKERDEFINE, 0, SC_MARK_BOOKMARK);
+    Sci(SCI_MARKERSETFORE, 0, RGB(0, 88, 168));
+    Sci(SCI_MARKERSETBACK, 0, RGB(32, 128, 232));
+    Sci(SCI_SETMARGINMASKN, 1, 1);
+    Sci(SCI_SETMARGINSENSITIVEN, 1, 1);
+    Sci(SCI_SETMARGINCURSORN, 1, SC_CURSORARROW);
     Sci(SCI_SETMARGINWIDTHN, 2, 0);
     Sci(SCI_ASSIGNCMDKEY, 'Z' | ((SCMOD_CTRL | SCMOD_SHIFT) << 16), SCI_REDO);
     Sci(SCI_SETSCROLLWIDTHTRACKING, 1);
@@ -763,7 +776,7 @@ void Editor::UpdateDpi() {
             DeleteObject(uiFont_);
         uiFont_ = font;
     }
-    marginDigits_ = 0;
+    marginDigits_ = -1;
     UpdateMargin();
     Layout();
 }
@@ -989,6 +1002,7 @@ void Editor::UpdateMargin() {
     if (digits == marginDigits_)
         return;
     marginDigits_ = digits;
+    Sci(SCI_SETMARGINWIDTHN, 1, binarySize_ ? 0 : MulDiv(12, GetDpiForWindow(window), 96));
     const auto sample = std::string(std::max(3, digits) + 1, '9');
     Sci(SCI_SETMARGINWIDTHN, 0, digits ? Sci(SCI_TEXTWIDTH, STYLE_LINENUMBER,
                                              reinterpret_cast<LPARAM>(sample.c_str())) : 0);
@@ -1003,6 +1017,7 @@ void Editor::UpdateMenu() {
     };
     const bool ready = !loading_.valid() && !saving_.Running();
     enable(printDocument, ready);
+    enable(reloadFile, ready && !FilePath().empty());
     const auto selected = viewport_ ? viewportSelection_.value_or(std::pair<Position, Position>{}) :
         std::pair{Sci(SCI_GETSELECTIONSTART), Sci(SCI_GETSELECTIONEND)};
     enable(printSelectedText, ready && selected.first < selected.second);
@@ -1015,6 +1030,9 @@ void Editor::UpdateMenu() {
     const bool editable = ready && !binarySize_;
     for (const auto command : {saveFile, saveFileAs, cut, paste})
         enable(command, editable);
+    for (UINT command = duplicateLines; command <= markMatches; ++command)
+        enable(command, editable);
+    enable(toggleComment, editable && !LineComment(language_).empty());
     enable(showReplace, editable && !viewport_);
     EnableWindow(expandReplaceButton_, editable && !viewport_);
     UpdateHistoryMenu();
@@ -1194,6 +1212,11 @@ SessionTab Editor::Session() const {
 
 void Editor::Changed(const SCNotification& change) {
     ++*revision_;
+    if (viewport_ && change.linesAdded) {
+        const auto line = Doc(SCI_LINEFROMPOSITION, change.position);
+        const bool atStart = Doc(SCI_POSITIONFROMLINE, line) == change.position;
+        bookmarks_.Shift(line + (atStart ? 0 : 1), change.linesAdded);
+    }
     if (draftBase_.id)
         draftBase_.Edit(change.position, change.modificationType & SC_MOD_INSERTTEXT ? change.length : 0,
                         Doc(SCI_GETLENGTH));
@@ -1413,6 +1436,16 @@ bool Editor::AttachDocument(LoadResult result, RecoveryDraft* draft) {
     SendMessageW(selectionBox_, BM_SETCHECK, BST_UNCHECKED, 0);
     emptyMatch_.reset();
     binaryMatch_.reset();
+    Bookmarks retained;
+    if (!draft && !result.binarySize && !binarySize_ && !FilePath().empty() &&
+        document_.PendingPath() == FilePath()) {
+        if (viewport_) {
+            retained = std::move(bookmarks_);
+        } else {
+            for (auto line = Sci(SCI_MARKERNEXT, 0, 1); line >= 0; line = Sci(SCI_MARKERNEXT, line + 1, 1))
+                retained.Append(line);
+        }
+    }
     const bool sectioned = result.longestLine >= sectionedLineThreshold ||
                            result.length >= sectionedDocumentThreshold || result.lineCount >= sectionedLineCount;
     if (sectioned && !storage_) {
@@ -1429,6 +1462,7 @@ bool Editor::AttachDocument(LoadResult result, RecoveryDraft* draft) {
         LeaveSectionedView();
     }
     ++*revision_;
+    bookmarks_ = {};
     draftBase_ = {};
     restoreAnchor_.reset();
     reverseSelection_ = false;
@@ -1496,6 +1530,12 @@ bool Editor::AttachDocument(LoadResult result, RecoveryDraft* draft) {
         viewportDirty_ = true;
     }
     Sci(SCI_SETEOLMODE, result.eolMode);
+    retained.Truncate(Doc(SCI_GETLINECOUNT));
+    if (sectioned)
+        bookmarks_ = std::move(retained);
+    else
+        for (auto line = retained.Find(0, false); line >= 0; line = retained.Find(line + 1, false))
+            Sci(SCI_MARKERADD, line, 0);
     ConfigureDocument();
     if (sectioned)
         UpdateViewport();
@@ -1524,7 +1564,9 @@ void Editor::RefreshLanguage(bool force) {
         return;
     language_ = detected;
     syntaxEnabled_ = enabled;
-    Sci(SCI_SETUSETABS, language_ != Language::json);
+    Doc(SCI_SETUSETABS, language_ != Language::json);
+    Doc(SCI_SETINDENT, jsonIndentWidth);
+    Doc(SCI_SETTABWIDTH, jsonIndentWidth);
     ApplySyntax(editor_, syntaxEnabled_ ? language_ : Language::plain);
     marginDigits_ = -1;
     if (viewport_)
@@ -1846,17 +1888,18 @@ void Editor::ConvertEol(int mode) {
     SendMessageW(Owner(), editorDraftChanged, 0, 0);
 }
 
-void Editor::Close() {
+bool Editor::Close() {
     if (loading_.valid()) {
         // The old document was already confirmed before starting the load.
         closing_ = true;
         stopLoading_.request_stop();
-        return;
+        return true;
     }
-    if (ConfirmDiscard()) {
-        InvalidateFormat();
-        DestroyWindow(window);
-    }
+    if (!ConfirmDiscard())
+        return false;
+    SendMessageW(Owner(), editorWillClose, reinterpret_cast<WPARAM>(window), 0);
+    InvalidateFormat();
+    return DestroyWindow(window) != FALSE;
 }
 
 std::wstring Editor::SelectedFindText() const {
@@ -2428,7 +2471,7 @@ void Editor::Highlight() {
     }
     RECT area{};
     GetClientRect(editor_, &area);
-    const auto margin = static_cast<int>(Sci(SCI_GETMARGINWIDTHN, 0) + Sci(SCI_GETMARGINLEFT));
+    const auto margin = static_cast<int>(Sci(SCI_GETMARGINWIDTHN, 0) + Sci(SCI_GETMARGINWIDTHN, 1) + Sci(SCI_GETMARGINLEFT));
     const auto deadline = Clock::now() + 12ms;
     int matches = 0;
     const auto highlightRange = [&](Position from, Position to) {
@@ -2597,6 +2640,9 @@ void Editor::StopCount() {
 }
 
 void Editor::ResetMatchIndex() {
+    KillTimer(window, bookmarkTimer);
+    marking_.reset();
+    pendingMarks_ = {};
     StopCount();
     matchIndexReady_ = false;
     matchWrapped_ = false;
@@ -2985,14 +3031,14 @@ void Editor::UpdateBinaryMatchStatus() {
     UpdateStatus();
 }
 
-void Editor::ShowRange(Position start, Position end) {
+void Editor::ShowRange(Position start, Position end, bool reverse) {
     if (!viewport_) {
-        Sci(SCI_SETSEL, start, end);
+        Sci(SCI_SETSEL, reverse ? end : start, reverse ? start : end);
         Sci(SCI_SCROLLCARET);
         return;
     }
     restoreAnchor_.reset();
-    reverseSelection_ = false;
+    reverseSelection_ = reverse;
     viewportSelection_ = {start, end};
     const auto row = RowAtPosition(start);
     if (row < topRow_ || row >= topRow_ + rowsOnScreen_) {
@@ -3170,8 +3216,11 @@ void Editor::EditViewport(UINT message, WPARAM command, std::string_view replace
     searchStatus_.clear();
     formatStatus_.clear();
     InvalidateFormat();
-    Doc(SCI_SETSEL, start, end);
-    if (message == SCI_REPLACESEL) {
+    Doc(SCI_SETSEL, reverseSelection_ ? end : start, reverseSelection_ ? start : end);
+    if (message == WM_COMMAND) {
+        undoGrouping_.Reset();
+        EditLines(storage_, static_cast<Command>(command), language_);
+    } else if (message == SCI_REPLACESEL) {
         const auto text = std::string(replacement);
         if (start != end || replacement.size() != 1) {
             undoGrouping_.Reset();
@@ -3191,7 +3240,8 @@ void Editor::EditViewport(UINT message, WPARAM command, std::string_view replace
     const auto caret = Doc(SCI_GETCURRENTPOS);
     UpdateMargin();
     ResizeViewport();
-    ShowRange(caret, caret);
+    const auto anchor = Doc(SCI_GETANCHOR);
+    ShowRange(std::min(anchor, caret), std::max(anchor, caret), anchor > caret);
     UpdateTitle();
     UpdateHistoryMenu();
     SendMessageW(Owner(), editorDraftChanged, 0, 0);
@@ -3274,7 +3324,7 @@ void Editor::ResizeViewport() {
     GetClientRect(editor_, &area);
     constexpr char ruler[] = "0000000000000000";
     const auto textWidth = std::max<LRESULT>(1, Sci(SCI_TEXTWIDTH, STYLE_DEFAULT, reinterpret_cast<LPARAM>(ruler)));
-    const auto margin = Sci(SCI_GETMARGINLEFT) + Sci(SCI_GETMARGINRIGHT) + Sci(SCI_GETMARGINWIDTHN, 0);
+    const auto margin = Sci(SCI_GETMARGINLEFT) + Sci(SCI_GETMARGINRIGHT) + Sci(SCI_GETMARGINWIDTHN, 0) + Sci(SCI_GETMARGINWIDTHN, 1);
     const int columns = static_cast<int>(std::max<LRESULT>(1, (area.right - margin) * 16 / textWidth - 1));
     const int rows = static_cast<int>(std::max<LRESULT>(1, area.bottom / std::max<LRESULT>(1, Sci(SCI_TEXTHEIGHT, 0))));
     if (columns != columnsOnScreen_ || rows != rowsOnScreen_) {
@@ -3370,6 +3420,7 @@ void Editor::RenderViewport() {
     }
     paintingViewport_ = true;
     PutReadOnlyPage(text);
+    ProjectBookmarks();
     if (!settings_.chineseFontFace.empty()) {
         std::vector<char> styles;
         for (std::size_t i = 0; i < text.size();) {
@@ -3511,7 +3562,7 @@ PrintContent Editor::CapturePrintContent(std::wstring title, bool selectionOnly)
     };
     RECT client{};
     GetClientRect(editor_, &client);
-    content.gutter = dip(Sci(SCI_GETMARGINWIDTHN, 0) + Sci(SCI_GETMARGINLEFT));
+    content.gutter = dip(Sci(SCI_GETMARGINWIDTHN, 0) + Sci(SCI_GETMARGINWIDTHN, 1) + Sci(SCI_GETMARGINLEFT));
     content.width = std::max(1.0f, dip(client.right));
     content.lineHeight = std::max(1.0f, dip(Sci(SCI_TEXTHEIGHT, 0)));
     content.fontSize = (settings_.fontSize + static_cast<int>(Sci(SCI_GETZOOM))) * (96.0f / 72);
@@ -3622,7 +3673,133 @@ void Editor::ShowFileInformation() {
     MessageBoxW(Owner(), details.c_str(), Tr(L"File Information"), MB_OK | MB_ICONINFORMATION);
 }
 
+void Editor::ProjectBookmarks() {
+    Sci(SCI_MARKERDELETEALL, 0);
+    for (std::size_t i = 0; i < displayed_.size(); ++i) {
+        const auto number = displayed_[i].number;
+        if (number && bookmarks_.Contains(static_cast<Position>(number - 1)))
+            Sci(SCI_MARKERADD, i, 0);
+    }
+}
+
+void Editor::MarkStep() {
+    if (counting_)
+        return;
+    try {
+        if (matchIndexReady_ && matches_) {
+            const auto deadline = Clock::now() + 5ms;
+            while (auto hit = matches_->At(*marking_)) {
+                const auto line = Doc(SCI_LINEFROMPOSITION, hit->begin);
+                if (viewport_)
+                    pendingMarks_.Append(line);
+                else if (!(Sci(SCI_MARKERGET, line) & 1))
+                    Sci(SCI_MARKERADD, line, 0);
+                ++*marking_;
+                if (Clock::now() >= deadline)
+                    return;
+            }
+            if (viewport_) {
+                bookmarks_.Merge(std::move(pendingMarks_));
+                ProjectBookmarks();
+            }
+        }
+    } catch (...) {
+        Error(Tr(L"Could not allocate search results."));
+    }
+    KillTimer(window, bookmarkTimer);
+    marking_.reset();
+    pendingMarks_ = {};
+}
+
+void Editor::BookmarkCommand(WORD command, Position position) {
+    if (binarySize_ || loading_.valid())
+        return;
+    const auto line = Doc(SCI_LINEFROMPOSITION, position);
+    const auto find = [&](Position start, bool previous) -> Position {
+        if (start < 0 || start >= Doc(SCI_GETLINECOUNT))
+            return -1;
+        return viewport_ ? bookmarks_.Find(start, previous) :
+            Sci(previous ? SCI_MARKERPREVIOUS : SCI_MARKERNEXT, start, 1);
+    };
+    try {
+        if (command == markMatches) {
+            if (query_.empty() || !findVisible_) {
+                ShowFind(true);
+                return;
+            }
+            if (!marking_) {
+                BeginMatchScan();
+                marking_ = 0;
+                SetTimer(window, bookmarkTimer, 10, nullptr);
+            }
+        } else if (command == clearBookmarks) {
+            KillTimer(window, bookmarkTimer);
+            marking_.reset();
+            pendingMarks_ = {};
+            bookmarks_ = {};
+            Sci(SCI_MARKERDELETEALL, 0);
+        } else if (command == toggleBookmark) {
+            if (viewport_) {
+                bookmarks_.Toggle(line);
+                ProjectBookmarks();
+            } else if (Sci(SCI_MARKERGET, line) & 1) {
+                Sci(SCI_MARKERDELETE, line, 0);
+            } else {
+                Sci(SCI_MARKERADD, line, 0);
+            }
+        } else if (command == copyBookmarkedLines) {
+            std::string text;
+            for (auto n = find(0, false); n >= 0; n = find(n + 1, false)) {
+                const auto from = Doc(SCI_POSITIONFROMLINE, n);
+                const auto length = Doc(SCI_LINELENGTH, n);
+                if (length) {
+                    const auto bytes = reinterpret_cast<const char*>(Doc(SCI_GETRANGEPOINTER, from, length));
+                    if (!bytes)
+                        throw std::bad_alloc();
+                    text.append(bytes, length);
+                }
+            }
+            if (!text.empty() && !CopyUnicode(Owner(), ToWide(text)))
+                Error(Tr(L"Could not copy the lines."));
+        } else {
+            const bool previous = command == previousBookmark;
+            auto target = find(line + (previous ? -1 : 1), previous);
+            if (target < 0)
+                target = find(previous ? Doc(SCI_GETLINECOUNT) - 1 : 0, previous);
+            if (target >= 0) {
+                const auto at = Doc(SCI_POSITIONFROMLINE, target);
+                ShowRange(at, at);
+                SetFocus(editor_);
+            }
+        }
+    } catch (...) {
+        Error(Tr(L"Could not process the lines."));
+    }
+}
+
 void Editor::CommandReceived(WORD command) {
+    if (command >= toggleBookmark && command <= markMatches) {
+        BookmarkCommand(command, SourcePosition(Sci(SCI_GETCURRENTPOS)));
+        return;
+    }
+    if (command >= duplicateLines && command <= sortLinesDescending) {
+        if (loading_.valid() || saving_.Running() || binarySize_)
+            return;
+        StopReplace();
+        BreakTyping();
+        try {
+            if (viewport_)
+                EditViewport(WM_COMMAND, command);
+            else {
+                EditLines(editor_, static_cast<Command>(command), language_);
+                Sci(SCI_SCROLLCARET);
+            }
+            SetFocus(editor_);
+        } catch (...) {
+            Error(Tr(L"Could not process the lines."));
+        }
+        return;
+    }
     if (command >= firstSaveEncoding && command < firstSaveEncoding + std::size(saveEncodings)) {
         Save(false, saveEncodings[command - firstSaveEncoding]);
         return;
@@ -3640,6 +3817,17 @@ void Editor::CommandReceived(WORD command) {
         return;
     }
     switch (command) {
+    case reloadFile:
+        if (!loading_.valid() && !FilePath().empty() && ConfirmDiscard()) {
+            const auto view = View();
+            auto options = document_.CurrentOptions();
+            if (!binarySize_)
+                options.encoding = document_.TextEncoding();
+            Open(DocumentPath::Inspect(FilePath()), options, true);
+            if (loading_.valid())
+                pendingView_ = view;
+        }
+        break;
     case fileInformation:
         if (!loading_.valid()) ShowFileInformation();
         break;
@@ -3750,7 +3938,27 @@ void Editor::CommandReceived(WORD command) {
     }
 }
 
-bool Editor::NavigateFindControls(const MSG& message) {
+bool Editor::NavigateControls(const MSG& message) {
+    if (message.hwnd == editor_ && (message.message == WM_KEYDOWN || message.message == WM_SYSKEYDOWN)) {
+        const bool ctrl = GetKeyState(VK_CONTROL) < 0, shift = GetKeyState(VK_SHIFT) < 0;
+        const bool alt = GetKeyState(VK_MENU) < 0;
+        const auto key = message.wParam;
+        WORD command = 0;
+        if (alt && !ctrl && !shift && (key == VK_UP || key == VK_DOWN))
+            command = key == VK_UP ? moveLinesUp : moveLinesDown;
+        else if (ctrl && !alt && !shift && key == 'D')
+            command = duplicateLines;
+        else if (ctrl && !alt && shift && key == 'K')
+            command = deleteLines;
+        else if (ctrl && !alt && !shift && key == VK_OEM_2)
+            command = toggleComment;
+        else if (!ctrl && !alt && key == VK_TAB && (shift || Sci(SCI_GETSELECTIONEMPTY) == 0))
+            command = shift ? unindentLines : indentLines;
+        if (command) {
+            CommandReceived(command);
+            return true;
+        }
+    }
     if (matchList_.Translate(message))
         return true;
     if (!findVisible_ || message.message != WM_KEYDOWN)
@@ -3836,6 +4044,10 @@ LRESULT Editor::Dispatch(UINT message, WPARAM wParam, LPARAM lParam) {
         if (notification.nmhdr.hwndFrom != editor_)
             break;
         switch (notification.nmhdr.code) {
+        case SCN_MARGINCLICK:
+            if (notification.margin == 1)
+                BookmarkCommand(toggleBookmark, SourcePosition(notification.position));
+            return 0;
         case SCN_ZOOM:
             marginDigits_ = -1;
             UpdateMargin();
@@ -3901,6 +4113,8 @@ LRESULT Editor::Dispatch(UINT message, WPARAM wParam, LPARAM lParam) {
     case WM_TIMER:
         if (wParam == loadTimer && loading_.valid())
             FinishOpen();
+        else if (wParam == bookmarkTimer && marking_)
+            MarkStep();
         else if (wParam == formatTimer && formatting_.valid())
             FinishFormat();
         else if (wParam == highlightTimer) {
@@ -3933,7 +4147,7 @@ LRESULT Editor::Dispatch(UINT message, WPARAM wParam, LPARAM lParam) {
     case WM_DROPFILES:
         SendMessageW(Owner(), message, wParam, lParam);
         return 0;
-    case WM_CLOSE: Close(); return 0;
+    case WM_CLOSE: return Close() ? 0 : 1;
     case WM_DPICHANGED_AFTERPARENT: UpdateDpi(); return 0;
     case WM_DESTROY:
         if (saving_.Running())
@@ -4092,6 +4306,11 @@ bool EditorTabHasUnsavedChanges(HWND tab) {
     return editor && editor->Dirty();
 }
 
+bool SaveEditorTab(HWND tab) {
+    const auto editor = TabController(tab);
+    return editor && editor->SaveChanges();
+}
+
 bool FlushEditorSave(HWND tab) {
     const auto editor = TabController(tab);
     return !editor || editor->FlushSave();
@@ -4104,5 +4323,5 @@ bool ConfirmEditorTabClose(HWND tab) {
 
 bool NavigateEditorTab(HWND tab, const MSG& message) {
     const auto editor = TabController(tab);
-    return editor && editor->NavigateFindControls(message);
+    return editor && editor->NavigateControls(message);
 }

@@ -19,10 +19,17 @@ enum Command : WORD {
     uiSystem, uiEnglish, uiChinese, showSearchHistory, toggleReplacePane,
     openHistory, openFolder, copyPath, fileInformation,
     toggleFloatingSearch, searchResults,
+    reloadFile, saveAll, reopenClosed, closeOthers, closeRight, closeSaved, pinTab,
+    duplicateLines, deleteLines, moveLinesUp, moveLinesDown, indentLines, unindentLines,
+    toggleComment, trimLines, removeBlankLines, uniqueLines, sortLines, sortLinesDescending,
+    toggleBookmark, nextBookmark, previousBookmark, clearBookmarks, copyBookmarkedLines,
+    markMatches,
     firstOpenEncoding = 1100, firstReopenEncoding = 1120, firstSaveEncoding = 1140,
     eolCrLf = 1160, eolLf, eolCr, languageAuto = 1170, firstLanguage,
     firstRecentFile = 1200, firstEditorZoom = 1300, editorZoomIn = 1320, editorZoomOut, resetEditorZoom, printSelectedText
 };
+
+static_assert(markMatches < firstOpenEncoding);
 
 inline constexpr Encoding openEncodings[]{
     Encoding::utf8, Encoding::utf16LE, Encoding::utf16BE, Encoding::gb18030, Encoding::big5,
@@ -45,6 +52,7 @@ inline constexpr UINT editorDraftChanged = WM_APP + 6;
 inline constexpr UINT editorRecordSearch = WM_APP + 7;
 inline constexpr UINT editorChooseSearch = WM_APP + 8;
 inline constexpr UINT editorZoomWheel = WM_APP + 9;
+inline constexpr UINT editorWillClose = WM_APP + 10;
 
 bool RegisterEditorTab(HINSTANCE instance);
 HWND CreateEditorTab(HWND parent, HINSTANCE instance, const EditorSettings& settings, unsigned untitledNumber);
@@ -66,5 +74,6 @@ void RelocalizeEditorTab(HWND tab);
 bool EditorTabIsEmpty(HWND tab);
 bool EditorTabHasUnsavedChanges(HWND tab);
 bool FlushEditorSave(HWND tab);
+bool SaveEditorTab(HWND tab);
 bool ConfirmEditorTabClose(HWND tab);
 bool NavigateEditorTab(HWND tab, const MSG& message);

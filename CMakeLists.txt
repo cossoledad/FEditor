@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(FEditor VERSION 1.0.2 LANGUAGES C CXX RC)
+project(FEditor VERSION 1.0.3 LANGUAGES C CXX RC)
 
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "Windows" OR NOT MSVC OR
    NOT CMAKE_CXX_COMPILER_ARCHITECTURE_ID STREQUAL "x64")
@@ -63,7 +63,7 @@ target_include_directories(editor_lexers PUBLIC "${lexilla_SOURCE_DIR}/include"
     PRIVATE "${lexilla_SOURCE_DIR}/lexlib" "${scintilla_SOURCE_DIR}/include")
 
 add_library(editor_localization STATIC src/localization.cpp)
-add_executable(FEditor WIN32 src/workspace.cpp src/editor.cpp src/match_list.cpp src/editor_settings.cpp src/font_dialog.cpp src/owned_window_chrome.cpp
+add_executable(FEditor WIN32 src/workspace.cpp src/editor.cpp src/line_edit.cpp src/match_list.cpp src/editor_settings.cpp src/font_dialog.cpp src/owned_window_chrome.cpp
     src/document_file.cpp src/file_version.cpp src/text_io.cpp src/binary_view.cpp src/session_store.cpp
     src/language_detection.cpp src/syntax.cpp src/document_format.cpp src/search_pattern.cpp src/multiline_regex.cpp src/search_matches.cpp
     src/portable.cpp src/portable_update.cpp src/print_document.cpp src/system_print.cpp src/shell_integration.cpp src/text_viewport.cpp
@@ -81,6 +81,12 @@ include(cmake/BundleClangFormat.cmake)
 
 include(CTest)
 if(BUILD_TESTING)
+    add_executable(line_edit_test tests/line_edit_test.cpp src/line_edit.cpp)
+    target_include_directories(line_edit_test PRIVATE src)
+    target_compile_options(line_edit_test PRIVATE /W4)
+    target_link_libraries(line_edit_test PRIVATE scintilla_win)
+    add_test(NAME line_operations_and_bookmarks COMMAND line_edit_test)
+
     add_executable(print_layout_test tests/print_layout_test.cpp)
     target_include_directories(print_layout_test PRIVATE src)
     target_compile_options(print_layout_test PRIVATE /W4)
