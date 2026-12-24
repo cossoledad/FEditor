@@ -159,6 +159,26 @@ void TestLargePatternResults() {
 
     std::stop_source stop;
     stop.request_stop();
+    SearchMatches compressed;
+    std::vector<RegexSpan> reference;
+    for (std::size_t i = 0; i < 16457; ++i) {
+        const auto begin = 17 + i * 11;
+        reference.push_back({begin, begin + (i / 128 % 2 ? i % 7 : 3)});
+    }
+    for (std::size_t offset = 0; offset < reference.size(); offset += 33)
+        compressed.Append(std::span(reference).subspan(offset, std::min<std::size_t>(33, reference.size() - offset)));
+    for (std::size_t i = 0; i < reference.size(); ++i) {
+        const auto hit = compressed.At(i);
+        Check(hit && hit->begin == reference[i].begin && hit->end == reference[i].end &&
+              compressed.LowerBound(hit->begin) == i && compressed.LowerBound(hit->begin + 1) == i + 1,
+              "Compressed match block or its unsealed tail lost an offset.");
+    }
+    SearchMatches frequent;
+    const auto repeated = std::string("Ab\nab\nab\nab\naB\nab\n") + std::string(1024 * 1024, 'x') + "ab\n";
+    Check(ScanPattern(repeated, R"(ab\R)", false, frequent, {}, 76) == PatternScanState::complete &&
+          frequent.Size() == 7 && frequent.At(6)->end == repeated.size() + 76,
+          "Caseless scan changed scope after switching to dense mode.");
+
     SearchMatches canceled;
     ScanPattern(log, "[[:ascii:]]", false, canceled, stop.get_token());
     Check(canceled.Size() == 0, "A canceled search published results.");

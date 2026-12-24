@@ -38,6 +38,26 @@ Windows x64 便携文本编辑器。支持中英文。
 - **工作区**可在退出时暂存。重启后恢复已暂存或异常退出前已写入草稿的文档、选区和阅读位置。大文档独立保存快照。
 - **帮助 → 检查更新**从 GitHub 获取新版。安装时会暂存工作区，重启后恢复标签和未保存的修改。
 
+## 文件比较
+
+**文件 → 比较文件**。选择两个文本文件，或只选一个与当前文件的磁盘版本比较。只读并排显示，红色表示删除，绿色表示新增。用 F7 / Shift+F7 跳转，左右键横向滚动，Esc 关闭。换行符和编码差异也会标出。差异过多时可能合并为较大的区块。
+
+~~~powershell
+.\FEditor.exe --diff "旧版.txt" "新版.txt"
+Start-Process .\FEditor.exe -ArgumentList '--diff --quiet "旧版.txt" "新版.txt"' -Wait -PassThru | Select-Object ExitCode
+svn diff --diff-cmd "C:\Tools\FEditor\FEditor.exe" working.txt
+~~~
+
+比较窗口关闭后返回退出码。0 相同，1 不同，2 出错或比较未完成。`--quiet` 不打开窗口。可在文件名前用 `--left-title` 和 `--right-title` 指定标题。直接传两个文件名仍按两个标签打开。
+
+[TortoiseSVN](https://tortoisesvn.net/docs/release/TortoiseSVN_en/tsvn-dug-settings.html) 在「设置 → 差异查看器」中选择外部程序，将下方路径改为实际路径。
+
+~~~text
+"C:\Tools\FEditor\FEditor.exe" --diff %base %mine
+~~~
+
+[Subversion 命令行](https://svnbook.red-bean.com/en/1.8/svn.advanced.externaldifftools.html)支持默认的双标签参数。仅用于查看差异，不生成补丁或执行三方合并。
+
 ## 日志分析
 
 - **视图 → 自动重新加载**保留阅读位置。**跟踪文件末尾**自动滚到底部。上滚暂停滚屏，回到底部恢复。编辑文档会停止跟踪。
@@ -46,6 +66,8 @@ Windows x64 便携文本编辑器。支持中英文。
 - **查找 → 匹配列表**可设置前后各 0～999 行上下文，重叠区间自动合并。可复制匹配内容、复制结果行、导出 UTF-8 或在新标签打开完整结果行。
 
 仅当前标签自动刷新。筛选和匹配列表打开时暂停刷新，关闭后继续。文件被删除时保留已读内容，恢复后继续检查。未保存的修改不会被自动重载覆盖。
+
+[Markdown 即时预览技术评估](docs/markdown-preview.md)
 
 ## 构建
 

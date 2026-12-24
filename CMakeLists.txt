@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(FEditor VERSION 1.1.1 LANGUAGES C CXX RC)
+project(FEditor VERSION 1.2.0 LANGUAGES C CXX RC)
 
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "Windows" OR NOT MSVC OR
    NOT CMAKE_CXX_COMPILER_ARCHITECTURE_ID STREQUAL "x64")
@@ -63,7 +63,7 @@ target_include_directories(editor_lexers PUBLIC "${lexilla_SOURCE_DIR}/include"
     PRIVATE "${lexilla_SOURCE_DIR}/lexlib" "${scintilla_SOURCE_DIR}/include")
 
 add_library(editor_localization STATIC src/localization.cpp)
-add_library(editor_core STATIC src/editor.cpp src/replacement_plan.cpp src/log_analysis.cpp src/file_monitor.cpp src/line_edit.cpp src/match_list.cpp src/editor_settings.cpp src/font_dialog.cpp src/owned_window_chrome.cpp
+add_library(editor_core STATIC src/editor.cpp src/file_compare.cpp src/compare_window.cpp src/replacement_plan.cpp src/log_analysis.cpp src/file_monitor.cpp src/line_edit.cpp src/match_list.cpp src/editor_settings.cpp src/font_dialog.cpp src/owned_window_chrome.cpp
     src/document_file.cpp src/file_version.cpp src/text_io.cpp src/binary_view.cpp src/session_store.cpp
     src/language_detection.cpp src/syntax.cpp src/document_format.cpp src/search_pattern.cpp src/multiline_regex.cpp src/search_matches.cpp
     src/portable.cpp src/print_document.cpp src/system_print.cpp src/shell_integration.cpp src/text_viewport.cpp)
@@ -85,6 +85,14 @@ include(cmake/BundleClangFormat.cmake)
 
 include(CTest)
 if(BUILD_TESTING)
+    add_executable(compare_test tests/compare_test.cpp)
+    target_include_directories(compare_test PRIVATE src)
+    target_link_libraries(compare_test PRIVATE editor_core)
+    target_compile_options(compare_test PRIVATE /W4)
+    add_test(NAME compare_alignment COMMAND compare_test)
+    add_test(NAME compare_command_line COMMAND "${CMAKE_COMMAND}" "-DAPP=$<TARGET_FILE:FEditor>"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/compare_cli.cmake")
+
     add_executable(large_edit_test tests/large_edit_test.cpp src/editor.manifest)
     target_include_directories(large_edit_test PRIVATE src)
     target_link_libraries(large_edit_test PRIVATE editor_core)

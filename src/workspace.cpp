@@ -1,4 +1,5 @@
 #include "editor_tab.h"
+#include "compare_window.h"
 #include "background_writer.h"
 #include "editor_fonts.h"
 #include "font_dialog.h"
@@ -116,7 +117,7 @@ HMENU WorkspaceMenu(HMENU& recent) {
     AddPopup(file, recent, Tr(L"Recent Files"));
     AddItems(file, {{openHistory, Tr(L"Open History…")}, {restoreSession, Tr(L"Restore Last Session")}});
     AddPopup(file, EncodingMenu(firstOpenEncoding), Tr(L"Open with &Encoding"));
-    AddItems(file, {{reloadFile, Tr(L"Reload from Disk\tF5")}});
+    AddItems(file, {{compareFiles, Tr(L"Compare Files…")}, {reloadFile, Tr(L"Reload from Disk\tF5")}});
     AddPopup(file, EncodingMenu(firstReopenEncoding), Tr(L"&Reopen with Encoding"));
     AddItems(file, {{openHex, Tr(L"Open as &Hexadecimal…")}, {0, nullptr},
                     {saveFile, Tr(L"&Save\tCtrl+S")}, {saveFileAs, Tr(L"Save &As…\tCtrl+Shift+S")}});
@@ -215,11 +216,12 @@ HMENU WorkspaceMenu(HMENU& recent) {
     return menu;
 }
 
-std::vector<Path> ChooseFiles(HWND owner) {
+std::vector<Path> ChooseFiles(HWND owner, const wchar_t* title = nullptr) {
     std::vector<wchar_t> selected(32768);
     OPENFILENAMEW dialog{};
     dialog.lStructSize = sizeof(dialog);
     dialog.hwndOwner = owner;
+    dialog.lpstrTitle = title;
     const auto filter = std::wstring(Tr(L"All files")) + L'\0' + L"*.*" + L'\0';
     dialog.lpstrFilter = filter.c_str();
     dialog.lpstrFile = selected.data();
@@ -1138,6 +1140,31 @@ void Workspace::CommandReceived(WORD command) {
     }
     bool preferences = false;
     switch (command) {
+    case compareFiles: {
+        const auto current = active_ ? EditorTabSession(active_).path : Path{};
+        auto files = ChooseFiles(window, current.empty() ? Tr(L"Choose two files or the left file") :
+                                 Tr(L"Choose two files or compare one with the current file on disk"));
+        if (files.empty())
+            return;
+        if (files.size() == 1) {
+            if (!current.empty()) {
+                files.insert(files.begin(), current);
+            } else {
+                const auto other = ChooseFiles(window, Tr(L"Choose the right file"));
+                if (other.empty())
+                    return;
+                files.insert(files.end(), other.begin(), other.end());
+            }
+        }
+        if (files.size() != 2) {
+            MessageBoxW(window, Tr(L"Choose two files."), L"FEditor", MB_ICONINFORMATION);
+            return;
+        }
+        CompareRequest request{files[0], files[1], {}, {}, false, true};
+        if (!ShowComparison(window, std::move(request), settings_))
+            MessageBoxW(window, Tr(L"Comparison failed."), L"FEditor", MB_ICONERROR);
+        return;
+    }
     case reopenClosed: ReopenClosed(); return;
     case closeOthers: case closeRight: case closeSaved: CloseTabs(command); return;
     case pinTab:
@@ -1988,6 +2015,17 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     const INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_BAR_CLASSES | ICC_STANDARD_CLASSES | ICC_TAB_CLASSES};
     if (!InitCommonControlsEx(&controls) || !Scintilla_RegisterClasses(instance) || !RegisterEditorTab(instance))
         return 1;
+    std::vector<std::wstring> arguments;
+    int argc = 0;
+    if (const auto argv = CommandLineToArgvW(GetCommandLineW(), &argc)) {
+        for (int i = 1; i < argc; ++i)
+            arguments.emplace_back(argv[i]);
+        LocalFree(argv);
+    }
+    const std::vector<std::wstring_view> views(arguments.begin(), arguments.end());
+    if (auto comparison = ParseCompareCommand(views))
+        return RunComparison(std::move(*comparison));
+
     const auto smallIcon = static_cast<HICON>(LoadImageW(
         instance, MAKEINTRESOURCEW(IDI_EDITOR), IMAGE_ICON,
         GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_SHARED));
@@ -2007,12 +2045,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
 
     app->RecoverDrafts();
 
-    int argc = 0;
-    if (const auto argv = CommandLineToArgvW(GetCommandLineW(), &argc)) {
-        for (int i = 1; i < argc; ++i)
-            app->Open(argv[i]);
-        LocalFree(argv);
-    }
+    for (const auto& file : arguments)
+        app->Open(file);
 
     ACCEL shortcuts[] = {
         {FVIRTKEY | FCONTROL | FSHIFT, 'F', filterLines}, {FVIRTKEY | FCONTROL | FSHIFT, 'L', followFile},
@@ -2038,6 +2072,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     MSG message{};
     BOOL result;
     while ((result = GetMessageW(&message, nullptr, 0, 0)) > 0) {
+        if (CompareMessage(message))
+            continue;
         const auto owner = GetAncestor(message.hwnd, GA_ROOTOWNER);
         const auto target = std::ranges::find(workspaces, owner, &Workspace::window);
         const auto workspace = target == workspaces.end() ? nullptr : *target;

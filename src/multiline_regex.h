@@ -21,7 +21,7 @@ class MultilineRegex {
 public:
     MultilineRegex();
     ~MultilineRegex();
-    std::string Compile(std::string_view pattern, bool matchCase);
+    std::string Compile(std::string_view pattern, bool matchCase, bool dense = false);
     std::optional<RegexMatch> Find(std::string_view text, std::size_t lower, std::size_t lastStart,
                                    std::size_t upper, bool backwards, std::stop_token stop = {},
                                    std::size_t* resume = nullptr);

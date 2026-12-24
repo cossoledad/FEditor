@@ -20,7 +20,9 @@ public:
     std::uint64_t LowerBound(std::size_t position) const;
 
 private:
-    static constexpr std::size_t blockSize = 64;
+    static constexpr std::size_t blockSize = 128;
+    std::array<RegexSpan, blockSize> tail_{};
+    void EncodeBlock();
     struct Block { std::size_t begin, data; };
     RegexSpan Read(std::uint64_t row) const;
 
@@ -31,7 +33,6 @@ private:
     std::size_t ReadNumber(std::size_t& offset) const;
     std::deque<std::array<std::uint8_t, chunkSize>> data_;
     std::size_t used_ = 0;
-    std::size_t previous_ = 0;
     std::uint64_t size_ = 0;
 };
 

@@ -339,7 +339,6 @@ private:
     std::shared_ptr<SearchMatches> matches_;
     std::future<PatternScanState> patternWorker_;
     std::stop_source stopPattern_;
-    std::string patternSnapshot_;
     std::uint64_t highlightedPatternCount_ = 0;
     bool highlightQueued_ = false;
     MatchListWindow matchList_{
@@ -3124,6 +3123,12 @@ void Editor::StopCount() {
     KillTimer(window, countTimer);
     counting_ = false;
     stopPattern_.request_stop();
+    // The worker borrows storage_ bytes. Finish before an edit, live append,
+    // document swap or destruction can move the gap or free the buffer.
+    if (patternWorker_.valid()) {
+        patternWorker_.wait();
+        patternWorker_ = {};
+    }
     SetWindowTextW(countButton_, Tr(L"Count"));
 }
 
@@ -3139,7 +3144,6 @@ void Editor::ResetMatchIndex() {
     lastSearchSelection_.reset();
     matches_.reset();
     highlightedPatternCount_ = 0;
-    std::string{}.swap(patternSnapshot_);
     matchList_.Update({}, false, L"");
     stopBinaryIndex_.request_stop();
     binaryIndex_.reset();
@@ -3242,39 +3246,21 @@ Position Editor::MatchCountAdvance(Position start, Position end, Position limit)
 void Editor::PatternCountStep() {
     using namespace std::chrono_literals;
     try {
-        // Read Scintilla on its GUI thread. The worker only sees the completed snapshot.
-        if (countPosition_ >= 0) {
-            if (patternWorker_.valid()) {
-                if (patternWorker_.wait_for(0ms) != std::future_status::ready)
-                    return;
-                patternWorker_ = {};
-            }
+        if (!patternWorker_.valid()) {
             const auto [base, upper] = SearchRange();
-            const auto length = static_cast<std::size_t>(upper - base);
-            const auto deadline = Clock::now() + 4ms;
-            if (patternSnapshot_.empty())
-                patternSnapshot_.reserve(length);
-            while (patternSnapshot_.size() < length && Clock::now() < deadline) {
-                const auto offset = patternSnapshot_.size();
-                const auto size = std::min<std::size_t>(1024 * 1024, length - offset);
-                const auto bytes = reinterpret_cast<const char*>(Doc(SCI_GETRANGEPOINTER, base + offset, size));
-                if (!bytes)
-                    throw std::bad_alloc();
-                patternSnapshot_.append(bytes, size);
-            }
-            if (patternSnapshot_.size() < length)
-                return;
+            // Place the gap at EOF once. All viewport reads then stay contiguous,
+            // even when the worker is searching only a selection. No HWND calls
+            // or pointers into the projected page are used on the worker.
+            const auto bytes = reinterpret_cast<const char*>(Doc(SCI_GETCHARACTERPOINTER));
+            if (!bytes)
+                throw std::bad_alloc();
+            const std::string_view text(bytes + base, upper - base);
             stopPattern_ = std::stop_source{};
-            std::packaged_task<PatternScanState()> scan(
-                [text = std::move(patternSnapshot_), query = query_, matchCase = Checked(caseBox_),
+            patternWorker_ = std::async(std::launch::async,
+                [text, query = query_, matchCase = Checked(caseBox_),
                  results = matches_, stop = stopPattern_.get_token(), base] {
                     return ScanPattern(text, query, matchCase, *results, stop, base);
                 });
-            auto completion = scan.get_future();
-            // The task owns the snapshot and index. Closing the tab cancels without joining it on the GUI thread.
-            std::thread(std::move(scan)).detach();
-            patternWorker_ = std::move(completion);
-            countPosition_ = -1;
         }
         if (patternWorker_.wait_for(0ms) == std::future_status::ready) {
             bool complete = false;
@@ -3646,6 +3632,8 @@ void Editor::CopyViewportSelection() {
 
 void Editor::ViewportModified(const SCNotification& notification) {
     const auto flags = notification.modificationType;
+    if ((flags & (SC_MOD_BEFOREINSERT | SC_MOD_BEFOREDELETE)) && patternWorker_.valid())
+        ResetMatchIndex();
     // The two container actions bracket a batch in both replay directions.
     if ((flags & SC_MOD_CONTAINER) && (notification.token & bulkHistoryToken)) {
         bulkEdit_ = true;
@@ -4770,7 +4758,7 @@ LRESULT Editor::Dispatch(UINT message, WPARAM wParam, LPARAM lParam) {
             DestroyWindow(findHost_);
         stopLoading_.request_stop();
         stopFormatting_.request_stop();
-        stopPattern_.request_stop();
+        StopCount();
         matchList_.Close();
         stopBinaryIndex_.request_stop();
         stopBinarySearch_.request_stop();

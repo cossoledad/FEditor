@@ -63,13 +63,15 @@ struct MultilineRegex::Engine {
 MultilineRegex::MultilineRegex() = default;
 MultilineRegex::~MultilineRegex() = default;
 
-std::string MultilineRegex::Compile(std::string_view pattern, bool matchCase) {
+std::string MultilineRegex::Compile(std::string_view pattern, bool matchCase, bool dense) {
     engine_.reset();
     const Context config(pcre2_compile_context_create(nullptr), pcre2_compile_context_free);
     if (!config)
         throw std::bad_alloc();
     pcre2_set_newline(config.get(), PCRE2_NEWLINE_ANYCRLF);
     pcre2_set_bsr(config.get(), PCRE2_BSR_ANYCRLF);
+    if (dense)
+        pcre2_set_optimize(config.get(), PCRE2_START_OPTIMIZE_OFF);
     const auto options = PCRE2_UTF | PCRE2_UCP | PCRE2_MULTILINE | PCRE2_ALT_CIRCUMFLEX | PCRE2_USE_OFFSET_LIMIT |
                          PCRE2_AUTO_CALLOUT | PCRE2_NEVER_BACKSLASH_C | (matchCase ? 0u : PCRE2_CASELESS);
     int error = 0;

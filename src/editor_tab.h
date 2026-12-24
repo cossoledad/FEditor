@@ -23,13 +23,13 @@ enum Command : WORD {
     duplicateLines, deleteLines, moveLinesUp, moveLinesDown, indentLines, unindentLines,
     toggleComment, trimLines, removeBlankLines, uniqueLines, sortLines, sortLinesDescending,
     toggleBookmark, nextBookmark, previousBookmark, clearBookmarks, copyBookmarkedLines,
-    markMatches, autoReload, followFile, highlightLog, filterLines,
+    markMatches, autoReload, followFile, highlightLog, filterLines, compareFiles,
     firstOpenEncoding = 1100, firstReopenEncoding = 1120, firstSaveEncoding = 1140,
     eolCrLf = 1160, eolLf, eolCr, languageAuto = 1170, firstLanguage,
     firstRecentFile = 1200, firstEditorZoom = 1300, editorZoomIn = 1320, editorZoomOut, resetEditorZoom, printSelectedText
 };
 
-static_assert(filterLines < firstOpenEncoding);
+static_assert(compareFiles < firstOpenEncoding);
 
 inline constexpr Encoding openEncodings[]{
     Encoding::utf8, Encoding::utf16LE, Encoding::utf16BE, Encoding::gb18030, Encoding::big5,

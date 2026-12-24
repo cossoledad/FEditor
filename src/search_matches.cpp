@@ -30,16 +30,37 @@ std::size_t SearchMatches::ReadNumber(std::size_t& offset) const {
     }
 }
 
+void SearchMatches::EncodeBlock() {
+    // A run of equally spaced, equally long hits (digits, columns, anchors)
+    // needs just two numbers, independent of the number of matches in it.
+    const auto length = tail_[0].end - tail_[0].begin;
+    const auto stride = tail_[1].begin - tail_[0].begin;
+    bool regular = true;
+    for (std::size_t i = 1; i < blockSize; ++i) {
+        if (tail_[i].end - tail_[i].begin != length || tail_[i].begin - tail_[i - 1].begin != stride) {
+            regular = false;
+            break;
+        }
+    }
+    blocks_.push_back({tail_[0].begin, used_});
+    WriteNumber(regular ? 0 : length + 1);
+    if (regular) {
+        WriteNumber(length);
+        WriteNumber(stride);
+    } else {
+        for (std::size_t i = 1; i < blockSize; ++i) {
+            WriteNumber(tail_[i].begin - tail_[i - 1].begin);
+            WriteNumber(tail_[i].end - tail_[i].begin);
+        }
+    }
+}
+
 void SearchMatches::Append(std::span<const RegexSpan> matches) {
     const std::lock_guard lock(mutex_);
-    for (const auto& [begin, end] : matches) {
+    for (const auto hit : matches) {
+        tail_[size_++ % blockSize] = hit;
         if (size_ % blockSize == 0)
-            blocks_.push_back({begin, used_});
-        else
-            WriteNumber(begin - previous_);
-        WriteNumber(end - begin);
-        previous_ = begin;
-        ++size_;
+            EncodeBlock();
     }
 }
 
@@ -49,8 +70,16 @@ std::uint64_t SearchMatches::Size() const {
 }
 
 RegexSpan SearchMatches::Read(std::uint64_t row) const {
+    if (row / blockSize == blocks_.size())
+        return tail_[row % blockSize];
     auto [begin, offset] = blocks_[row / blockSize];
     auto length = ReadNumber(offset);
+    if (!length) {
+        length = ReadNumber(offset);
+        begin += (row % blockSize) * ReadNumber(offset);
+        return {begin, begin + length};
+    }
+    --length;
     for (auto i = row % blockSize; i; --i) {
         begin += ReadNumber(offset);
         length = ReadNumber(offset);
@@ -67,19 +96,29 @@ std::uint64_t SearchMatches::LowerBound(std::size_t position) const {
     const std::lock_guard lock(mutex_);
     const auto next = std::lower_bound(blocks_.begin(), blocks_.end(), position,
         [](const Block& block, std::size_t value) { return block.begin < value; });
-    if (next == blocks_.begin())
-        return 0;
-    const auto block = static_cast<std::uint64_t>(next - blocks_.begin() - 1);
-    auto [begin, offset] = blocks_[block];
-    ReadNumber(offset);
-    const auto end = std::min(size_, (block + 1) * blockSize);
-    for (auto row = block * blockSize + 1; row < end; ++row) {
-        begin += ReadNumber(offset);
-        if (begin >= position)
-            return row;
-        ReadNumber(offset);
+    if (next != blocks_.begin()) {
+        const auto block = static_cast<std::uint64_t>(next - blocks_.begin() - 1);
+        auto [begin, offset] = blocks_[block];
+        if (ReadNumber(offset) == 0) {
+            ReadNumber(offset);
+            const auto stride = ReadNumber(offset);
+            if (stride && position - begin <= (blockSize - 1) * stride)
+                return block * blockSize + 1 + (position - begin - 1) / stride;
+        } else {
+            for (std::size_t i = 1; i < blockSize; ++i) {
+                begin += ReadNumber(offset);
+                if (begin >= position)
+                    return block * blockSize + i;
+                ReadNumber(offset);
+            }
+        }
     }
-    return end;
+    if (next != blocks_.end())
+        return (next - blocks_.begin()) * blockSize;
+    const auto end = tail_.begin() + size_ % blockSize;
+    const auto hit = std::lower_bound(tail_.begin(), end, position,
+        [](RegexSpan span, std::size_t value) { return span.begin < value; });
+    return blocks_.size() * blockSize + (hit - tail_.begin());
 }
 
 PatternScanState ScanPattern(std::string_view text, std::string_view pattern, bool matchCase,
@@ -92,11 +131,24 @@ PatternScanState ScanPattern(std::string_view text, std::string_view pattern, bo
     auto nextPublish = Clock::now() + publishInterval;
     std::array<RegexSpan, 256> batch;
     std::size_t count = 0;
+    unsigned nearby = 0;
+    bool adaptive = !matchCase && text.size() >= 1024 * 1024 && pattern.find("(*") == pattern.npos;
     for (std::size_t cursor = 0; cursor <= text.size() && !stop.stop_requested();) {
         const auto match = regex.Find(text, cursor, text.size(), text.size(), false, stop);
         if (!match)
             break;
         const auto span = match->entire;
+        // With a caseless prefix, PCRE2 may search the entire remaining
+        // subject for the absent case on *each* call. Once hits prove dense,
+        // stop that lookahead without shortening the multiline subject.
+        if (adaptive) {
+            nearby = span.begin - cursor <= 4096 ? nearby + 1 : 0;
+            if (nearby == 4) {
+                if (!regex.Compile(pattern, matchCase, true).empty())
+                    return PatternScanState::failed;
+                adaptive = false;
+            }
+        }
         batch[count++] = {base + span.begin, base + span.end};
         if (count == batch.size() || Clock::now() >= nextPublish) {
             results.Append(std::span(batch).first(count));

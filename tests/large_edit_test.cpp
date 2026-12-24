@@ -200,6 +200,19 @@ int main() {
     saved.seekg(-8, std::ios::end);
     char tail[8]{};
     CHECK(saved.read(tail, sizeof(tail)) && std::string_view(tail, 8) == "longer\";");
+    saved.close();
+    // Force a live scan, then move the gap by editing and destroy the tab
+    // during a second scan. No worker may outlive the borrowed text.
+    query(SearchMode::regex, L"[a-z]", L"");
+    command(toggleCount);
+    SendMessageW(tab, WM_TIMER, 3, 0);
+    RestoreEditorView(tab, {3, 3});
+    SendMessageW(page, WM_CHAR, 'x', 0);
+    CHECK(text().starts_with("conxst"));
+    command(undo);
+    CHECK(text().starts_with(prefix));
+    command(toggleCount);
+    SendMessageW(tab, WM_TIMER, 3, 0);
     DestroyWindow(parent);
     return 0;
 }
