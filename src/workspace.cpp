@@ -34,6 +34,7 @@ using Path = std::filesystem::path;
 constexpr wchar_t workspaceClass[] = L"FEditor.Workspace";
 constexpr UINT draftProgress = WM_APP + 72;
 constexpr UINT updateTabButtons = WM_APP + 3;
+constexpr int tabPadding = 24;
 constexpr UINT_PTR draftTimer = 1;
 constexpr UINT_PTR updateTimer = 2;
 constexpr UINT_PTR tabDragTimer = 3;
@@ -262,6 +263,12 @@ HWND CreateTabButton(HWND parent, HINSTANCE instance, WORD command, const wchar_
     return button;
 }
 
+bool HighContrast() {
+    HIGHCONTRASTW settings{sizeof(settings)};
+    return SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(settings), &settings, 0) &&
+           (settings.dwFlags & HCF_HIGHCONTRASTON);
+}
+
 void DrawTabButton(const DRAWITEMSTRUCT& item) {
     const bool add = item.CtlID == newFile;
     const auto dpi = GetDpiForWindow(item.hwndItem);
@@ -269,9 +276,7 @@ void DrawTabButton(const DRAWITEMSTRUCT& item) {
     POINT cursor{};
     const bool hot = GetCursorPos(&cursor) && WindowFromPoint(cursor) == item.hwndItem;
     const bool pressed = (item.itemState & ODS_SELECTED) != 0;
-    HIGHCONTRASTW settings{sizeof(settings)};
-    const bool highContrast = SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(settings), &settings, 0) &&
-                              (settings.dwFlags & HCF_HIGHCONTRASTON);
+    const bool highContrast = HighContrast();
     if (add || FAILED(DrawThemeParentBackground(item.hwndItem, item.hDC, &rect)))
         FillRect(item.hDC, &rect, GetSysColorBrush(COLOR_BTNFACE));
     if (hot || pressed) {
@@ -340,6 +345,7 @@ private:
     HWND tabBar_ = nullptr;
     HWND addButton_ = nullptr;
     HFONT font_ = nullptr;
+    HFONT pinFont_ = nullptr;
     HWND active_ = nullptr;
     std::vector<HWND> tabs_;
     std::vector<SessionTab> closed_;
@@ -397,6 +403,7 @@ private:
     void TrackTabDrag(POINT screen, bool timer);
     void DropTab(POINT screen);
     void PaintTabMarker();
+    void PaintTabPins(HDC dc, const RECT& dirty);
     void MoveTabMarker(int x);
     RECT TabArea(HWND* overflow = nullptr) const;
     std::pair<std::size_t, int> TabDropSlot(LONG x) const;
@@ -639,7 +646,12 @@ void Workspace::UpdateDpi() {
             DeleteObject(font_);
         font_ = font;
     }
-    TabCtrl_SetPadding(tabBar_, MulDiv(24, dpi, 96), MulDiv(4, dpi, 96));
+    if (pinFont_)
+        DeleteObject(pinFont_);
+    pinFont_ = CreateFontW(-MulDiv(14, dpi, 96), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+                           DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                           ANTIALIASED_QUALITY, DEFAULT_PITCH, L"Segoe MDL2 Assets");
+    TabCtrl_SetPadding(tabBar_, MulDiv(tabPadding, dpi, 96), MulDiv(4, dpi, 96));
     for (const auto tab : tabs_)
         UpdateTab(tab);
     Layout();
@@ -674,8 +686,6 @@ void Workspace::UpdateTab(HWND tab, bool layoutButtons) {
             SelectObject(dc, oldFont);
         ReleaseDC(tabBar_, dc);
     }
-    if (pinned_.contains(tab))
-        tabCaption.insert(0, L"◆ ");
     TCITEMW item{};
     item.mask = TCIF_TEXT;
     item.pszText = tabCaption.data();
@@ -794,7 +804,17 @@ LRESULT CALLBACK Workspace::TabBarProc(HWND tabs, UINT message, WPARAM wParam, L
         RemoveWindowSubclass(tabs, TabBarProc, id);
         break;
     }
+    RECT dirty{};
+    const bool paintPins = message == WM_PAINT && !app.pinned_.empty() && GetUpdateRect(tabs, &dirty, FALSE);
     const auto result = DefSubclassProc(tabs, message, wParam, lParam);
+    if (paintPins) {
+        if (const auto dc = GetDC(tabs)) {
+            app.PaintTabPins(dc, dirty);
+            ReleaseDC(tabs, dc);
+        }
+    } else if (message == WM_PRINTCLIENT && wParam && !app.pinned_.empty()) {
+        app.PaintTabPins(reinterpret_cast<HDC>(wParam), app.TabArea());
+    }
     if (message == WM_HSCROLL)
         PostMessageW(app.window, updateTabButtons, 0, 0);
     if (message == WM_PAINT && app.drag_.marker >= 0)
@@ -868,6 +888,32 @@ void Workspace::MoveTabMarker(int x) {
         InvalidateRect(tabBar_, &dirty, FALSE);
     }
     drag_.marker = x;
+}
+
+void Workspace::PaintTabPins(HDC dc, const RECT& dirty) {
+    const auto area = TabArea();
+    RECT clip{};
+    if (!pinFont_ || !IntersectRect(&clip, &dirty, &area))
+        return;
+    const auto saved = SaveDC(dc);
+    if (!saved)
+        return;
+    IntersectClipRect(dc, clip.left, clip.top, clip.right, clip.bottom);
+    SelectObject(dc, pinFont_);
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, HighContrast() ? GetSysColor(COLOR_BTNTEXT) : RGB(0, 103, 192));
+    // Pinned tabs form a prefix. Use the existing left padding so pinning
+    // never changes a tab's width or moves its close button.
+    const int padding = MulDiv(tabPadding, GetDpiForWindow(window), 96);
+    for (std::size_t i = 0; i < pinned_.size(); ++i) {
+        RECT item{};
+        if (!TabCtrl_GetItemRect(tabBar_, static_cast<int>(i), &item) || item.left >= clip.right)
+            break;
+        item.right = item.left + padding;
+        if (RectVisible(dc, &item))
+            DrawTextW(dc, L"\uE840", 1, &item, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    }
+    RestoreDC(dc, saved);
 }
 
 void Workspace::PaintTabMarker() {
@@ -1095,6 +1141,7 @@ void Workspace::CommandReceived(WORD command) {
             if (!pinned_.erase(active_))
                 pinned_.insert(active_);
             ReorderTab(active_, pinned_.size());
+            InvalidateRect(tabBar_, nullptr, FALSE);
         }
         return;
     case saveAll: {
@@ -1870,6 +1917,8 @@ LRESULT Workspace::Dispatch(UINT message, WPARAM wParam, LPARAM lParam) {
         shuttingDown_ = true;
         FinishDrafts(true);
         CancelTabDrag();
+        if (pinFont_)
+            DeleteObject(pinFont_);
         if (font_)
             DeleteObject(font_);
         return 0;
