@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(FEditor VERSION 1.1.0 LANGUAGES C CXX RC)
+project(FEditor VERSION 1.1.1 LANGUAGES C CXX RC)
 
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "Windows" OR NOT MSVC OR
    NOT CMAKE_CXX_COMPILER_ARCHITECTURE_ID STREQUAL "x64")
@@ -63,10 +63,13 @@ target_include_directories(editor_lexers PUBLIC "${lexilla_SOURCE_DIR}/include"
     PRIVATE "${lexilla_SOURCE_DIR}/lexlib" "${scintilla_SOURCE_DIR}/include")
 
 add_library(editor_localization STATIC src/localization.cpp)
-add_executable(FEditor WIN32 src/workspace.cpp src/editor.cpp src/log_analysis.cpp src/file_monitor.cpp src/line_edit.cpp src/match_list.cpp src/editor_settings.cpp src/font_dialog.cpp src/owned_window_chrome.cpp
+add_library(editor_core STATIC src/editor.cpp src/replacement_plan.cpp src/log_analysis.cpp src/file_monitor.cpp src/line_edit.cpp src/match_list.cpp src/editor_settings.cpp src/font_dialog.cpp src/owned_window_chrome.cpp
     src/document_file.cpp src/file_version.cpp src/text_io.cpp src/binary_view.cpp src/session_store.cpp
     src/language_detection.cpp src/syntax.cpp src/document_format.cpp src/search_pattern.cpp src/multiline_regex.cpp src/search_matches.cpp
-    src/portable.cpp src/portable_update.cpp src/print_document.cpp src/system_print.cpp src/shell_integration.cpp src/text_viewport.cpp
+    src/portable.cpp src/print_document.cpp src/system_print.cpp src/shell_integration.cpp src/text_viewport.cpp)
+target_include_directories(editor_core PRIVATE "${lexilla_SOURCE_DIR}/lexlib" assets)
+target_compile_options(editor_core PRIVATE /W4)
+add_executable(FEditor WIN32 src/workspace.cpp src/portable_update.cpp
     src/editor.rc src/editor.manifest assets/feditor.ico)
 set_source_files_properties(src/editor.rc PROPERTIES OBJECT_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/assets/feditor.ico;${CMAKE_CURRENT_SOURCE_DIR}/src/portable_update.ps1")
@@ -75,12 +78,20 @@ target_compile_options(FEditor PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/W4>)
 target_compile_definitions(FEditor PRIVATE FEDITOR_VERSION="${PROJECT_VERSION}"
     FEDITOR_VERSION_MAJOR=${PROJECT_VERSION_MAJOR} FEDITOR_VERSION_MINOR=${PROJECT_VERSION_MINOR}
     FEDITOR_VERSION_PATCH=${PROJECT_VERSION_PATCH})
-target_link_libraries(FEditor PRIVATE scintilla_win editor_lexers editor_localization pcre2-8-static
+target_link_libraries(FEditor PRIVATE editor_core)
+target_link_libraries(editor_core PUBLIC scintilla_win editor_lexers editor_localization pcre2-8-static
     comdlg32 comctl32 shell32 uxtheme d2d1 d3d11 dwrite windowscodecs runtimeobject crypt32)
 include(cmake/BundleClangFormat.cmake)
 
 include(CTest)
 if(BUILD_TESTING)
+    add_executable(large_edit_test tests/large_edit_test.cpp src/editor.manifest)
+    target_include_directories(large_edit_test PRIVATE src)
+    target_link_libraries(large_edit_test PRIVATE editor_core)
+    target_compile_options(large_edit_test PRIVATE /W4)
+    add_test(NAME large_document_editing COMMAND large_edit_test)
+    set_tests_properties(large_document_editing PROPERTIES TIMEOUT 45)
+
     add_executable(log_analysis_test tests/log_analysis_test.cpp src/log_analysis.cpp src/multiline_regex.cpp)
     target_include_directories(log_analysis_test PRIVATE src)
     target_link_libraries(log_analysis_test PRIVATE pcre2-8-static)

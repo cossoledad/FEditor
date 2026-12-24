@@ -9,6 +9,8 @@
 
 namespace {
 using Clock = std::chrono::steady_clock;
+constexpr auto matchTimeout = std::chrono::milliseconds(180);
+constexpr auto scanSlice = std::chrono::milliseconds(8);
 using Context = std::unique_ptr<pcre2_compile_context, decltype(&pcre2_compile_context_free)>;
 using MatchContext = std::unique_ptr<pcre2_match_context, decltype(&pcre2_match_context_free)>;
 using Code = std::unique_ptr<pcre2_code, decltype(&pcre2_code_free)>;
@@ -24,13 +26,27 @@ std::string ErrorMessage(int error) {
 struct SearchBudget {
     std::stop_token stop;
     Clock::time_point deadline;
+    std::size_t lower;
+    std::size_t* resume;
     unsigned calls = 0;
 };
 
-int CheckBudget(pcre2_callout_block*, void* context) {
+int CheckBudget(pcre2_callout_block* block, void* context) {
     auto& budget = *static_cast<SearchBudget*>(context);
     const bool check = (++budget.calls & 1023) == 0;
-    return check && (budget.stop.stop_requested() || Clock::now() >= budget.deadline) ? PCRE2_ERROR_CALLOUT : 0;
+    if (!check)
+        return 0;
+    if (budget.stop.stop_requested())
+        return PCRE2_ERROR_CALLOUT;
+    const auto now = Clock::now();
+    // Yield only between candidate starts. A single expensive candidate keeps
+    // the normal timeout, so a retry can never spin at the same offset.
+    if (budget.resume && block->start_match > budget.lower && block->start_match < *budget.resume &&
+        now >= budget.deadline - matchTimeout + scanSlice) {
+        *budget.resume = block->start_match;
+        return PCRE2_ERROR_CALLOUT;
+    }
+    return now >= budget.deadline ? PCRE2_ERROR_CALLOUT : 0;
 }
 
 bool Continuation(char c) {
@@ -73,7 +89,8 @@ std::string MultilineRegex::Compile(std::string_view pattern, bool matchCase) {
 }
 
 std::optional<RegexMatch> MultilineRegex::Find(std::string_view text, std::size_t lower, std::size_t lastStart,
-                                               std::size_t upper, bool backwards, std::stop_token stop) {
+                                               std::size_t upper, bool backwards, std::stop_token stop,
+                                               std::size_t* resume) {
     if (!engine_ || lower > lastStart || upper > text.size() || lastStart > upper)
         return {};
     while (lower < upper && Continuation(text[lower]))
@@ -84,7 +101,9 @@ std::optional<RegexMatch> MultilineRegex::Find(std::string_view text, std::size_
     const auto flags = PCRE2_NO_UTF_CHECK | (actualLineEnd ? 0u : PCRE2_NOTEOL);
     pcre2_set_offset_limit(engine_->context.get(), lastStart);
     SearchBudget budget{stop, stop.stop_possible() ? Clock::time_point::max() :
-                        Clock::now() + std::chrono::milliseconds(180)};
+                        Clock::now() + matchTimeout, lower, resume};
+    if (resume)
+        *resume = upper;
     pcre2_set_callout(engine_->context.get(), CheckBudget, &budget);
     struct RestoreCallout {
         pcre2_match_context* context;
@@ -98,6 +117,8 @@ std::optional<RegexMatch> MultilineRegex::Find(std::string_view text, std::size_
                                        lower, flags, engine_->data.get(), engine_->context.get());
         if (count == PCRE2_ERROR_NOMATCH || stop.stop_requested())
             break;
+        if (count == PCRE2_ERROR_CALLOUT && resume && *resume < upper)
+            return {};
         if (count < 0)
             throw std::runtime_error(count == PCRE2_ERROR_CALLOUT ? "Regular expression took too long to evaluate." :
                                                                   ErrorMessage(count));

@@ -83,7 +83,7 @@ std::uint64_t SearchMatches::LowerBound(std::size_t position) const {
 }
 
 PatternScanState ScanPattern(std::string_view text, std::string_view pattern, bool matchCase,
-                             SearchMatches& results, std::stop_token stop) {
+                             SearchMatches& results, std::stop_token stop, std::size_t base) {
     MultilineRegex regex;
     if (!regex.Compile(pattern, matchCase).empty())
         return PatternScanState::failed;
@@ -97,7 +97,7 @@ PatternScanState ScanPattern(std::string_view text, std::string_view pattern, bo
         if (!match)
             break;
         const auto span = match->entire;
-        batch[count++] = span;
+        batch[count++] = {base + span.begin, base + span.end};
         if (count == batch.size() || Clock::now() >= nextPublish) {
             results.Append(std::span(batch).first(count));
             count = 0;

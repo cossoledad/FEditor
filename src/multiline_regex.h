@@ -23,7 +23,8 @@ public:
     ~MultilineRegex();
     std::string Compile(std::string_view pattern, bool matchCase);
     std::optional<RegexMatch> Find(std::string_view text, std::size_t lower, std::size_t lastStart,
-                                   std::size_t upper, bool backwards, std::stop_token stop = {});
+                                   std::size_t upper, bool backwards, std::stop_token stop = {},
+                                   std::size_t* resume = nullptr);
 
 private:
     struct Engine;

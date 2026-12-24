@@ -38,4 +38,4 @@ private:
 enum class PatternScanState { scanning, complete, failed };
 
 PatternScanState ScanPattern(std::string_view text, std::string_view pattern, bool matchCase,
-                             SearchMatches& results, std::stop_token stop = {});
+                             SearchMatches& results, std::stop_token stop = {}, std::size_t base = 0);
