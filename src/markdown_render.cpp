@@ -1,5 +1,8 @@
 #include "markdown_render.h"
 #include "utf8_unit.h"
+#include "markdown_image.h"
+#include "syntax.h"
+#include "editor_fonts.h"
 
 #include <algorithm>
 #include <charconv>
@@ -25,6 +28,24 @@ std::uint32_t Map(const std::vector<MarkdownAnchor>& anchors, std::uint32_t pos)
     return before.*to + static_cast<std::uint32_t>(distance / ((*next).*from - before.*from));
 }
 
+Language FenceLanguage(const MD_ATTRIBUTE& language) {
+    if (!language.size || language.size > 32)
+        return Language::plain;
+    std::string token(language.text, language.size);
+    for (auto& ch : token) {
+        if (ch >= 'A' && ch <= 'Z')
+            ch += 'a' - 'A';
+        if (!(ch >= 'a' && ch <= 'z') && !(ch >= '0' && ch <= '9') && ch != '+')
+            return Language::plain;
+    }
+    if (token == "c++") return Language::cpp;
+    if (token == "python" || token == "python3") return Language::python;
+    if (token == "javascript" || token == "typescript" || token == "ts") return Language::javascript;
+    if (token == "powershell" || token == "pwsh") return Language::powerShell;
+    if (token == "shell" || token == "zsh") return Language::bash;
+    return DetectLanguage("code." + token);
+}
+
 class Renderer {
     std::string_view source_;
     const MarkdownStyle& style_;
@@ -33,7 +54,20 @@ class Renderer {
     std::string& out_ = page_.rtf;
     struct List { bool ordered; unsigned number; };
     std::vector<List> lists_;
-    unsigned quotes_ = 0, cells_ = 0, depth_ = 0;
+    unsigned quotes_ = 0, cells_ = 0, depth_ = 0, imageDepth_ = 0;
+    unsigned columns_ = 0, rows_ = 0, row_ = 0, cellWidth_ = 0;
+    std::vector<std::uint32_t> boundaries_;
+    std::vector<unsigned> weights_;
+    bool firstHeading_ = true;
+    MarkdownImages images_;
+    Language codeLanguage_ = Language::plain;
+    struct Fragment { std::uint32_t start, offset; };
+    std::string codeText_;
+    std::vector<Fragment> fragments_;
+    std::vector<COLORREF> palette_{
+        RGB(49,91,115), RGB(37,37,37), RGB(101,99,95), RGB(247,246,243), RGB(29,29,29),
+        RGB(217,214,209), RGB(81,77,71), RGB(142,135,126), RGB(233,230,225), RGB(183,177,168)};
+
     bool paragraph_ = false, marker_ = false, code_ = false, codeBreak_ = false;
     std::uint32_t position_ = 0, linePosition_ = 0;
     std::size_t scanned_ = 0, line_ = 0;
@@ -66,6 +100,8 @@ class Renderer {
     }
 
     void Scalar(unsigned c) {
+        if (columns_)
+            cellWidth_ += IsCjkEditorCharacter(c) ? 2 : 1;
         if (c < 32 && c != '\t')
             c = 0xfffd;
         if (c > 0x10ffff || (0xd800 <= c && c <= 0xdfff))
@@ -90,12 +126,102 @@ class Renderer {
         linePosition_ = ++position_;
     }
 
-    void Paragraph(int spacing = 90) {
+    void CodeText(std::string_view text, std::size_t offset) {
+        // Lex the block as a unit so comments and strings can span lines.
+        fragments_.push_back({static_cast<std::uint32_t>(codeText_.size()),
+            offset < source_.size() ? static_cast<std::uint32_t>(offset) : UINT32_MAX});
+        codeText_ += text;
+    }
+
+    void FinishCode() {
+        const auto styles = HighlightSnippet(codeLanguage_, codeText_);
+        auto color = CLR_INVALID;
+        for (std::size_t n = 0; n < fragments_.size(); ++n) {
+            if (stop_.stop_requested())
+                return;
+            const auto [start, offset] = fragments_[n];
+            const auto end = n + 1 == fragments_.size() ? codeText_.size() : fragments_[n + 1].start;
+            for (std::size_t i = start; i < end;) {
+                auto next = end;
+                if (!styles.bytes.empty()) {
+                    const auto style = static_cast<unsigned char>(styles.bytes[i]);
+                    next = i + 1;
+                    while (next < end && styles.bytes[next] == styles.bytes[i])
+                        ++next;
+                    const auto value = styles.palette[style];
+                    if (value != color) {
+                        color = value;
+                        out_ += "\\cf";
+                        if (color == CLR_INVALID) {
+                            Number(2);
+                        } else {
+                            const auto found = std::ranges::find(palette_, color);
+                            Number(static_cast<int>(found - palette_.begin()) + 1);
+                            if (found == palette_.end())
+                                palette_.push_back(color);
+                        }
+                        out_ += ' ';
+                    }
+                }
+                Emit(MD_TEXT_CODE, std::string_view(codeText_).substr(i, next - i), offset + i - start);
+                i = next;
+            }
+        }
+        fragments_.clear();
+        codeText_.clear();
+        code_ = codeBreak_ = false;
+    }
+
+    void TableRow() {
+        if (paragraph_)
+            NewLine(true);
+        paragraph_ = false;
+        cells_ = 0;
+        ++row_;
+        out_ += "\\trowd\\trgaph75\\trleft0";
+        for (unsigned cell = 1; cell <= columns_; ++cell) {
+            if (row_ == 1)
+                out_ += "\\clbrdrt\\brdrs\\brdrw23\\brdrcf7";
+            if (row_ == rows_)
+                out_ += "\\clbrdrb\\brdrs\\brdrw23\\brdrcf7";
+            else if (row_ == 1)
+                out_ += "\\clbrdrb\\brdrs\\brdrw15\\brdrcf8";
+            else
+                out_ += "\\clbrdrb\\brdrs\\brdrw10\\brdrcf9";
+            out_ += "\\cellx";
+            boundaries_.push_back(static_cast<std::uint32_t>(out_.size()));
+            out_ += "0000000";
+        }
+        // Rich Edit wraps each row in U+FFF9 CR ... U+FFFB CR.
+        position_ += 2;
+        linePosition_ = position_;
+    }
+
+    void FinishTable() {
+        // A single pass over the cells determines their relative widths.
+        // Patch fixed-size twip fields in place, without retaining row text.
+        unsigned sum = 0;
+        for (const auto weight : weights_)
+            sum += weight;
+        unsigned cumulative = 0;
+        for (unsigned column = 0; column < columns_; ++column) {
+            cumulative += weights_[column];
+            const auto right = MulDiv(style_.widthTwips, cumulative, sum);
+            const auto digits = std::to_string(right);
+            for (auto i = column; i < boundaries_.size(); i += columns_)
+                out_.replace(boundaries_[i] + 7 - digits.size(), digits.size(), digits);
+        }
+        boundaries_.clear();
+        columns_ = 0;
+        out_ += "\\pard\\plain ";
+    }
+
+    void Paragraph(int spacing = 200) {
         if (paragraph_)
             NewLine(true);
         paragraph_ = true;
         marker_ = false;
-        out_ += "\\pard\\plain\\f0\\fs";
+        out_ += "\\pard\\plain\\f0\\cf2\\sl355\\slmult1\\fs";
         Number(style_.halfPoints);
         out_ += "\\sa";
         Number(spacing);
@@ -104,7 +230,7 @@ class Renderer {
             Number(240 * static_cast<int>(std::min<std::size_t>(lists_.size() + quotes_, 12)));
         }
         if (quotes_)
-            out_ += "\\brdrl\\brdrs\\brdrw24\\brdrcf1\\brsp80\\cf3";
+            out_ += "\\brdrl\\brdrs\\brdrw24\\brdrcf10\\brsp80\\cf3";
         out_ += ' ';
     }
 
@@ -137,10 +263,15 @@ class Renderer {
             break;
         case MD_BLOCK_H: {
             Paragraph(120);
-            constexpr int scale[]{180, 150, 130, 115, 105, 100};
+            constexpr int scale[]{185, 130, 110, 100, 94, 90};
             const auto level = static_cast<MD_BLOCK_H_DETAIL*>(detail)->level;
-            out_ += "\\sb120\\b\\cf1\\fs";
-            Number(style_.halfPoints * scale[level - 1] / 100);
+            const bool title = level == 1 && firstHeading_ && style_.firstPage && !quotes_ && lists_.empty();
+            if (level == 1)
+                firstHeading_ = false;
+            out_ += title ? "\\qc\\sb190\\sa320" : "\\sb280\\sa135";
+            out_ += level == 6 ? "\\cf3" : "\\cf5";
+            out_ += "\\sl290\\slmult1\\b\\fs";
+            Number(style_.halfPoints * (title ? 205 : scale[level - 1]) / 100);
             out_ += ' ';
             break;
         }
@@ -151,20 +282,42 @@ class Renderer {
                 Scalar(0x2500);
             break;
         case MD_BLOCK_CODE:
-            Paragraph(120);
-            out_ += "\\f1\\highlight4 ";
+            Paragraph(180);
+            out_ += "\\box\\brdrs\\brdrw15\\brdrcf6\\brsp75\\f1\\sl270\\slmult1\\fs";
+            Number(style_.halfPoints * 84 / 100);
+            out_ += ' ';
+            codeLanguage_ = FenceLanguage(static_cast<MD_BLOCK_CODE_DETAIL*>(detail)->lang);
             code_ = true;
             break;
+        case MD_BLOCK_TABLE: {
+            const auto table = static_cast<MD_BLOCK_TABLE_DETAIL*>(detail);
+            columns_ = table->col_count <= 63 ? table->col_count : 0;
+            weights_.assign(columns_, 8);
+            rows_ = table->head_row_count + table->body_row_count;
+            row_ = 0;
+            page_.widthDependent = true;
+            break;
+        }
         case MD_BLOCK_TR:
-            Paragraph(45);
-            out_ += "\\tx2000\\tx4000\\tx6000\\tx8000 ";
-            cells_ = 0;
+            if (columns_)
+                TableRow();
+            else {
+                Paragraph();
+                cells_ = 0;
+            }
             break;
         case MD_BLOCK_TH: case MD_BLOCK_TD:
-            if (cells_++)
+            if (columns_) {
+                cellWidth_ = 0;
+                out_ += "\\pard\\intbl\\plain\\cf2\\f0\\sb75\\sa75\\sl315\\slmult1\\fs";
+                Number(style_.halfPoints * 91 / 100);
+                const auto align = static_cast<MD_BLOCK_TD_DETAIL*>(detail)->align;
+                out_ += align == MD_ALIGN_RIGHT ? "\\qr " : align == MD_ALIGN_CENTER ? "\\qc " : "\\ql ";
+            } else if (cells_++) {
                 Scalar('\t');
+            }
             if (type == MD_BLOCK_TH)
-                out_ += "\\b\\cf1 ";
+                out_ += "\\b ";
             break;
         default: break;
         }
@@ -175,12 +328,44 @@ class Renderer {
         case MD_BLOCK_QUOTE: --quotes_; break;
         case MD_BLOCK_UL: case MD_BLOCK_OL: lists_.pop_back(); break;
         case MD_BLOCK_LI: marker_ = false; break;
-        case MD_BLOCK_CODE: code_ = codeBreak_ = false; break;
+        case MD_BLOCK_CODE: FinishCode(); break;
+        case MD_BLOCK_TH: case MD_BLOCK_TD:
+            if (columns_) {
+                if (cells_ < columns_) {
+                    weights_[cells_] = std::max(weights_[cells_], std::min(cellWidth_ + 2, 25u));
+                    ++cells_;
+                }
+                out_ += "\\cell ";
+                ++position_;
+            }
+            break;
+        case MD_BLOCK_TR:
+            if (columns_) {
+                out_ += "\\row ";
+                position_ += 2;
+                linePosition_ = position_;
+            }
+            break;
+        case MD_BLOCK_TABLE: FinishTable(); break;
         default: break;
         }
     }
 
-    void Span(MD_SPANTYPE type) {
+    void Span(MD_SPANTYPE type, void* detail) {
+        if (imageDepth_)
+            return;
+        if (type == MD_SPAN_IMG) {
+            const auto& url = static_cast<MD_SPAN_IMG_DETAIL*>(detail)->src;
+            page_.widthDependent = true;
+            if (style_.pictures && url.size && images_.Append(out_, style_.directory, {url.text, url.size},
+                    style_.widthTwips / static_cast<int>(std::max(1u, columns_)) - 180, style_.dpi)) {
+                if (columns_)
+                    cellWidth_ = 25;
+                imageDepth_ = depth_;
+                ++position_;
+                return;
+            }
+        }
         out_ += '{';
         switch (type) {
         case MD_SPAN_EM: out_ += "\\i "; break;
@@ -214,7 +399,7 @@ class Renderer {
         return false;
     }
 
-    void Text(MD_TEXTTYPE type, std::string_view text) {
+    void Emit(MD_TEXTTYPE type, std::string_view text, std::size_t offset) {
         if (type == MD_TEXT_SOFTBR || type == MD_TEXT_BR) {
             if (type == MD_TEXT_BR)
                 NewLine(false);
@@ -228,10 +413,6 @@ class Renderer {
             NewLine(false);
             codeBreak_ = false;
         }
-        // MD4C borrows most text from the input, but supplies synthetic
-        // whitespace separately. Never subtract pointers to unrelated arrays.
-        const auto offset = reinterpret_cast<std::uintptr_t>(text.data()) -
-                            reinterpret_cast<std::uintptr_t>(source_.data());
         const bool original = offset < source_.size() && text.size() <= source_.size() - offset;
         if (original) {
             while (scanned_ < offset) {
@@ -243,6 +424,7 @@ class Renderer {
         }
         if (type == MD_TEXT_ENTITY && Entity(text))
             return;
+        bool song = false;
         for (std::size_t i = 0; i < text.size();) {
             if (original && offset + i >= page_.anchors.back().byte + 256)
                 Anchor(offset + i, position_);
@@ -255,6 +437,10 @@ class Renderer {
             } else if (value >= 128) {
                 value = 0xfffd;
             }
+            if (song != IsCjkEditorCharacter(value)) {
+                song = !song;
+                out_ += song ? "{\\f2 " : "}";
+            }
             if (value == '\n' && code_) {
                 if (i + 1 == text.size())
                     codeBreak_ = true;
@@ -265,6 +451,20 @@ class Renderer {
             }
             i += size;
         }
+        if (song)
+            out_ += '}';
+    }
+
+    void Text(MD_TEXTTYPE type, std::string_view text) {
+        if (imageDepth_)
+            return;
+        // Synthetic whitespace is not necessarily part of the input buffer.
+        const auto offset = reinterpret_cast<std::uintptr_t>(text.data()) -
+                            reinterpret_cast<std::uintptr_t>(source_.data());
+        if (code_ && codeLanguage_ != Language::plain && !style_.highContrast)
+            CodeText(text, offset);
+        else
+            Emit(type, text, offset);
     }
 
     template<typename Action>
@@ -290,8 +490,8 @@ public:
         Font(style_.bodyFont);
         out_ += R"(;}{\f1\fmodern )";
         Font(style_.codeFont);
-        out_ += style_.highContrast ? ";}}{\\colortbl;;;;;}" :
-            R"(;}}{\colortbl;\red28\green77\blue143;\red149\green44\blue68;\red84\green99\blue116;\red236\green241\blue246;})";
+        out_ += ";}{\\f2\\froman\\fcharset134 SimSun;}}";
+        const auto colorOffset = out_.size();
         Anchor(0, 0);
         MD_PARSER parser{};
         parser.flags = MD_FLAG_NOHTML | MD_FLAG_TABLES | MD_FLAG_STRIKETHROUGH |
@@ -302,14 +502,19 @@ public:
         parser.leave_block = [](auto type, void*, void* user) {
             return Callback(user, [&](Renderer& r) { r.Leave(type); --r.depth_; });
         };
-        parser.enter_span = [](auto type, void*, void* user) {
-            return Callback(user, [&](Renderer& r) { ++r.depth_; r.Span(type); });
+        parser.enter_span = [](auto type, void* detail, void* user) {
+            return Callback(user, [&](Renderer& r) { ++r.depth_; r.Span(type, detail); });
         };
         parser.leave_span = [](auto type, void*, void* user) {
             return Callback(user, [&](Renderer& r) {
-                if (type == MD_SPAN_IMG)
-                    r.Scalar(']');
-                r.out_ += '}';
+                if (r.imageDepth_) {
+                    if (r.depth_ == r.imageDepth_)
+                        r.imageDepth_ = 0;
+                } else {
+                    if (type == MD_SPAN_IMG)
+                        r.Scalar(']');
+                    r.out_ += '}';
+                }
                 --r.depth_;
             });
         };
@@ -318,6 +523,15 @@ public:
         };
         if (md_parse(source_.data(), static_cast<MD_SIZE>(source_.size()), &parser, this) != 0)
             return {};
+        std::string colors = "{\\colortbl;";
+        for (const auto color : palette_) {
+            if (!style_.highContrast)
+                colors += "\\red" + std::to_string(GetRValue(color)) + "\\green" +
+                    std::to_string(GetGValue(color)) + "\\blue" + std::to_string(GetBValue(color));
+            colors += ';';
+        }
+        colors += '}';
+        out_.insert(colorOffset, colors);
         Anchor(source_.size(), position_);
         out_ += '}';
         return std::move(page_);

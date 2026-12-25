@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <filesystem>
 #include <stop_token>
 #include <string>
 #include <string_view>
@@ -10,6 +11,9 @@ struct MarkdownStyle {
     std::wstring bodyFont, codeFont;
     int halfPoints = 22;
     bool highContrast = false;
+    int widthTwips = 6400, dpi = 96;
+    std::filesystem::path directory;
+    bool firstPage = true, pictures = true;
 };
 
 struct MarkdownAnchor {
@@ -20,6 +24,7 @@ struct MarkdownAnchor {
 struct MarkdownPage {
     std::string rtf;
     std::vector<MarkdownAnchor> anchors;
+    bool widthDependent = false;
     std::uint32_t Character(std::uint32_t byte) const;
     std::uint32_t Byte(std::uint32_t character) const;
 };

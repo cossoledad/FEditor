@@ -72,7 +72,7 @@ svn diff --diff-cmd "C:\Tools\FEditor\FEditor.exe" working.txt
 
 **视图 → Markdown 预览**开启左右分栏。左侧编辑并高亮 Markdown 源码，右侧自动刷新，滚动任一侧即可联动。拖动分隔条调宽，双击恢复等宽。查找面板关闭时按 F6 切换焦点。
 
-大文档只预览阅读位置附近的内容，跨区的代码块或列表可能显示不完整。图片显示替代文字，不加载外部资源。[实现与限制](docs/markdown-preview.md)
+默认采用 [Folio Research](https://github.com/cossoledad/FolioResearch) 排版，支持本地图片、三线表和带语言标记的代码块高亮。大文档按阅读位置分段预览，跨区保留代码围栏状态。不下载网络图片。[实现与限制](docs/markdown-preview.md)
 
 ## 构建
 

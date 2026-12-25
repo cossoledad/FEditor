@@ -1,7 +1,9 @@
 #include "syntax.h"
 #include "localization.h"
+#include "snippet_lexer.h"
 
 #include <initializer_list>
+#include <memory>
 #include <string_view>
 
 #include "ILexer.h"
@@ -77,7 +79,8 @@ const wchar_t* LanguageName(Language language) {
     return Tr(L"Plain text");
 }
 
-void ApplySyntax(HWND editor, Language language) {
+namespace {
+const Lexilla::LexerModule* Module(Language language) {
     const Lexilla::LexerModule* module = nullptr;
     switch (language) {
     case Language::c:
@@ -96,28 +99,32 @@ void ApplySyntax(HWND editor, Language language) {
     case Language::count:
     case Language::plain: break;
     }
-    SendMessageW(editor, SCI_SETILEXER, 0, module ? reinterpret_cast<LPARAM>(module->Create()) : 0);
-    SendMessageW(editor, SCI_CLEARDOCUMENTSTYLE, 0, 0);
-    SendMessageW(editor, SCI_STYLESETFORE, STYLE_DEFAULT, GetSysColor(COLOR_WINDOWTEXT));
-    SendMessageW(editor, SCI_STYLESETBACK, STYLE_DEFAULT, GetSysColor(COLOR_WINDOW));
-    SendMessageW(editor, SCI_STYLECLEARALL, 0, 0);
-    SendMessageW(editor, SCI_STYLESETFORE, STYLE_LINENUMBER, GetSysColor(COLOR_BTNTEXT));
-    SendMessageW(editor, SCI_STYLESETBACK, STYLE_LINENUMBER, GetSysColor(COLOR_BTNFACE));
-    const bool highContrast = HighContrast();
-    const auto markColor = highContrast ? GetSysColor(COLOR_WINDOWTEXT) : RGB(104, 113, 125);
-    for (const auto& [bytes, glyph] : {std::pair{"\r\n", u8"↵"}, {"\r", u8"←"}, {"\n", u8"↓"}}) {
-        SendMessageW(editor, SCI_SETREPRESENTATION, reinterpret_cast<WPARAM>(bytes),
-                     reinterpret_cast<LPARAM>(glyph));
-        SendMessageW(editor, SCI_SETREPRESENTATIONAPPEARANCE, reinterpret_cast<WPARAM>(bytes),
-                     SC_REPRESENTATION_PLAIN | SC_REPRESENTATION_COLOUR);
-        SendMessageW(editor, SCI_SETREPRESENTATIONCOLOUR, reinterpret_cast<WPARAM>(bytes),
-                     markColor | 0xFF000000);
-    }
-    SendMessageW(editor, SCI_BRACEHIGHLIGHT, static_cast<WPARAM>(-1), -1);
-    Paint(editor, highContrast ? GetSysColor(COLOR_HIGHLIGHTTEXT) : RGB(138, 26, 38), {STYLE_BRACEBAD}, true);
-    Paint(editor, highContrast ? GetSysColor(COLOR_HIGHLIGHTTEXT) : RGB(36, 39, 58), {STYLE_BRACELIGHT}, true);
-    SendMessageW(editor, SCI_STYLESETBACK, STYLE_BRACEBAD,
-                 highContrast ? GetSysColor(COLOR_HIGHLIGHT) : RGB(255, 224, 227));
+    return module;
+}
+
+struct SnippetTarget {
+    Scintilla::ILexer5& lexer;
+    SnippetStyles& result;
+};
+
+void Paint(SnippetTarget editor, COLORREF color, std::initializer_list<int> styles, bool = false) {
+    for (const int style : styles)
+        editor.result.palette[style] = color;
+}
+
+void Keywords(SnippetTarget editor, const char* words, int list = 0) {
+    editor.lexer.WordListSet(list, words);
+}
+
+void Property(SnippetTarget editor, const char* key) {
+    editor.lexer.PropertySet(key, "1");
+}
+
+void Property(HWND editor, const char* key) {
+    SendMessageW(editor, SCI_SETPROPERTY, reinterpret_cast<WPARAM>(key), reinterpret_cast<LPARAM>("1"));
+}
+
+void ConfigureTokens(auto editor, Language language, const Lexilla::LexerModule* module) {
     if (const int style = OperatorStyle(language); style >= 0)
         Paint(editor, punctuation, {style});
     if (module == &lmCPP) {
@@ -160,8 +167,7 @@ void ApplySyntax(HWND editor, Language language) {
             break;
         default:
             Keywords(editor, javascriptWords);
-            SendMessageW(editor, SCI_SETPROPERTY, reinterpret_cast<WPARAM>("lexer.cpp.backquoted.strings"),
-                         reinterpret_cast<LPARAM>("1"));
+            Property(editor, "lexer.cpp.backquoted.strings");
             Paint(editor, string, {SCE_C_VERBATIM, SCE_C_REGEX});
             break;
         }
@@ -214,8 +220,7 @@ void ApplySyntax(HWND editor, Language language) {
         Paint(editor, string, {SCE_B_STRING, SCE_B_DATE});
         Paint(editor, number, {SCE_B_NUMBER, SCE_B_HEXNUMBER, SCE_B_BINNUMBER});
     } else if (module == &lmMarkdown) {
-        SendMessageW(editor, SCI_SETPROPERTY, reinterpret_cast<WPARAM>("lexer.markdown.header.eolfill"),
-                     reinterpret_cast<LPARAM>("1"));
+        Property(editor, "lexer.markdown.header.eolfill");
         Paint(editor, keyword, {SCE_MARKDOWN_HEADER1, SCE_MARKDOWN_HEADER2, SCE_MARKDOWN_HEADER3,
                                SCE_MARKDOWN_HEADER4, SCE_MARKDOWN_HEADER5, SCE_MARKDOWN_HEADER6}, true);
         Paint(editor, GetSysColor(COLOR_WINDOWTEXT), {SCE_MARKDOWN_STRONG1, SCE_MARKDOWN_STRONG2}, true);
@@ -257,6 +262,48 @@ void ApplySyntax(HWND editor, Language language) {
         Paint(editor, string, {SCE_H_DOUBLESTRING, SCE_H_SINGLESTRING, SCE_H_CDATA, SCE_H_ENTITY});
         Paint(editor, number, {SCE_H_NUMBER});
     }
+}
+}
+
+SnippetStyles HighlightSnippet(Language language, std::string_view text) {
+    SnippetStyles styles{};
+    styles.palette.fill(CLR_INVALID);
+    if (const auto module = Module(language); module && !text.empty()) {
+        const auto release = [](Scintilla::ILexer5* lexer) { lexer->Release(); };
+        std::unique_ptr<Scintilla::ILexer5, decltype(release)> lexer(module->Create(), release);
+        if (lexer) {
+            ConfigureTokens(SnippetTarget{*lexer, styles}, language, module);
+            styles.bytes = LexSnippet(*lexer, text);
+        }
+    }
+    return styles;
+}
+
+void ApplySyntax(HWND editor, Language language) {
+    const auto module = Module(language);
+    SendMessageW(editor, SCI_SETILEXER, 0, module ? reinterpret_cast<LPARAM>(module->Create()) : 0);
+    SendMessageW(editor, SCI_CLEARDOCUMENTSTYLE, 0, 0);
+    SendMessageW(editor, SCI_STYLESETFORE, STYLE_DEFAULT, GetSysColor(COLOR_WINDOWTEXT));
+    SendMessageW(editor, SCI_STYLESETBACK, STYLE_DEFAULT, GetSysColor(COLOR_WINDOW));
+    SendMessageW(editor, SCI_STYLECLEARALL, 0, 0);
+    SendMessageW(editor, SCI_STYLESETFORE, STYLE_LINENUMBER, GetSysColor(COLOR_BTNTEXT));
+    SendMessageW(editor, SCI_STYLESETBACK, STYLE_LINENUMBER, GetSysColor(COLOR_BTNFACE));
+    const bool highContrast = HighContrast();
+    const auto markColor = highContrast ? GetSysColor(COLOR_WINDOWTEXT) : RGB(104, 113, 125);
+    for (const auto& [bytes, glyph] : {std::pair{"\r\n", u8"↵"}, {"\r", u8"←"}, {"\n", u8"↓"}}) {
+        SendMessageW(editor, SCI_SETREPRESENTATION, reinterpret_cast<WPARAM>(bytes),
+                     reinterpret_cast<LPARAM>(glyph));
+        SendMessageW(editor, SCI_SETREPRESENTATIONAPPEARANCE, reinterpret_cast<WPARAM>(bytes),
+                     SC_REPRESENTATION_PLAIN | SC_REPRESENTATION_COLOUR);
+        SendMessageW(editor, SCI_SETREPRESENTATIONCOLOUR, reinterpret_cast<WPARAM>(bytes),
+                     markColor | 0xFF000000);
+    }
+    SendMessageW(editor, SCI_BRACEHIGHLIGHT, static_cast<WPARAM>(-1), -1);
+    Paint(editor, highContrast ? GetSysColor(COLOR_HIGHLIGHTTEXT) : RGB(138, 26, 38), {STYLE_BRACEBAD}, true);
+    Paint(editor, highContrast ? GetSysColor(COLOR_HIGHLIGHTTEXT) : RGB(36, 39, 58), {STYLE_BRACELIGHT}, true);
+    SendMessageW(editor, SCI_STYLESETBACK, STYLE_BRACEBAD,
+                 highContrast ? GetSysColor(COLOR_HIGHLIGHT) : RGB(255, 224, 227));
+    ConfigureTokens(editor, language, module);
     if (highContrast) {
         for (int style = 0; style <= STYLE_MAX; ++style)
             if (style < STYLE_DEFAULT || style > STYLE_LASTPREDEFINED)

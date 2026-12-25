@@ -5,13 +5,76 @@
 
 #include <commctrl.h>
 #include <richedit.h>
+#include <ole2.h>
+#include <richole.h>
+#include <cguid.h>
+#include <wrl/client.h>
 #include <windowsx.h>
 #include <algorithm>
 #include <cstring>
 
 namespace {
+// Rich Edit asks the host for storage when importing static pictures. Keep
+// it in memory and reject any external data transfer into the preview.
+class PictureStorage final : public IRichEditOleCallback {
+    ULONG refs_ = 1;
+public:
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id, void** result) override {
+        if (!result)
+            return E_POINTER;
+        *result = nullptr;
+        if (id != IID_IUnknown && id != IID_IRichEditOleCallback)
+            return E_NOINTERFACE;
+        *result = static_cast<IRichEditOleCallback*>(this);
+        AddRef();
+        return S_OK;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++refs_; }
+    ULONG STDMETHODCALLTYPE Release() override {
+        const auto refs = --refs_;
+        if (!refs)
+            delete this;
+        return refs;
+    }
+    HRESULT STDMETHODCALLTYPE GetNewStorage(IStorage** storage) override {
+        Microsoft::WRL::ComPtr<ILockBytes> bytes;
+        const auto hr = CreateILockBytesOnHGlobal(nullptr, TRUE, &bytes);
+        if (FAILED(hr))
+            return hr;
+        return StgCreateDocfileOnILockBytes(bytes.Get(), STGM_CREATE | STGM_READWRITE | STGM_SHARE_EXCLUSIVE,
+                                           0, storage);
+    }
+    HRESULT STDMETHODCALLTYPE GetInPlaceContext(IOleInPlaceFrame**, IOleInPlaceUIWindow**,
+                                                OLEINPLACEFRAMEINFO*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE ShowContainerUI(BOOL) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE QueryInsertObject(CLSID* id, IStorage*, LONG) override {
+        return id && *id == CLSID_StaticDib ? S_OK : S_FALSE;
+    }
+    HRESULT STDMETHODCALLTYPE DeleteObject(IOleObject*) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE QueryAcceptData(IDataObject*, CLIPFORMAT*, DWORD, BOOL, HGLOBAL) override { return E_FAIL; }
+    HRESULT STDMETHODCALLTYPE ContextSensitiveHelp(BOOL) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetClipboardData(CHARRANGE*, DWORD, IDataObject**) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetDragDropEffect(BOOL, DWORD, DWORD*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetContextMenu(WORD, IOleObject*, CHARRANGE*, HMENU*) override { return E_NOTIMPL; }
+};
+
 LRESULT CALLBACK DividerProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l, UINT_PTR, DWORD_PTR) {
     switch (msg) {
+    case WM_ERASEBKGND: return 1;
+    case WM_PAINT:
+    case WM_PRINTCLIENT: {
+        PAINTSTRUCT paint{};
+        const auto dc = msg == WM_PAINT ? BeginPaint(hwnd, &paint) : reinterpret_cast<HDC>(w);
+        RECT area{};
+        GetClientRect(hwnd, &area);
+        FillRect(dc, &area, GetSysColorBrush(COLOR_WINDOW));
+        area.left = area.right / 2;
+        area.right = area.left + 1;
+        FillRect(dc, &area, GetSysColorBrush(COLOR_3DSHADOW));
+        if (msg == WM_PAINT)
+            EndPaint(hwnd, &paint);
+        return 0;
+    }
     case WM_SETCURSOR: SetCursor(LoadCursorW(nullptr, IDC_SIZEWE)); return TRUE;
     case WM_LBUTTONDOWN: SetCapture(hwnd); return 0;
     case WM_LBUTTONUP: if (GetCapture() == hwnd) ReleaseCapture(); return 0;
@@ -54,11 +117,12 @@ MarkdownPreview::MarkdownPreview(HWND owner) : owner_(owner) {
     if (!module_)
         return;
     const auto instance = GetModuleHandleW(nullptr);
-    divider_ = CreateWindowW(L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_NOTIFY | SS_ETCHEDVERT,
+    divider_ = CreateWindowW(L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_NOTIFY | WS_CLIPSIBLINGS,
                              0, 0, 0, 0, owner, nullptr, instance, nullptr);
     if (!divider_ || !SetWindowSubclass(divider_, DividerProc, 1, 0))
         return;
-    pane_ = CreateWindowW(MSFTEDIT_CLASS, L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL |
+    ole_ = SUCCEEDED(OleInitialize(nullptr));
+    pane_ = CreateWindowW(MSFTEDIT_CLASS, L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | WS_CLIPSIBLINGS |
                            ES_MULTILINE | ES_READONLY | ES_NOHIDESEL | ES_AUTOVSCROLL,
                            0, 0, 0, 0, owner, nullptr, instance, nullptr);
     if (!pane_)
@@ -68,6 +132,12 @@ MarkdownPreview::MarkdownPreview(HWND owner) : owner_(owner) {
         pane_ = nullptr;
         return;
     }
+    if (ole_) {
+        auto callback = new PictureStorage;
+        pictures_ = Rich(EM_SETOLECALLBACK, 0, reinterpret_cast<LPARAM>(callback)) != 0;
+        callback->Release();
+    }
+    Rich(EM_SETEDITSTYLE, SES_HIDEGRIDLINES, SES_HIDEGRIDLINES);
     Rich(EM_SETUNDOLIMIT, 0);
     Rich(EM_EXLIMITTEXT, 0, 4 * 1024 * 1024);
     Rich(EM_AUTOURLDETECT, 0);
@@ -84,6 +154,8 @@ MarkdownPreview::~MarkdownPreview() {
         DestroyWindow(divider_);
     if (module_)
         FreeLibrary(module_);
+    if (ole_)
+        OleUninitialize();
 }
 
 LRESULT MarkdownPreview::Rich(UINT message, WPARAM w, LPARAM l) const {
@@ -97,7 +169,15 @@ int MarkdownPreview::Place(int width, int top, int height, int split) {
     const auto left = MulDiv(available, split, 1000);
     MoveWindow(divider_, left, top, bar, height, TRUE);
     MoveWindow(pane_, left + bar, top, available - left, height, TRUE);
-    const auto margin = MulDiv(14, dpi, 96);
+    RECT pane{};
+    GetClientRect(pane_, &pane);
+    const int widthPx = pane.right;
+    const int margin = std::max(widthPx / 22, (widthPx - MulDiv(760, dpi, 96)) / 2);
+    const auto widthTwips = MulDiv(std::max(1, widthPx - 2 * margin - 6), 1440, dpi);
+    if (widthTwips_ != widthTwips && (page_.widthDependent || parsing_.valid()))
+        Changed();
+    widthTwips_ = widthTwips;
+    InvalidateRect(divider_, nullptr, FALSE);
     Rich(EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(margin, margin));
     return left;
 }
@@ -108,7 +188,8 @@ void MarkdownPreview::Changed(UINT delay) {
     SetTimer(owner_, markdownTimer, delay, nullptr);
 }
 
-void MarkdownPreview::Start(HWND source, MarkdownLocation top, const EditorSettings& settings) {
+void MarkdownPreview::Start(HWND source, MarkdownLocation top, const EditorSettings& settings,
+                           const std::filesystem::path& directory) {
     const auto doc = [source](UINT message, WPARAM w = 0, LPARAM l = 0) {
         return static_cast<std::size_t>(SendMessageW(source, message, w, l));
     };
@@ -133,26 +214,39 @@ void MarkdownPreview::Start(HWND source, MarkdownLocation top, const EditorSetti
     // Use separate margins: the two sides may have very different line lengths.
     refreshBefore_ = begin_ ? begin_ + (top.byte - begin_) / 3 : 0;
     refreshAfter_ = end_ == length_ ? length_ : end_ - (end_ - top.byte) / 3;
-    std::string text(end_ - begin_ + 1, '\0');
-    Sci_TextRangeFull range{{static_cast<Sci_Position>(begin_), static_cast<Sci_Position>(end_)}, text.data()};
-    if (doc(SCI_GETTEXTRANGEFULL, 0, reinterpret_cast<LPARAM>(&range)) != text.size() - 1)
+    std::string text;
+    if (!fences_.PrefixAt(source, begin_, text)) {
+        SetTimer(owner_, markdownTimer, 10, nullptr);
+        return;
+    }
+    const auto prefix = text.size();
+    text.resize(prefix + end_ - begin_ + 1);
+    Sci_TextRangeFull range{{static_cast<Sci_Position>(begin_), static_cast<Sci_Position>(end_)}, text.data() + prefix};
+    if (doc(SCI_GETTEXTRANGEFULL, 0, reinterpret_cast<LPARAM>(&range)) != end_ - begin_)
         throw std::runtime_error("Markdown source unavailable");
     text.pop_back();
     HIGHCONTRASTW contrast{sizeof(contrast)};
     const bool high = SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(contrast), &contrast, 0) &&
                       (contrast.dwFlags & HCF_HIGHCONTRASTON);
-    MarkdownStyle style{settings.chineseFontFace.empty() ? L"Segoe UI" : settings.chineseFontFace, settings.fontFace,
-                        MulDiv(settings.fontSize * 2, settings.zoomPercent, 100), high};
+    MarkdownStyle style{L"Times New Roman", settings.fontFace,
+        MulDiv(settings.fontSize * 27, settings.zoomPercent, 1100), high,
+        widthTwips_, static_cast<int>(GetDpiForWindow(owner_)), directory, begin_ == 0, pictures_};
     stop_ = std::stop_source{};
     parsing_ = std::async(std::launch::async,
-        [text = std::move(text), style = std::move(style), token = stop_.get_token()] {
-            return RenderMarkdown(text, style, token);
+        [text = std::move(text), prefix, style = std::move(style), token = stop_.get_token()] {
+            auto page = RenderMarkdown(text, style, token);
+            if (prefix) {
+                for (auto& anchor : page.anchors)
+                    anchor.byte -= static_cast<std::uint32_t>(std::min<std::size_t>(anchor.byte, prefix));
+            }
+            return page;
         });
     pending_ = false;
     SetTimer(owner_, markdownTimer, 16, nullptr);
 }
 
-void MarkdownPreview::Tick(HWND source, MarkdownLocation top, const EditorSettings& settings) {
+void MarkdownPreview::Tick(HWND source, MarkdownLocation top, const EditorSettings& settings,
+                           const std::filesystem::path& directory) {
     using namespace std::chrono_literals;
     try {
         if (parsing_.valid()) {
@@ -167,7 +261,7 @@ void MarkdownPreview::Tick(HWND source, MarkdownLocation top, const EditorSettin
             pending_ = true;
         }
         if (pending_)
-            Start(source, top, settings);
+            Start(source, top, settings, directory);
     } catch (...) {
         KillTimer(owner_, markdownTimer);
         pending_ = false;
@@ -186,6 +280,7 @@ void MarkdownPreview::Display(MarkdownPage page, MarkdownLocation top) {
         Rich(WM_SETTEXT, 0, reinterpret_cast<LPARAM>(Tr(L"Markdown preview unavailable.")));
         page.anchors.clear();
     }
+    page_.widthDependent = page.widthDependent;
     page_.anchors = std::move(page.anchors);
     Rich(EM_SETMODIFY, FALSE);
     applying_ = false;

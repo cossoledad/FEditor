@@ -1555,7 +1555,7 @@ void Editor::Changed(const SCNotification& change) {
     ++*revision_;
     if (preview_) {
         previewScrollRow_.reset();
-        preview_->Changed();
+        preview_->Edited(change.position);
     }
     if (!appending_) {
         filter_.Close();
@@ -1860,7 +1860,7 @@ bool Editor::AttachDocument(LoadResult result, RecoveryDraft* draft) {
         preview_.reset();
         previewEnabled_ = false;
     } else if (preview_) {
-        preview_->Changed(1);
+        preview_->Edited(0, 1);
     }
     logCursor_ = {result.source, std::move(result.rawTail)};
     external_ = DiskChange::unchanged;
@@ -2299,6 +2299,8 @@ bool Editor::FinishSave(bool wait) {
             external_ = DiskChange::unchanged;
             recovered_ = false;
             recoveredSource_.clear();
+            if (preview_)
+                preview_->Changed(1);
             extensionLanguage_ = DetectLanguage(FilePath());
             RefreshLanguage();
             Doc(SCI_SETSAVEPOINT);
@@ -4856,7 +4858,8 @@ LRESULT Editor::Dispatch(UINT message, WPARAM wParam, LPARAM lParam) {
     }
     case WM_TIMER:
         if (wParam == markdownTimer && preview_ && !loading_.valid())
-            preview_->Tick(storage_ ? storage_ : editor_, MarkdownTop(), settings_);
+            preview_->Tick(storage_ ? storage_ : editor_, MarkdownTop(), settings_,
+                           (recovered_ ? recoveredSource_ : FilePath()).parent_path());
         else if (wParam == fileTimer)
             PollFile();
         else if (wParam == logStyleTimer)
