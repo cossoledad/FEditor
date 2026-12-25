@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(FEditor VERSION 1.2.2 LANGUAGES C CXX RC)
+project(FEditor VERSION 1.2.3 LANGUAGES C CXX RC)
 
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "Windows" OR NOT MSVC OR
    NOT CMAKE_CXX_COMPILER_ARCHITECTURE_ID STREQUAL "x64")
@@ -95,6 +95,12 @@ include(cmake/BundleClangFormat.cmake)
 
 include(CTest)
 if(BUILD_TESTING)
+    add_executable(live_detection_test tests/live_detection_test.cpp src/editor.manifest)
+    target_include_directories(live_detection_test PRIVATE src)
+    target_link_libraries(live_detection_test PRIVATE editor_core)
+    target_compile_options(live_detection_test PRIVATE /W4)
+    add_test(NAME live_language_detection COMMAND live_detection_test)
+    set_tests_properties(live_language_detection PROPERTIES TIMEOUT 20)
     add_executable(markdown_test tests/markdown_test.cpp src/editor.manifest)
     target_include_directories(markdown_test PRIVATE src)
     target_link_libraries(markdown_test PRIVATE editor_core)

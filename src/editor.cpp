@@ -56,6 +56,7 @@ constexpr wchar_t windowClass[] = L"FEditor.EditorTab";
 constexpr wchar_t findWindowClass[] = L"FEditor.FindWindow";
 constexpr UINT saveProgress = WM_APP + 71;
 constexpr UINT findWindowLayout = WM_APP + 70;
+constexpr UINT refreshEditedLanguage = WM_APP + 73;
 
 LRESULT CALLBACK FindWindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
     if (message == WM_NCCREATE)
@@ -79,7 +80,7 @@ LRESULT CALLBACK FindWindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM l
 }
 
 constexpr UINT_PTR loadTimer = 1, highlightTimer = 2, countTimer = 3, findTimer = 4;
-constexpr UINT_PTR formatTimer = 5, languageTimer = 6;
+constexpr UINT_PTR formatTimer = 5;
 constexpr UINT_PTR replaceTimer = 7, binarySearchTimer = 8;
 constexpr UINT_PTR viewportTimer = 9, binaryIndexTimer = 10, bookmarkTimer = 11;
 constexpr UINT_PTR fileTimer = 12, logStyleTimer = 13;
@@ -88,8 +89,8 @@ constexpr int viewportEolStyle = 254;
 constexpr int viewportChineseStyle = 255;
 constexpr int eolHistoryToken = 0x100;
 constexpr int bulkHistoryToken = 0x200;
-constexpr std::size_t automaticHighlightLimit = 16 * 1024 * 1024;
-constexpr std::size_t longLineHighlightLimit = 256 * 1024;
+constexpr Position automaticHighlightLimit = 16 * 1024 * 1024;
+constexpr Position longLineHighlightLimit = 256 * 1024;
 constexpr std::size_t sectionedLineThreshold = 1024 * 1024;
 constexpr std::size_t sectionedDocumentThreshold = 8 * 1024 * 1024;
 constexpr std::size_t sectionedLineCount = 100'000;
@@ -322,6 +323,7 @@ private:
     bool highlighted_ = false;
     bool syntaxEnabled_ = false;
     bool automaticSyntax_ = true;
+    bool languageQueued_ = false;
     std::optional<bool> syntaxOverride_;
     std::optional<Language> languageOverride_;
     Language extensionLanguage_ = Language::plain;
@@ -432,6 +434,7 @@ private:
     std::unique_ptr<MarkdownPreview> preview_;
     int previewSplit_ = 500;
     bool previewEnabled_ = false;
+    bool previewManual_ = false;
     std::optional<std::uint64_t> previewScrollRow_;
     void ShowPreview(bool show);
     MarkdownLocation MarkdownTop() const;
@@ -926,11 +929,12 @@ void Editor::Layout() {
     const int bottom = area.bottom - (footer.bottom - footer.top);
     const int verticalWidth = viewport_ || binarySize_ ? GetSystemMetricsForDpi(SM_CXVSCROLL, dpi) : 0;
     const int horizontalHeight = viewport_ && !settings_.wrap ? GetSystemMetricsForDpi(SM_CYHSCROLL, dpi) : 0;
-    const int sourceWidth = preview_ ? preview_->Place(area.right, top, std::max(0, bottom - top), previewSplit_) :
-        static_cast<int>(area.right);
+    const int sourceWidth = preview_ ? preview_->Place(editor_, area.right, top, std::max(0, bottom - top),
+        previewSplit_, verticalWidth, horizontalHeight) : static_cast<int>(area.right);
     const int editorWidth = std::max(0, sourceWidth - verticalWidth);
     const int height = std::max(0, bottom - top - horizontalHeight);
-    MoveWindow(editor_, 0, top, editorWidth, height, TRUE);
+    if (!preview_)
+        MoveWindow(editor_, 0, top, editorWidth, height, TRUE);
     filter_.PlaceFilter(sourceWidth, bottom);
     ShowWindow(verticalBar_, viewport_ || binarySize_ ? SW_SHOWNA : SW_HIDE);
     ShowWindow(horizontalBar_, horizontalHeight ? SW_SHOWNA : SW_HIDE);
@@ -1068,8 +1072,9 @@ void Editor::UpdateTitle() {
                         loading_.valid() ? document_.PendingPath() : document_.FailedPath();
     const auto base = !label.empty() ? label.filename().wstring() :
         recoveredSource_.empty() ? UntitledName() : Tr(L"Recovered — ") + recoveredSource_.filename().wstring();
-    const auto caption = base +
-                         (Dirty() ? L" *" : L"");
+    // An empty untitled buffer has no backing file, but needs no save prompt.
+    const bool untitled = label.empty() && recoveredSource_.empty();
+    const auto caption = base + (untitled || Dirty() ? L" *" : L"");
     SetWindowTextW(window, caption.c_str());
     SendMessageW(Owner(), editorTabChanged, reinterpret_cast<WPARAM>(window), 0);
 }
@@ -1553,6 +1558,17 @@ SessionTab Editor::Session() const {
 
 void Editor::Changed(const SCNotification& change) {
     ++*revision_;
+    // Coalesce the delete/insert pair of a paste, and never switch lexers
+    // inside SCN_MODIFIED. The viewport and the normal editor share this path.
+    if (!languageQueued_ && !binarySize_ && !loading_.valid()) {
+        const auto length = Doc(SCI_GETLENGTH);
+        const auto previous = length + ((change.modificationType & SC_MOD_INSERTTEXT) ? -change.length : change.length);
+        const bool crossedLimit = (length < automaticHighlightLimit) != (previous < automaticHighlightLimit) ||
+            (!automaticSyntax_ && (length < longLineHighlightLimit) != (previous < longLineHighlightLimit));
+        if (crossedLimit || (!languageOverride_ && extensionLanguage_ == Language::plain &&
+                             change.position < languageSampleSize))
+            languageQueued_ = PostMessageW(window, refreshEditedLanguage, 0, 0) != FALSE;
+    }
     if (preview_) {
         previewScrollRow_.reset();
         preview_->Edited(change.position);
@@ -1859,6 +1875,7 @@ bool Editor::AttachDocument(LoadResult result, RecoveryDraft* draft) {
     if (binarySize_ || document_.TextEncoding() == Encoding::mixedUtf8) {
         preview_.reset();
         previewEnabled_ = false;
+        previewManual_ = false;
     } else if (preview_) {
         preview_->Edited(0, 1);
     }
@@ -1939,6 +1956,8 @@ void Editor::ConfigureSyntax() {
     // idle styling after a long scroll would starve the UI's refresh timers.
     Sci(SCI_SETIDLESTYLING, syntaxEnabled_ && !viewport_ ? SC_IDLESTYLING_TOVISIBLE : SC_IDLESTYLING_NONE);
     ApplySyntax(editor_, syntaxEnabled_ ? language_ : Language::plain);
+    if (syntaxEnabled_ && !viewport_ && Sci(SCI_GETLENGTH) <= languageSampleSize)
+        Sci(SCI_COLOURISE, 0, -1);
     if (syntaxBuffer_)
         DestroyWindow(std::exchange(syntaxBuffer_, nullptr));
     if (!viewport_ || !syntaxEnabled_)
@@ -1995,32 +2014,45 @@ void Editor::StyleViewport(std::vector<char>& styles) {
 }
 
 void Editor::RefreshLanguage(bool force) {
-    KillTimer(window, languageTimer);
+    languageQueued_ = false;
     if (loading_.valid())
         return;
     auto detected = binarySize_ ? Language::plain : languageOverride_.value_or(extensionLanguage_);
+    bool log = logOverride_.value_or(!languageOverride_ && LogExtension(FilePath()));
     const auto length = Doc(SCI_GETLENGTH);
     if (!languageOverride_ && detected == Language::plain && length > 0 && !binarySize_) {
-        char sample[languageSampleSize + 1]{};
+        char sample[languageSampleSize + 1];
         const auto end = std::min<Position>(length, languageSampleSize);
         Sci_TextRangeFull range{{0, end}, sample};
-        if (Doc(SCI_GETTEXTRANGEFULL, 0, reinterpret_cast<LPARAM>(&range)) == end)
-            detected = GuessLanguage({sample, static_cast<std::size_t>(end)});
-    }
-    bool log = logOverride_.value_or(!languageOverride_ && LogExtension(FilePath()));
-    if (!logOverride_ && !languageOverride_ && !log && detected == Language::plain && length && !binarySize_) {
-        const auto size = std::min<Position>(length, 4096);
-        if (auto sample = reinterpret_cast<const char*>(Doc(SCI_GETRANGEPOINTER, 0, size)))
-            log = LooksLikeLog({sample, static_cast<std::size_t>(size)});
+        if (Doc(SCI_GETTEXTRANGEFULL, 0, reinterpret_cast<LPARAM>(&range)) == end) {
+            const std::string_view head(sample, static_cast<std::size_t>(end));
+            detected = GuessLanguage(head);
+            if (!logOverride_ && !log && detected == Language::plain)
+                log = LooksLikeLog(head);
+        }
     }
     log = log && !binarySize_;
-    const bool enabled = !log && document_.TextEncoding() != Encoding::mixedUtf8 && detected != Language::plain && syntaxOverride_.value_or(
-        viewport_ || (automaticSyntax_ && length < automaticHighlightLimit));
+    const bool automatic = viewport_ || length < longLineHighlightLimit ||
+                           (automaticSyntax_ && length < automaticHighlightLimit);
+    const bool enabled = !log && document_.TextEncoding() != Encoding::mixedUtf8 &&
+                         detected != Language::plain && syntaxOverride_.value_or(automatic);
     if (!force && detected == language_ && enabled == syntaxEnabled_ && log == logColors_)
         return;
     logColors_ = log;
     language_ = detected;
     syntaxEnabled_ = enabled;
+    // Auto-preview inferred Markdown, but keep explicit per-tab choices.
+    // Opening a named .md file retains the existing opt-in split view.
+    if (!previewManual_ && !binarySize_ && document_.TextEncoding() != Encoding::mixedUtf8) {
+        const bool want = !log && language_ == Language::markdown &&
+                          (previewEnabled_ || extensionLanguage_ == Language::plain || languageOverride_);
+        if (want != previewEnabled_) {
+            if (IsWindowVisible(window))
+                ShowPreview(want);
+            else
+                previewEnabled_ = want;
+        }
+    }
     Doc(SCI_SETUSETABS, language_ != Language::json);
     Doc(SCI_SETINDENT, jsonIndentWidth);
     Doc(SCI_SETTABWIDTH, jsonIndentWidth);
@@ -4607,8 +4639,10 @@ void Editor::CommandReceived(WORD command) {
     case documentStart: JumpDocument(false); break;
     case documentEnd: JumpDocument(true); break;
     case toggleMarkdown:
-        if (!loading_.valid() && !binarySize_ && document_.TextEncoding() != Encoding::mixedUtf8)
+        if (!loading_.valid() && !binarySize_ && document_.TextEncoding() != Encoding::mixedUtf8) {
             ShowPreview(!previewEnabled_);
+            previewManual_ = true;
+        }
         break;
     case toggleSyntax:
         if (!loading_.valid() && !binarySize_ && language_ != Language::plain) {
@@ -4713,13 +4747,19 @@ LRESULT Editor::Dispatch(UINT message, WPARAM wParam, LPARAM lParam) {
             LayoutFind(area, GetDpiForWindow(findHost_));
         }
         return 0;
+    case refreshEditedLanguage:
+        if (languageQueued_)
+            RefreshLanguage();
+        return 0;
     case markdownResize:
         if (preview_) {
             RECT area{};
             GetClientRect(window, &area);
-            previewSplit_ = wParam ? 500 : std::clamp(MulDiv(static_cast<int>(lParam), 1000,
-                std::max(1L, area.right)), 150, 850);
-            Layout();
+            const int split = wParam ? 500 : preview_->SplitAt(static_cast<int>(lParam), area.right);
+            if (previewSplit_ != split) {
+                previewSplit_ = split;
+                Layout();
+            }
         }
         return 0;
     case markdownScroll:
@@ -4844,8 +4884,6 @@ LRESULT Editor::Dispatch(UINT message, WPARAM wParam, LPARAM lParam) {
                 searchStatus_.clear();
                 UpdateMargin();
                 QueueHighlight();
-                if (!storage_ && !binarySize_)
-                    SetTimer(window, languageTimer, 150, nullptr);
             }
             break;
         case SCN_SAVEPOINTLEFT:
@@ -4874,8 +4912,6 @@ LRESULT Editor::Dispatch(UINT message, WPARAM wParam, LPARAM lParam) {
             KillTimer(window, highlightTimer);
             highlightQueued_ = false;
             Highlight();
-        } else if (wParam == languageTimer) {
-            RefreshLanguage();
         } else if (wParam == countTimer && counting_) {
             CountStep();
         } else if (wParam == findTimer && finding_) {

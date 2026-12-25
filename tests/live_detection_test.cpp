@@ -1,0 +1,118 @@
+#include "editor_tab.h"
+#include "Scintilla.h"
+#include "SciLexer.h"
+#include <richedit.h>
+#include <commctrl.h>
+#include <fstream>
+#include <iostream>
+
+namespace {
+#define CHECK(test) do { if (!(test)) { std::cerr << "Line " << __LINE__ << ": " #test "\n"; return 1; } } while (0)
+
+bool Wait(auto ready) {
+    const auto start = GetTickCount64();
+    while (!ready()) {
+        MSG message{};
+        while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
+            if (GetTickCount64() - start > 8000)
+                return false;
+            DispatchMessageW(&message);
+        }
+        if (GetTickCount64() - start > 8000)
+            return false;
+        MsgWaitForMultipleObjectsEx(0, nullptr, 2, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+    }
+    return true;
+}
+
+}
+
+int main() {
+    const auto instance = GetModuleHandleW(nullptr);
+    const INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_BAR_CLASSES | ICC_STANDARD_CLASSES};
+    CHECK(InitCommonControlsEx(&controls) && Scintilla_RegisterClasses(instance) && RegisterEditorTab(instance));
+    const auto parent = CreateWindowW(L"STATIC", L"", WS_POPUP, -30000, -30000, 900, 700, nullptr, nullptr, instance, nullptr);
+    EditorSettings settings;
+    settings.floatingSearch = false;
+    const auto tab = CreateEditorTab(parent, instance, settings, 3);
+    CHECK(tab);
+    MoveWindow(tab, 0, 0, 900, 700, FALSE);
+    ShowWindow(tab, SW_SHOWNOACTIVATE);
+    ShowWindow(parent, SW_SHOWNOACTIVATE);
+    const auto page = FindWindowExW(tab, nullptr, L"Scintilla", nullptr);
+    CHECK(page);
+    const auto command = [&](Command id) { SendMessageW(tab, WM_COMMAND, id, 0); };
+    const auto sci = [&](UINT message, WPARAM w = 0, LPARAM l = 0) { return SendMessageW(page, message, w, l); };
+    const auto pane = [&] { return FindWindowExW(tab, nullptr, MSFTEDIT_CLASS, nullptr); };
+    const auto title = [&] {
+        wchar_t name[128]{};
+        GetWindowTextW(tab, name, static_cast<int>(std::size(name)));
+        return std::wstring(name);
+    };
+    const auto paste = [&](const char* value) {
+        // Replace the selection through Scintilla without changing the user's clipboard.
+        sci(SCI_SELECTALL);
+        sci(SCI_REPLACESEL, 0, reinterpret_cast<LPARAM>(value));
+        // Only drain posted work. Detection must not need an idle timer.
+        MSG msg{};
+        while (PeekMessageW(&msg, tab, WM_APP, 0xbfff, PM_REMOVE))
+            DispatchMessageW(&msg);
+    };
+    CHECK(title().ends_with(L"3 *") && EditorTabIsEmpty(tab));
+    CHECK(!EditorTabHasUnsavedChanges(tab) && ConfirmEditorTabClose(tab));
+    const std::string xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n"
+        "<book id=\"101\">\r\n  <title>Harry Potter and the Sorcerer's Stone</title>\r\n"
+        "  <author>J.K. Rowling</author>\r\n  <year>1997</year>\r\n</book>";
+    paste(xml.c_str());
+    CHECK(sci(SCI_GETLEXER) == SCLEX_XML && !pane());
+    CHECK(sci(SCI_GETSTYLEAT, xml.find("book")) == SCE_H_TAG);
+    CHECK(sci(SCI_GETSTYLEAT, xml.find("id=")) == SCE_H_ATTRIBUTE);
+    CHECK(sci(SCI_GETSTYLEAT, xml.find("101")) == SCE_H_DOUBLESTRING);
+    CHECK(title().ends_with(L"3 *") && EditorTabHasUnsavedChanges(tab));
+    paste(R"({"id":101})");
+    CHECK(sci(SCI_GETLEXER) == SCLEX_JSON && sci(SCI_GETSTYLEAT, 6) == SCE_JSON_NUMBER);
+    sci(SCI_UNDO);
+    CHECK(Wait([&] { return sci(SCI_GETLEXER) == SCLEX_XML; }));
+    sci(SCI_REDO);
+    CHECK(Wait([&] { return sci(SCI_GETLEXER) == SCLEX_JSON; }));
+    paste("# 笔记\n\n~~~cpp\nint x;\n~~~");
+    CHECK(sci(SCI_GETLEXER) == SCLEX_MARKDOWN && pane());
+    CHECK(Wait([&] { return GetWindowTextLengthW(pane()) > 0; }));
+    paste("def greet(name):\n    return name");
+    CHECK(sci(SCI_GETLEXER) == SCLEX_PYTHON && !pane());
+    paste("Just a note.");
+    CHECK(sci(SCI_GETLEXER) == SCLEX_CONTAINER && sci(SCI_GETSTYLEAT, 0) == 0);
+    SetEditorTabLanguage(tab, Language::plain);
+    paste(xml.c_str());
+    CHECK(sci(SCI_GETLEXER) == SCLEX_CONTAINER);
+    SetEditorTabLanguage(tab, std::nullopt);
+    CHECK(sci(SCI_GETLEXER) == SCLEX_XML);
+    paste("# Heading\n\nText");
+    CHECK(pane());
+    command(toggleMarkdown);
+    paste("# Another heading\n\n- First\n- Second");
+    CHECK(!pane() && sci(SCI_GETLEXER) == SCLEX_MARKDOWN);
+    paste("");
+    for (const char ch : std::string("<root/>"))
+        sci(WM_CHAR, ch);
+    CHECK(Wait([&] { return sci(SCI_GETLEXER) == SCLEX_XML && sci(SCI_GETSTYLEAT, 1) == SCE_H_TAG; }));
+    // Opening a real plain-text path must retain its filename, even when
+    // automatic content detection switches the active lexer.
+    sci(SCI_SETSAVEPOINT);
+    const auto file = std::filesystem::temp_directory_path() /
+        ("feditor-detection-" + std::to_string(GetCurrentProcessId()) + ".txt");
+    std::ofstream(file, std::ios::binary) << xml;
+    OpenInEditorTab(tab, DocumentPath::Inspect(file));
+    const bool opened = Wait([&] { return title() == file.filename().wstring() && sci(SCI_GETLENGTH) == static_cast<LRESULT>(xml.size()); });
+    std::error_code ignored;
+    std::filesystem::remove(file, ignored);
+    CHECK(opened && !EditorTabHasUnsavedChanges(tab));
+    CHECK(sci(SCI_GETLEXER) == SCLEX_XML && sci(SCI_GETSTYLEAT, xml.find("book")) == SCE_H_TAG);
+    paste(R"({"new":true})");
+    CHECK(sci(SCI_GETLEXER) == SCLEX_JSON && title().ends_with(L".txt *"));
+    sci(SCI_UNDO);
+    CHECK(Wait([&] { return sci(SCI_GETLEXER) == SCLEX_XML && title() == file.filename().wstring(); }));
+    DestroyWindow(parent);
+    Scintilla_ReleaseResources();
+    return 0;
+}

@@ -76,11 +76,18 @@ LRESULT CALLBACK DividerProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l, UINT_PTR, 
         return 0;
     }
     case WM_SETCURSOR: SetCursor(LoadCursorW(nullptr, IDC_SIZEWE)); return TRUE;
-    case WM_LBUTTONDOWN: SetCapture(hwnd); return 0;
+    case WM_LBUTTONDOWN:
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, GET_X_LPARAM(l));
+        SetCapture(hwnd);
+        return 0;
     case WM_LBUTTONUP: if (GetCapture() == hwnd) ReleaseCapture(); return 0;
+    case WM_CAPTURECHANGED:
+        // Flush the last frame even if capture ended outside the splitter.
+        RedrawWindow(GetParent(hwnd), nullptr, nullptr, RDW_ALLCHILDREN | RDW_UPDATENOW);
+        return 0;
     case WM_MOUSEMOVE:
         if (GetCapture() == hwnd) {
-            POINT point{GET_X_LPARAM(l), 0};
+            POINT point{GET_X_LPARAM(l) - static_cast<LONG>(GetWindowLongPtrW(hwnd, GWLP_USERDATA)), 0};
             MapWindowPoints(hwnd, GetParent(hwnd), &point, 1);
             SendMessageW(GetParent(hwnd), markdownResize, 0, point.x);
         }
@@ -162,13 +169,38 @@ LRESULT MarkdownPreview::Rich(UINT message, WPARAM w, LPARAM l) const {
     return SendMessageW(pane_, message, w, l);
 }
 
-int MarkdownPreview::Place(int width, int top, int height, int split) {
+int MarkdownPreview::SplitAt(int x, int width) const {
+    const auto available = std::max(1, width - MulDiv(5, GetDpiForWindow(owner_), 96));
+    return std::clamp(MulDiv(x, 1000, available), 150, 850);
+}
+
+int MarkdownPreview::Place(HWND editor, int width, int top, int height, int split, int verticalBar, int horizontalBar) {
     const auto dpi = GetDpiForWindow(owner_);
     const auto bar = MulDiv(5, dpi, 96);
     const auto available = std::max(0, width - bar);
     const auto left = MulDiv(available, split, 1000);
-    MoveWindow(divider_, left, top, bar, height, TRUE);
-    MoveWindow(pane_, left + bar, top, available - left, height, TRUE);
+    const int sourceWidth = std::max(0, left - verticalBar);
+    const int sourceHeight = std::max(0, height - horizontalBar);
+
+    // Move the three siblings in one transaction. Copying old client bits
+    // while the divider crosses a pane can leave a strip of stale glyphs.
+    RECT oldBar{};
+    GetWindowRect(divider_, &oldBar);
+    MapWindowPoints(nullptr, owner_, reinterpret_cast<POINT*>(&oldBar), 2);
+    const UINT flags = SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOCOPYBITS;
+    HDWP batch = BeginDeferWindowPos(3);
+    const auto place = [&](HWND child, int x, int cx, int cy) {
+        if (batch)
+            batch = DeferWindowPos(batch, child, nullptr, x, top, cx, cy, flags);
+    };
+    place(editor, 0, sourceWidth, sourceHeight);
+    place(divider_, left, bar, height);
+    place(pane_, left + bar, available - left, height);
+    if (!batch || !EndDeferWindowPos(batch)) {
+        SetWindowPos(editor, nullptr, 0, top, sourceWidth, sourceHeight, flags);
+        SetWindowPos(divider_, nullptr, left, top, bar, height, flags);
+        SetWindowPos(pane_, nullptr, left + bar, top, available - left, height, flags);
+    }
     RECT pane{};
     GetClientRect(pane_, &pane);
     const int widthPx = pane.right;
@@ -177,8 +209,18 @@ int MarkdownPreview::Place(int width, int top, int height, int split) {
     if (widthTwips_ != widthTwips && (page_.widthDependent || parsing_.valid()))
         Changed();
     widthTwips_ = widthTwips;
-    InvalidateRect(divider_, nullptr, FALSE);
     Rich(EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(margin, margin));
+    if (oldBar.left != left && !IsRectEmpty(&oldBar)) {
+        const RECT current{left, top, left + bar, top + height};
+        RECT swept{};
+        UnionRect(&swept, &oldBar, &current);
+        RedrawWindow(owner_, &swept, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_FRAME);
+        // Paint the handle immediately. Coalesce costly text repaints through
+        // WM_PAINT instead of blocking every mouse move on DirectWrite.
+        UpdateWindow(divider_);
+    } else {
+        InvalidateRect(divider_, nullptr, FALSE);
+    }
     return left;
 }
 

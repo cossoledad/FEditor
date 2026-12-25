@@ -1,10 +1,10 @@
 # Markdown 即时预览
 
-按 Ctrl+Shift+V 开关，F6 切换焦点。拖动分隔条调宽，双击恢复等宽。切换到其他标签或关闭预览时，释放控件和索引。
+编辑未命名、纯文本或未知扩展名的文档时，根据开头 8 KiB 识别 Markdown 并自动预览。打开 .md 文件时保留手动开关。按 Ctrl+Shift+V 开关，F6 切换焦点。拖动分隔条调宽，双击恢复等宽。切换到其他标签或关闭预览时，释放控件和索引。
 
 ## 样式
 
-v1.2.2 参考 [Folio Research](https://github.com/cossoledad/FolioResearch/blob/da74d74f6a6bc5b708e0bb01e708aeedceb6db51/folio-research.css)。采用居中首标题、灰蓝链接、衬线正文和三线表。Windows Rich Edit 使用系统 Times New Roman 和宋体，代码沿用编辑器等宽字体。未打包主题网页字体，行距和分页与 Typora 有差异。
+排版参考 [Folio Research](https://github.com/cossoledad/FolioResearch/blob/da74d74f6a6bc5b708e0bb01e708aeedceb6db51/folio-research.css)。采用居中首标题、灰蓝链接、衬线正文和三线表。Windows Rich Edit 使用系统 Times New Roman 和宋体，代码沿用编辑器等宽字体。未打包主题网页字体，行距和分页与 Typora 有差异。
 
 - **图片**支持本地 PNG、JPEG、BMP 和 GIF 首帧。相对路径按文档目录解析，也可用本机绝对路径。未保存的新文档需要先保存才能解析相对路径。远程图片、重解析点、损坏或超限的图片显示替代文字。
 - **表格**按内容分配列宽，支持列对齐与自动换行。超过 63 列时降为制表符分隔。

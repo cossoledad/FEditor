@@ -36,6 +36,26 @@ int main(int argc, char** argv) {
               GuessLanguage("#!/usr/bin/env bash\necho hi\n") == Language::bash &&
               GuessLanguage("<root><child/></root>") == Language::xml,
               "A supported script or markup language was not detected.");
+        Check(GuessLanguage(" \t\xef\xbb\xbf<?xml\nversion=\"1.0\"?>") == Language::xml &&
+              GuessLanguage("<!-- config -->\n<config/>") == Language::xml &&
+              GuessLanguage("<div class=\"a\">text</div>") == Language::html &&
+              GuessLanguage("<book id=\"101\">") == Language::xml,
+              "Pasted markup was not detected.");
+        Check(GuessLanguage("# Notes\n\n~~~cpp\nint f() { return 1; }\n~~~") == Language::markdown &&
+              GuessLanguage("a | b\n:---|---:\nx | y") == Language::markdown &&
+              GuessLanguage("[123](link)") == Language::markdown &&
+              GuessLanguage("- [x] done") == Language::markdown &&
+              GuessLanguage("## 中文标题") == Language::markdown &&
+              GuessLanguage("# comment\ndef hello():\n    return 1") == Language::python,
+              "Markdown was missed or confused with source code.");
+        Check(GuessLanguage("[2026-12-25 10:30:00] ERROR missing") == Language::plain &&
+              GuessLanguage("[123] INFO connected") == Language::plain &&
+              GuessLanguage("[1, 2, 3]") == Language::json && GuessLanguage("[-1.25]") == Language::json &&
+              GuessLanguage("SELECT id,\n name\nFROM users") == Language::sql &&
+              GuessLanguage("print('hello')") == Language::python &&
+              GuessLanguage("Get-ChildItem .") == Language::powerShell &&
+              GuessLanguage("public class Example { }") == Language::java,
+              "A log or pasted source sample was misclassified.");
         Check(GuessLanguage("A note with { braces and [brackets].\n") == Language::plain &&
               GuessLanguage(" \r\n") == Language::plain, "Plain text was misclassified.");
         Check(DetectLanguage(L"FILE.CPP") == Language::cpp && DetectLanguage(L"Untitled.txt") == Language::plain,

@@ -304,6 +304,10 @@ void ApplySyntax(HWND editor, Language language) {
     SendMessageW(editor, SCI_STYLESETBACK, STYLE_BRACEBAD,
                  highContrast ? GetSysColor(COLOR_HIGHLIGHT) : RGB(255, 224, 227));
     ConfigureTokens(editor, language, module);
+    // Clearing styles marks every byte styled as zero. A lexer without a
+    // keyword list (XML, JSON) won't reset that boundary by itself.
+    if (module)
+        SendMessageW(editor, SCI_STARTSTYLING, 0, 0);
     if (highContrast) {
         for (int style = 0; style <= STYLE_MAX; ++style)
             if (style < STYLE_DEFAULT || style > STYLE_LASTPREDEFINED)

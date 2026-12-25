@@ -47,10 +47,62 @@ bool StartsWithIgnoreCase(std::string_view text, std::string_view prefix) {
 bool ContainsIgnoreCase(std::string_view text, std::string_view expected) {
     return !std::ranges::search(text, expected, {}, AsciiLower, std::identity{}).empty();
 }
+
+bool StartsTag(std::string_view text, std::string_view name) {
+    return StartsWithIgnoreCase(text, name) && text.size() > name.size() &&
+           std::string_view(" />\t\r\n").find(text[name.size()]) != text.npos;
+}
+
+Language Markup(std::string_view text) {
+    while (text.starts_with("<!--")) {
+        const auto close = text.find("-->", 4);
+        if (close == text.npos)
+            return Language::xml;
+        text = TrimStart(text.substr(close + 3));
+    }
+    if (StartsWithIgnoreCase(text, "<!doctype html") || StartsTag(text, "<html"))
+        return Language::html;
+    if (StartsTag(text, "<?xml") || text.starts_with("<!DOCTYPE ") || text.starts_with("<![CDATA["))
+        return Language::xml;
+    if (text.size() < 3 || text.front() != '<')
+        return Language::plain;
+    const auto first = static_cast<unsigned char>(AsciiLower(text[1]));
+    if ((first < 'a' || first > 'z') && first != '_' && first != ':' && first < 128)
+        return Language::plain;
+    const auto end = text.find('>');
+    if (end == text.npos)
+        return Language::plain;
+    for (const auto tag : {"<div", "<body", "<head", "<section", "<article", "<p", "<span",
+                           "<script", "<style", "<form", "<h1", "<ul", "<img", "<a", "<table"})
+        if (StartsTag(text, tag))
+            return Language::html;
+    const auto nameEnd = text.find_first_of(" \t\r\n>");
+    const auto name = text.substr(1, nameEnd - 1);
+    const bool opening = nameEnd == end && name.find_first_of("/@") == name.npos &&
+                         TrimStart(text.substr(end + 1)).empty();
+    if (opening || text[end - 1] == '/' || Has(text, "</") || Has(text.substr(0, end), "=\"") ||
+        Has(text.substr(0, end), "='") || TrimStart(text.substr(end + 1)).starts_with('<'))
+        return Language::xml;
+    return Language::plain;
+}
+
+bool TableSeparator(std::string_view line) {
+    return Has(line, "|") && Has(line, "---") && line.find_first_not_of("-:| \t") == line.npos;
+}
+
+bool MarkdownLink(std::string_view line) {
+    const auto start = line.find('[');
+    if (start == line.npos)
+        return false;
+    const auto mid = line.find("](", start + 1);
+    return mid != line.npos && line.find(')', mid + 2) != line.npos;
+}
 }
 
 Language GuessLanguage(std::string_view text) {
     text = TrimStart(text);
+    if (text.starts_with("\xef\xbb\xbf"))
+        text = TrimStart(text.substr(3));
     if (text.empty())
         return Language::plain;
     if (text.starts_with("#!")) {
@@ -61,46 +113,78 @@ Language GuessLanguage(std::string_view text) {
         if (firstLine.ends_with("/node") || firstLine.ends_with(" node")) return Language::javascript;
         if (firstLine.ends_with("/pwsh") || firstLine.ends_with(" pwsh")) return Language::powerShell;
     }
-    if (StartsWithIgnoreCase(text, "<!doctype html") ||
-        (StartsWithIgnoreCase(text, "<html") && text.size() > 5 &&
-         std::string_view(" >\t\r\n").find(text[5]) != std::string_view::npos))
-        return Language::html;
-    if (text.starts_with('<') && (text.starts_with("<?xml ") || text.starts_with("<!DOCTYPE ") ||
-        (text.size() > 2 && text[1] != ' ' && Has(text, "</"))))
-        return Language::xml;
+    if (text.starts_with('<')) {
+        const auto markup = Markup(text);
+        if (markup != Language::plain)
+            return markup;
+    }
     if (text.front() == '{') {
         const auto content = TrimStart(text.substr(1));
         if (content.starts_with('}') || (content.starts_with('"') && Has(content, ":")))
             return Language::json;
     }
-    if (text.front() == '[') {
+    if (text.front() == '[' && !MarkdownLink(text.substr(0, text.find_first_of("\r\n")))) {
         const auto content = TrimStart(text.substr(1));
         if (content.starts_with(']') || content.starts_with('"') || content.starts_with('{') ||
             content.starts_with('[') || content.starts_with("true") || content.starts_with("false") ||
-            content.starts_with("null") || content.starts_with('-') ||
-            (!content.empty() && content.front() >= '0' && content.front() <= '9'))
+            content.starts_with("null"))
             return Language::json;
+        // A timestamp or a thread ID at the start of a log is not an array.
+        auto number = content;
+        if (number.starts_with('-'))
+            number.remove_prefix(1);
+        if (!number.empty() && number.front() >= '0' && number.front() <= '9') {
+            const auto next = number.find_first_not_of("0123456789");
+            if (next == number.npos || number[next] == '.' || number[next] == 'e' || number[next] == 'E')
+                return Language::json;
+            const auto tail = TrimStart(number.substr(next));
+            if (tail.starts_with(',') || (tail.starts_with(']') && TrimStart(tail.substr(1)).empty()))
+                return Language::json;
+        }
     }
 
     bool cHeader = false;
     bool cStyleFunction = false;
+    bool markdown = false;
+    bool heading = false;
+    unsigned bullets = 0;
     bool cpp = false;
+    bool sawSelect = false;
     bool python = false;
     bool javascript = false;
     while (!text.empty()) {
         const auto end = text.find_first_of("\r\n");
         const auto line = TrimStart(text.substr(0, end));
+        // Fenced snippets must not determine the language of their container.
+        if (line.starts_with("```") || line.starts_with("~~~") || TableSeparator(line))
+            return Language::markdown;
+        if (line.starts_with('#')) {
+            const auto hashes = line.find_first_not_of('#');
+            if (hashes <= 6 && (line[hashes] == ' ' || line[hashes] == '\t') &&
+                !TrimStart(line.substr(hashes)).empty())
+                heading = true;
+        }
+        if (line.starts_with("- ") || line.starts_with("* ") || line.starts_with("+ "))
+            ++bullets;
+        if (MarkdownLink(line) || line.starts_with("> ") || line.starts_with("- [ ] ") ||
+            line.starts_with("- [x] ") || (line.starts_with("**") && line.find("**", 2) != line.npos))
+            markdown = true;
         if (line.starts_with("import java.") || line.starts_with("import javax.") ||
             (line.starts_with("package ") && line.ends_with(';')) ||
-            line.starts_with("public static void main("))
+            line.starts_with("public static void main(") || line.starts_with("public class ") ||
+            line.starts_with("public final class "))
             return Language::java;
         if (StartsWithIgnoreCase(line, "option explicit") || StartsWithIgnoreCase(line, "option strict ") ||
             StartsWithIgnoreCase(line, "end sub") || StartsWithIgnoreCase(line, "end function"))
             return Language::visualBasic;
         if (StartsWithIgnoreCase(line, "#requires ") || StartsWithIgnoreCase(line, "[cmdletbinding(") ||
-            StartsWithIgnoreCase(line, "param(") || StartsWithIgnoreCase(line, "write-host "))
+            StartsWithIgnoreCase(line, "param(") || StartsWithIgnoreCase(line, "write-host ") ||
+            StartsWithIgnoreCase(line, "get-childitem ") || StartsWithIgnoreCase(line, "get-content "))
             return Language::powerShell;
-        if (StartsWithIgnoreCase(line, "create table ") || StartsWithIgnoreCase(line, "insert into ") ||
+        sawSelect |= StartsWithIgnoreCase(line, "select ") || (line.size() == 6 && StartsWithIgnoreCase(line, "select"));
+        if ((sawSelect && StartsWithIgnoreCase(line, "from ")) || StartsWithIgnoreCase(line, "delete from ") ||
+            (StartsWithIgnoreCase(line, "update ") && ContainsIgnoreCase(line, " set ")) ||
+            StartsWithIgnoreCase(line, "create table ") || StartsWithIgnoreCase(line, "insert into ") ||
             (StartsWithIgnoreCase(line, "select ") && (line.ends_with(';') || ContainsIgnoreCase(line, " from "))))
             return Language::sql;
         if (line.starts_with("#include")) {
@@ -121,6 +205,8 @@ Language GuessLanguage(std::string_view text) {
                line.starts_with("template <") || line.starts_with("using namespace ") ||
                line.starts_with("std::") || (Has(line, "std::") && Has(line, ";"));
         const auto last = line.find_last_not_of(" \t");
+        python |= line.starts_with("print(") || line.starts_with("if __name__ ==") ||
+                  (line.starts_with("from ") && Has(line, " import "));
         python |= (line.starts_with("def ") || line.starts_with("async def ") || line.starts_with("class ")) &&
                   last != line.npos && line[last] == ':' && !Has(line, "{");
         javascript |= ((line.starts_with("function ") || line.starts_with("async function ")) && Has(line, "(")) ||
@@ -136,5 +222,6 @@ Language GuessLanguage(std::string_view text) {
     if (cStyleFunction) return Language::cpp;
     if (python) return Language::python;
     if (javascript) return Language::javascript;
+    if (heading || markdown || bullets >= 2) return Language::markdown;
     return Language::plain;
 }

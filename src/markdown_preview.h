@@ -24,7 +24,8 @@ public:
     MarkdownPreview& operator=(const MarkdownPreview&) = delete;
 
     HWND Pane() const { return pane_; }
-    int Place(int width, int top, int height, int split);
+    int SplitAt(int x, int width) const;
+    int Place(HWND editor, int width, int top, int height, int split, int verticalBar, int horizontalBar);
     void Changed(UINT delay = 170);
     void Edited(std::size_t byte, UINT delay = 170) {
         fences_.Invalidate(byte);

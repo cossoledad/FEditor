@@ -147,7 +147,23 @@ int main() {
     SendMessageW(tab, markdownResize, 0, 300);
     CHECK(width(page) < 310 && width(pane()) > 550);
     CHECK(DividerPainted(tab, page, pane()));
-    SendMessageW(tab, markdownResize, 1, 0);
+    // Exercise real mouse capture. Verify each intermediate layout before
+    // releasing the button, including both directions and the clamp.
+    POINT point{width(page) + 1, 10};
+    const auto divider = ChildWindowFromPointEx(tab, point, CWP_SKIPINVISIBLE);
+    CHECK(divider && divider != page && divider != pane());
+    SendMessageW(divider, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(1, 10));
+    CHECK(GetCapture() == divider);
+    for (int x : {520, 705, 402, 350, 830, 420, 250, 519, 300}) {
+        const int delta = x - width(page);
+        SendMessageW(divider, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(1 + delta, 10));
+        CHECK(DividerPainted(tab, page, pane()));
+        CHECK(width(page) + width(divider) + width(pane()) == 900);
+        CHECK(x == 830 ? width(page) < 770 : std::abs(width(page) - x) <= 1);
+    }
+    SendMessageW(divider, WM_LBUTTONUP, 0, MAKELPARAM(1, 10));
+    CHECK(GetCapture() != divider);
+    SendMessageW(divider, WM_LBUTTONDBLCLK, MK_LBUTTON, MAKELPARAM(1, 10));
     CHECK(width(page) > 400);
     sci(SCI_INSERTTEXT, 0, reinterpret_cast<LPARAM>("# edit\n"));
     CHECK(Wait([&] { return text().starts_with(L"edit"); }));
