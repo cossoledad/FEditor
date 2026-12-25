@@ -75,7 +75,8 @@ struct Apartment {
 };
 }
 
-bool MarkdownImages::Append(std::string& rtf, const Path& directory, std::string_view url, int widthTwips, int dpi) {
+bool MarkdownImages::Append(std::string& rtf, const Path& directory, std::string_view url,
+                            int widthTwips, int dpi, int minLineTwips) {
     if (++attempts_ > 32 || !remainingPixels_ || widthTwips < 60)
         return false;
     Path path;
@@ -143,6 +144,9 @@ bool MarkdownImages::Append(std::string& rtf, const Path& directory, std::string
     // Embed a bounded, decoded bitmap. No path, encoded source or object
     // supplied by the document is ever passed through to Rich Edit.
     BITMAPINFOHEADER header{sizeof(header), static_cast<LONG>(w), static_cast<LONG>(h), 1, 24, BI_RGB, stride * h};
+    // Multiple line spacing in Rich Edit also multiplies the bitmap height.
+    // Keep a text-sized minimum and let taller pictures set their own line height.
+    rtf += "\\sl" + std::to_string(minLineTwips) + "\\slmult0";
     rtf += "{\\pict\\dibitmap0\\picw" + std::to_string(w) + "\\pich" + std::to_string(h) +
         "\\picwgoal" + std::to_string(MulDiv(w, 1440, dpi)) + "\\pichgoal" + std::to_string(MulDiv(h, 1440, dpi)) +
         "\\bin" + std::to_string(sizeof(header) + stride * h) + " ";

@@ -248,26 +248,29 @@ int main() {
     TestFile bitmap;
     bitmap.path.replace_extension();
     bitmap.path += L" image.bmp";
+    constexpr int imageHeight = 180;
     {
         std::ofstream output(bitmap.path, std::ios::binary);
-        const BITMAPFILEHEADER header{0x4d42, 58, 0, 0, 54};
-        const BITMAPINFOHEADER info{sizeof(info), 1, 1, 1, 24, BI_RGB, 4};
+        constexpr int pixels = 4 * imageHeight; // 1 BGR pixel plus padding per row
+        const BITMAPFILEHEADER header{0x4d42, 54 + pixels, 0, 0, 54};
+        const BITMAPINFOHEADER info{sizeof(info), 1, imageHeight, 1, 24, BI_RGB, pixels};
         output.write(reinterpret_cast<const char*>(&header), sizeof(header));
         output.write(reinterpret_cast<const char*>(&info), sizeof(info));
-        output.write("\x11\x22\x33\0", 4);
+        output << std::string(pixels, '\x33');
     }
     const auto image = "![local](" + file.path.stem().string() + "%20image.bmp)";
     auto local = style;
     local.directory = file.path.parent_path();
     CHECK(RenderMarkdown(image, local).rtf.find("\\dibitmap0") != std::string::npos);
     local.pictures = false;
-    CHECK(RenderMarkdown(image, local).rtf.find("[local]") != std::string::npos);
+    const auto fallback = RenderMarkdown(image, local);
+    CHECK(fallback.rtf.find("[local]") != std::string::npos && fallback.rtf.find("\\slmult0") == std::string::npos);
     local.pictures = true;
     CHECK(RenderMarkdown("![web](https://server/icon.png) ![share](//server/icon.png)", local).rtf.find("\\pict") ==
           std::string::npos);
     {
         std::ofstream output(file.path, std::ios::binary);
-        output << "# Item 0\n\n" << image << "\n\n~~~~cpp\n";
+        output << "# Item 0\n\n" << image << "\n\nAfter\n\n~~~~cpp\n";
         for (int i = 1; i < 105000; ++i)
             output << "# Item " << i << "\n";
         output << "~~~~\n# Done\n";
@@ -275,11 +278,20 @@ int main() {
     OpenInEditorTab(tab, DocumentPath::Inspect(file.path));
     CHECK(Wait([&] {
         const auto storage = FindWindowExW(tab, page, L"Scintilla", nullptr);
-        return storage && SendMessageW(storage, SCI_GETLINECOUNT, 0, 0) == 105007;
+        return storage && SendMessageW(storage, SCI_GETLINECOUNT, 0, 0) == 105009;
     }));
     command(toggleMarkdown);
     CHECK(Wait([&] { return text().starts_with(L"Item 0"); }));
-    CHECK(raw().find(L'\xfffc') != std::wstring::npos && text().find(L"[local]") == std::wstring::npos);
+    const auto pageText = raw();
+    const auto picture = pageText.find(L'\xfffc');
+    const auto after = pageText.find(L"After");
+    CHECK(picture != std::wstring::npos && after != std::wstring::npos && text().find(L"[local]") == std::wstring::npos);
+    // Measure Rich Edit's actual layout. Paragraph spacing must not scale with image height.
+    POINTL top{}, next{};
+    rich(EM_POSFROMCHAR, reinterpret_cast<WPARAM>(&top), picture);
+    rich(EM_POSFROMCHAR, reinterpret_cast<WPARAM>(&next), after);
+    const auto gap = next.y - top.y - imageHeight;
+    CHECK(gap >= -2 && gap <= MulDiv(40, GetDpiForWindow(pane()), 96));
     CHECK(rich(EM_GETLINECOUNT) <= 1200 && text().find(L"Item 104999") == std::wstring::npos);
     command(documentEnd);
     CHECK(Wait([&] { return text().find(L"Item 104999") != std::wstring::npos; }));

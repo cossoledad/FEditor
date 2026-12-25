@@ -357,8 +357,9 @@ class Renderer {
         if (type == MD_SPAN_IMG) {
             const auto& url = static_cast<MD_SPAN_IMG_DETAIL*>(detail)->src;
             page_.widthDependent = true;
+            const int minLineTwips = style_.halfPoints * 17; // 1.7 em, 10 twips per half point
             if (style_.pictures && url.size && images_.Append(out_, style_.directory, {url.text, url.size},
-                    style_.widthTwips / static_cast<int>(std::max(1u, columns_)) - 180, style_.dpi)) {
+                    style_.widthTwips / static_cast<int>(std::max(1u, columns_)) - 180, style_.dpi, minLineTwips)) {
                 if (columns_)
                     cellWidth_ = 25;
                 imageDepth_ = depth_;
