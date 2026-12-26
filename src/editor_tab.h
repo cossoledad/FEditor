@@ -44,7 +44,9 @@ inline constexpr Encoding saveEncodings[]{
 };
 inline constexpr Language editorLanguages[]{Language::plain, Language::c, Language::cpp,
     Language::javascript, Language::python, Language::bash, Language::json, Language::xml,
-    Language::html, Language::sql, Language::java, Language::visualBasic, Language::powerShell, Language::markdown};
+    Language::html, Language::sql, Language::java, Language::visualBasic, Language::powerShell, Language::markdown,
+    Language::typeScript, Language::cSharp, Language::go, Language::rust, Language::css, Language::yaml, Language::toml, Language::ini};
+static_assert(firstLanguage + std::size(editorLanguages) <= firstRecentFile);
 static_assert(std::size(editorLanguages) == static_cast<std::size_t>(Language::count));
 
 inline constexpr UINT editorTabChanged = WM_APP + 1;
@@ -57,6 +59,7 @@ inline constexpr UINT editorChooseSearch = WM_APP + 8;
 inline constexpr UINT editorZoomWheel = WM_APP + 9;
 inline constexpr UINT editorWillClose = WM_APP + 10;
 inline constexpr UINT editorNewResults = WM_APP + 11;
+inline constexpr UINT editorOpenLocalLink = WM_APP + 13;
 inline constexpr UINT editorCheckFile = WM_APP + 12;
 
 struct SearchBuffer;

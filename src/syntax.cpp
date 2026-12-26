@@ -11,7 +11,7 @@
 #include "SciLexer.h"
 #include "LexerModule.h"
 
-extern const Lexilla::LexerModule lmCPP, lmPython, lmBash, lmJSON, lmXML, lmHTML, lmSQL, lmVB, lmPowerShell, lmMarkdown;
+extern const Lexilla::LexerModule lmCPP, lmPython, lmBash, lmJSON, lmXML, lmHTML, lmSQL, lmVB, lmPowerShell, lmMarkdown, lmCss, lmProps, lmRust, lmYAML, lmTOML;
 
 namespace {
 constexpr COLORREF keyword = RGB(25, 58, 194);
@@ -28,6 +28,11 @@ constexpr auto javascriptWords = "async await break case catch class const conti
 
 int OperatorStyle(Language language) {
     switch (language) {
+    case Language::rust: return SCE_RUST_OPERATOR;
+    case Language::css: return SCE_CSS_OPERATOR;
+    case Language::yaml: return SCE_YAML_OPERATOR;
+    case Language::toml: return SCE_TOML_OPERATOR;
+    case Language::typeScript: case Language::cSharp: case Language::go:
     case Language::c: case Language::cpp: case Language::java: case Language::javascript: return SCE_C_OPERATOR;
     case Language::python: return SCE_P_OPERATOR;
     case Language::bash: return SCE_SH_OPERATOR;
@@ -72,6 +77,14 @@ const wchar_t* LanguageName(Language language) {
     case Language::java: return L"Java";
     case Language::visualBasic: return L"Visual Basic";
     case Language::powerShell: return L"PowerShell";
+    case Language::typeScript: return L"TypeScript";
+    case Language::cSharp: return L"C#";
+    case Language::go: return L"Go";
+    case Language::rust: return L"Rust";
+    case Language::css: return L"CSS";
+    case Language::yaml: return L"YAML";
+    case Language::toml: return L"TOML";
+    case Language::ini: return L"INI";
     case Language::markdown: return L"Markdown";
     case Language::count:
     case Language::plain: return Tr(L"Plain text");
@@ -83,6 +96,12 @@ namespace {
 const Lexilla::LexerModule* Module(Language language) {
     const Lexilla::LexerModule* module = nullptr;
     switch (language) {
+    case Language::css: module = &lmCss; break;
+    case Language::ini: module = &lmProps; break;
+    case Language::toml: module = &lmTOML; break;
+    case Language::yaml: module = &lmYAML; break;
+    case Language::rust: module = &lmRust; break;
+    case Language::typeScript: case Language::go: case Language::cSharp:
     case Language::c:
     case Language::cpp:
     case Language::java:
@@ -156,6 +175,34 @@ void ConfigureTokens(auto editor, Language language, const Lexilla::LexerModule*
                              "unordered_map unordered_set variant vector weak_ptr wstring wstring_view", 1);
             Paint(editor, type, {SCE_C_WORD2}, true);
             break;
+        case Language::typeScript:
+            Keywords(editor, "abstract as async await break case catch class const continue declare default delete do else "
+                "enum export extends false finally for from function get if implements import in infer instanceof interface "
+                "keyof let namespace new null of override private protected public readonly return satisfies set static "
+                "super switch this throw true try type typeof undefined var void while yield");
+            Keywords(editor, "Array Map Promise Record Set Partial Readonly any bigint boolean never number object string symbol unknown", 1);
+            Property(editor, "lexer.cpp.backquoted.strings");
+            Paint(editor, string, {SCE_C_VERBATIM, SCE_C_REGEX});
+            Paint(editor, type, {SCE_C_WORD2});
+            break;
+        case Language::cSharp:
+            Keywords(editor, "abstract as async await base break case catch checked class const continue default delegate "
+                "do else enum event explicit extern false finally fixed for foreach get if implicit in init interface "
+                "internal is lock namespace new null operator out override params partial private protected public readonly "
+                "record ref required return sealed set sizeof static struct switch this throw true try typeof unchecked "
+                "unsafe using var virtual void volatile when where while yield");
+            Keywords(editor, "bool byte char decimal double float int long object short string uint ulong ushort Console DateTime Dictionary List Task", 1);
+            Paint(editor, type, {SCE_C_WORD2});
+            Paint(editor, string, {SCE_C_VERBATIM});
+            break;
+        case Language::go:
+            Keywords(editor, "break case chan const continue default defer else fallthrough for func go goto if import "
+                "interface map package range return select struct switch type var true false nil");
+            Keywords(editor, "any bool byte complex64 complex128 error float32 float64 int int8 int16 int32 int64 rune string uint uint8 uint16 uint32 uint64 uintptr", 1);
+            Property(editor, "lexer.cpp.backquoted.strings");
+            Paint(editor, string, {SCE_C_VERBATIM});
+            Paint(editor, type, {SCE_C_WORD2});
+            break;
         case Language::java:
             Keywords(editor, "abstract assert boolean break byte case catch char class const continue default do double else "
                              "enum extends false final finally float for goto if implements import instanceof int interface long "
@@ -171,6 +218,41 @@ void ConfigureTokens(auto editor, Language language, const Lexilla::LexerModule*
             Paint(editor, string, {SCE_C_VERBATIM, SCE_C_REGEX});
             break;
         }
+    } else if (module == &lmRust) {
+        Keywords(editor, "as async await break const continue crate dyn else enum extern false fn for if impl in let loop "
+            "match mod move mut pub ref return self Self static struct super trait true type unsafe use where while");
+        Keywords(editor, "bool char f32 f64 i8 i16 i32 i64 i128 isize str u8 u16 u32 u64 u128 usize String Vec Option Result", 1);
+        Paint(editor, keyword, {SCE_RUST_WORD}, true);
+        Paint(editor, type, {SCE_RUST_WORD2});
+        Paint(editor, directive, {SCE_RUST_MACRO, SCE_RUST_LIFETIME});
+        Paint(editor, comment, {SCE_RUST_COMMENTBLOCK, SCE_RUST_COMMENTLINE, SCE_RUST_COMMENTBLOCKDOC, SCE_RUST_COMMENTLINEDOC});
+        Paint(editor, number, {SCE_RUST_NUMBER});
+        Paint(editor, string, {SCE_RUST_STRING, SCE_RUST_STRINGR, SCE_RUST_CHARACTER, SCE_RUST_BYTESTRING, SCE_RUST_BYTESTRINGR});
+    } else if (module == &lmYAML) {
+        Keywords(editor, "true false yes no null on off");
+        Paint(editor, keyword, {SCE_YAML_IDENTIFIER}, true);
+        Paint(editor, directive, {SCE_YAML_KEYWORD, SCE_YAML_REFERENCE, SCE_YAML_DOCUMENT});
+        Paint(editor, comment, {SCE_YAML_COMMENT});
+        Paint(editor, number, {SCE_YAML_NUMBER});
+        Paint(editor, string, {SCE_YAML_TEXT});
+    } else if (module == &lmProps) {
+        Paint(editor, directive, {SCE_PROPS_SECTION}, true);
+        Paint(editor, keyword, {SCE_PROPS_KEY});
+        Paint(editor, comment, {SCE_PROPS_COMMENT});
+        Paint(editor, punctuation, {SCE_PROPS_ASSIGNMENT});
+    } else if (module == &lmTOML) {
+        Keywords(editor, "true false inf nan");
+        Paint(editor, directive, {SCE_TOML_TABLE, SCE_TOML_KEYWORD}, true);
+        Paint(editor, keyword, {SCE_TOML_KEY});
+        Paint(editor, comment, {SCE_TOML_COMMENT});
+        Paint(editor, number, {SCE_TOML_NUMBER, SCE_TOML_DATETIME});
+        Paint(editor, string, {SCE_TOML_STRING_SQ, SCE_TOML_STRING_DQ, SCE_TOML_TRIPLE_STRING_SQ, SCE_TOML_TRIPLE_STRING_DQ});
+    } else if (module == &lmCss) {
+        Paint(editor, keyword, {SCE_CSS_TAG, SCE_CSS_CLASS, SCE_CSS_ID, SCE_CSS_PSEUDOCLASS}, true);
+        Paint(editor, type, {SCE_CSS_IDENTIFIER, SCE_CSS_UNKNOWN_IDENTIFIER, SCE_CSS_VARIABLE});
+        Paint(editor, comment, {SCE_CSS_COMMENT});
+        Paint(editor, directive, {SCE_CSS_IMPORTANT, SCE_CSS_DIRECTIVE});
+        Paint(editor, string, {SCE_CSS_DOUBLESTRING, SCE_CSS_SINGLESTRING, SCE_CSS_VALUE});
     } else if (module == &lmPython) {
         Keywords(editor, "False None True and as assert async await break case class continue def del elif else "
                          "except finally for from global if import in is lambda match nonlocal not or pass "

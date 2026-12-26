@@ -101,6 +101,8 @@ void FileSearchWindow::Localize() {
         ++i;
     }
     Controls();
+    if (search_ && !summary_.empty() && search_->Error().empty())
+        Update();
 }
 
 void FileSearchWindow::Layout() {

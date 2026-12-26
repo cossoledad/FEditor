@@ -4,11 +4,12 @@
 
 ## 样式
 
-排版参考 [Folio Research](https://github.com/cossoledad/FolioResearch/blob/da74d74f6a6bc5b708e0bb01e708aeedceb6db51/folio-research.css)。采用居中首标题、灰蓝链接、衬线正文和三线表。Windows Rich Edit 使用系统 Times New Roman 和宋体，代码沿用编辑器等宽字体。未打包主题网页字体，行距和分页与 Typora 有差异。
+排版参考 [Folio Research](https://github.com/cossoledad/FolioResearch/blob/da74d74f6a6bc5b708e0bb01e708aeedceb6db51/folio-research.css)。采用居中首标题、蓝色链接、衬线正文和隔行底色的三线表。西文正文使用 Times New Roman，中文和代码分别沿用编辑器的中文字体和等宽字体。中文之间的软换行不加空格。未打包主题网页字体，行距和分页与 Typora 有差异。
 
+- **链接**按住 Ctrl 悬停显示地址，单击打开。链接目标与 RTF 分开保存，每个目标最多 8 KiB，每个预览区合计最多 512 KiB。跨区的引用定义可能无法解析。文内跳转匹配第一个同名井号标题，跳过代码围栏。
 - **图片**支持本地 PNG、JPEG、BMP 和 GIF 首帧。图片行按实际显示高度排版，段后间距不随图片放大。相对路径按文档目录解析，也可用本机绝对路径。未保存的新文档需要先保存才能解析相对路径。远程图片、重解析点、损坏或超限的图片显示替代文字。
 - **表格**按内容分配列宽，支持列对齐与自动换行。超过 63 列时降为制表符分隔。
-- **代码**在开头围栏注明语言，如 cpp、python、js、json、bash、sql 或 powershell。预览与编辑区共用 Lexilla 的词法规则和配色。未识别的语言保留等宽排版。
+- **代码**在开头围栏注明语言，如 cpp、python、js、ts、csharp、go、rust、css、yaml、toml 或 ini。预览与编辑区共用 Lexilla 的词法规则和配色。未识别的语言保留等宽排版。
 - **滚动**按 UTF-8 原文和 UTF-16 预览位置双向定位。表格控制字符与嵌入图片计入位置，折行与空白可能带来少量偏差。
 
 ## 刷新与内存

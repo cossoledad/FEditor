@@ -21,8 +21,8 @@ struct InvalidJson { std::size_t offset; };
 
 class JsonFormatter {
 public:
-    JsonFormatter(std::string_view input, std::string_view eol, std::stop_token stop)
-        : input_(input), eol_(eol), stop_(stop) {}
+    JsonFormatter(std::string_view input, std::string_view eol, std::stop_token stop, int indent)
+        : input_(input), eol_(eol), stop_(stop), indent_(indent) {}
 
     std::string Run() {
         output_.reserve(input_.size());
@@ -37,6 +37,7 @@ private:
     std::string_view input_;
     std::string_view eol_;
     std::stop_token stop_;
+    int indent_;
     std::string output_;
     std::size_t pos_ = 0;
 
@@ -60,7 +61,7 @@ private:
 
     void Line(std::size_t depth) {
         output_ += eol_;
-        output_.append(depth * jsonIndentWidth, ' ');
+        output_.append(depth * indent_, ' ');
     }
 
     void String() {
@@ -204,15 +205,22 @@ bool HasClangStyle(const Path& filename) {
     return false;
 }
 
-std::wstring ClangStyle(const Path& filename, Language language) {
+std::wstring ClangStyle(const Path& filename, Language language, int indent) {
     if (HasClangStyle(filename))
         return L"--style=file";
-    if (language == Language::javascript)
-        return L"--style={BasedOnStyle: LLVM, IndentWidth: 4, ContinuationIndentWidth: 4, UseTab: Never, "
-               L"ColumnLimit: 0, JavaScriptQuotes: Leave, JavaScriptWrapImports: false}";
-    return L"--style={BasedOnStyle: LLVM, IndentWidth: 4, UseTab: Never, BreakBeforeBraces: Allman, "
-           L"AllowShortFunctionsOnASingleLine: None, AllowShortIfStatementsOnASingleLine: Never, "
-           L"IndentCaseLabels: false, ColumnLimit: 0, SortIncludes: Never}";
+    const auto width = std::to_wstring(indent);
+    const auto base = language == Language::java ? L"Google" : language == Language::cSharp ? L"Microsoft" : L"LLVM";
+    const auto style = std::wstring(L"--style={BasedOnStyle: ") + base + L", IndentWidth: " + width +
+                       L", UseTab: Never, SortIncludes: Never, ";
+    if (language == Language::java)
+        return style + L"ColumnLimit: 100}";
+    if (language == Language::cSharp)
+        return style + L"ColumnLimit: 0}";
+    if (language == Language::javascript || language == Language::typeScript)
+        return style + L"ContinuationIndentWidth: " + width +
+               L", ColumnLimit: 0, JavaScriptQuotes: Leave, JavaScriptWrapImports: false}";
+    return style + L"BreakBeforeBraces: Allman, AllowShortFunctionsOnASingleLine: None, "
+           L"AllowShortIfStatementsOnASingleLine: Never, IndentCaseLabels: false, ColumnLimit: 0}";
 }
 
 Path FormatterExecutable(std::wstring_view name) {
@@ -420,19 +428,25 @@ std::string NormalizeLineEndings(std::string text, std::string_view eol) {
 
 bool CanFormat(Language language) {
     return language == Language::c || language == Language::cpp || language == Language::javascript ||
-           language == Language::python || language == Language::bash || language == Language::json;
+           language == Language::python || language == Language::bash || language == Language::json ||
+           language == Language::typeScript || language == Language::java || language == Language::cSharp ||
+           language == Language::xml || language == Language::go || language == Language::rust;
 }
 
 FormatResult FormatDocument(Language language, const Path& path, std::string text,
-                            std::string_view eol, std::stop_token stop) {
+                            std::string_view eol, std::stop_token stop, int indent) {
     try {
+        if (indent < 1 || indent > 8)
+            indent = jsonIndentWidth;
         if (stop.stop_requested())
             return {};
         if (language == Language::json) {
             if (text.find_first_not_of(" \t\r\n") == std::string::npos)
                 return {std::move(text), {}};
-            return {JsonFormatter(text, eol, stop).Run(), {}};
+            return {JsonFormatter(text, eol, stop, indent).Run(), {}};
         }
+        if (language == Language::xml)
+            return FormatXml(text, eol, stop, indent);
         std::wstring_view tool;
         std::error_code pathError;
         const Path source = path.empty() ? Path(Tr(L"Untitled")) : path;
@@ -443,14 +457,30 @@ FormatResult FormatDocument(Language language, const Path& path, std::string tex
         switch (language) {
         case Language::c:
         case Language::cpp:
+        case Language::typeScript:
+        case Language::java:
+        case Language::cSharp:
         case Language::javascript:
             tool = L"clang-format.exe";
             if (language == Language::javascript)
                 filename.replace_extension(L".js");
+            else if (language == Language::typeScript)
+                filename.replace_extension(source.extension() == L".tsx" ? L".tsx" : L".ts");
+            else if (language == Language::java)
+                filename.replace_extension(L".java");
+            else if (language == Language::cSharp)
+                filename.replace_extension(L".cs");
             else if (DetectLanguage(source) != language)
                 filename.replace_extension(language == Language::c ? L".c" : L".cpp");
-            arguments = {ClangStyle(filename, language), L"--fail-on-incomplete-format",
+            arguments = {ClangStyle(filename, language, indent), L"--fail-on-incomplete-format",
                          L"--assume-filename=" + filename.wstring()};
+            break;
+        case Language::go:
+            tool = L"gofmt.exe";
+            break;
+        case Language::rust:
+            tool = L"rustfmt.exe";
+            arguments = {L"--emit", L"stdout", L"--edition", L"2021"};
             break;
         case Language::python:
             tool = L"ruff.exe";

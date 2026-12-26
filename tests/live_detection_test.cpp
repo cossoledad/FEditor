@@ -80,6 +80,17 @@ int main() {
     CHECK(Wait([&] { return GetWindowTextLengthW(pane()) > 0; }));
     paste("def greet(name):\n    return name");
     CHECK(sci(SCI_GETLEXER) == SCLEX_PYTHON && !pane());
+    paste("export interface Page { title: string }");
+    CHECK(sci(SCI_GETLEXER) == SCLEX_CPP && sci(SCI_GETSTYLEAT, 7) == SCE_C_WORD);
+    paste("fn main() { println!(\"Hello\"); }");
+    CHECK(sci(SCI_GETLEXER) == SCLEX_RUST && sci(SCI_GETSTYLEAT, 0) == SCE_RUST_WORD);
+    paste("name: editor\nversion: 1");
+    CHECK(sci(SCI_GETLEXER) == SCLEX_YAML);
+    paste("<r><a/></r>");
+    command(formatDocument);
+    CHECK(Wait([&] { return sci(SCI_GETLINECOUNT) == 3; }));
+    sci(SCI_UNDO);
+    CHECK(sci(SCI_GETLINECOUNT) == 1 && sci(SCI_GETLENGTH) == 11);
     paste("Just a note.");
     CHECK(sci(SCI_GETLEXER) == SCLEX_CONTAINER && sci(SCI_GETSTYLEAT, 0) == 0);
     SetEditorTabLanguage(tab, Language::plain);

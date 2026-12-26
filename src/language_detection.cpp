@@ -8,6 +8,14 @@ Language DetectLanguage(const std::filesystem::path& path) {
     std::ranges::transform(ext, ext.begin(), [](wchar_t c) { return static_cast<wchar_t>(std::towlower(c)); });
     if (ext == L".md" || ext == L".markdown" || ext == L".mdown" || ext == L".mkd" || ext == L".mkdn")
         return Language::markdown;
+    if (ext == L".ts" || ext == L".tsx" || ext == L".mts" || ext == L".cts") return Language::typeScript;
+    if (ext == L".cs" || ext == L".csx") return Language::cSharp;
+    if (ext == L".go") return Language::go;
+    if (ext == L".rs") return Language::rust;
+    if (ext == L".css") return Language::css;
+    if (ext == L".yaml" || ext == L".yml") return Language::yaml;
+    if (ext == L".toml") return Language::toml;
+    if (ext == L".ini" || ext == L".properties" || path.filename() == L".editorconfig") return Language::ini;
     if (ext == L".c") return Language::c;
     if (ext == L".cpp" || ext == L".cxx" || ext == L".cc" || ext == L".h" || ext == L".hpp" ||
         ext == L".hxx" || ext == L".hh" || ext == L".ixx") return Language::cpp;
@@ -21,7 +29,7 @@ Language DetectLanguage(const std::filesystem::path& path) {
     if (ext == L".vb" || ext == L".bas" || ext == L".cls" || ext == L".frm" || ext == L".vba") return Language::visualBasic;
     if (ext == L".ps1" || ext == L".psm1" || ext == L".psd1") return Language::powerShell;
     if (ext == L".xml" || ext == L".xsd" || ext == L".xsl" || ext == L".svg" ||
-        ext == L".vcxproj" || ext == L".props") return Language::xml;
+        ext == L".csproj" || ext == L".vcxproj" || ext == L".props") return Language::xml;
     return Language::plain;
 }
 
@@ -125,6 +133,9 @@ Language GuessLanguage(std::string_view text, bool* preview) {
         if (content.starts_with('}') || (content.starts_with('"') && Has(content, ":")))
             return Language::json;
     }
+    if (text.starts_with("[[") && Has(text, "]]") && Has(text, "=") && text.size() > 2 &&
+        ((text[2] >= 'a' && text[2] <= 'z') || (text[2] >= 'A' && text[2] <= 'Z')))
+        return Language::toml;
     if (text.front() == '[' && !MarkdownLink(text.substr(0, text.find_first_of("\r\n")))) {
         const auto content = TrimStart(text.substr(1));
         if (content.starts_with(']') || content.starts_with('"') || content.starts_with('{') ||
@@ -145,6 +156,8 @@ Language GuessLanguage(std::string_view text, bool* preview) {
         }
     }
 
+    bool section = false;
+    unsigned yamlKeys = 0;
     bool cHeader = false;
     bool cStyleFunction = false;
     bool markdown = false;
@@ -176,6 +189,32 @@ Language GuessLanguage(std::string_view text, bool* preview) {
         if (MarkdownLink(line) || line.starts_with("> ") || line.starts_with("- [ ] ") ||
             line.starts_with("- [x] ") || (line.starts_with("**") && line.find("**", 2) != line.npos))
             markdown = true;
+        if (line.starts_with("using System;") || line.starts_with("using System.") ||
+            line.starts_with("Console.WriteLine(") || line.starts_with("public static void Main("))
+            return Language::cSharp;
+        if (line.starts_with("fn main(") || line.starts_with("pub fn ") || line.starts_with("use std::") ||
+            (line.starts_with("impl ") && Has(line, " for ")))
+            return Language::rust;
+        if (line == "package main" ||
+            (line.starts_with("func ") && Has(line, "(") && Has(line, "{")))
+            return Language::go;
+        if (line.starts_with("export interface ") || line.starts_with("export type ") ||
+            (line.starts_with("interface ") && Has(line, "{") && Has(text, ":")) ||
+            ((line.starts_with("const ") || line.starts_with("let ")) && line.find(':') < line.find('=') && Has(line, "=")))
+            return Language::typeScript;
+        if (line.starts_with("@media ") || line.starts_with("@font-face ") ||
+            ((line.starts_with(".") || line.starts_with("#") || line.starts_with("body ")) &&
+             Has(line, "{") && Has(text, ":") && Has(text, "}")))
+            return Language::css;
+        if (line.starts_with("[") && line.ends_with("]") && !Has(line, "](")) {
+            section = true;
+        } else if (section && Has(line, "=") && !line.starts_with("#")) {
+            return Has(line, " = \"") || Has(line, " = [") ? Language::toml : Language::ini;
+        }
+        const auto colon = line.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-");
+        if (colon && colon != line.npos && line[colon] == ':' &&
+            (colon + 1 == line.size() || line[colon + 1] == ' ') && !line.ends_with(';'))
+            ++yamlKeys;
         if (line.starts_with("import java.") || line.starts_with("import javax.") ||
             (line.starts_with("package ") && line.ends_with(';')) ||
             line.starts_with("public static void main(") || line.starts_with("public class ") ||
@@ -224,6 +263,7 @@ Language GuessLanguage(std::string_view text, bool* preview) {
             break;
         text = text.substr(end + 1);
     }
+    if (yamlKeys >= 2 && !heading && !markdown) return Language::yaml;
     if (cpp) return Language::cpp;
     if (cHeader) return Language::c;
     if (cStyleFunction) return Language::cpp;

@@ -14,6 +14,7 @@ struct FormatResult {
     std::wstring error;
 };
 
+FormatResult FormatXml(std::string_view text, std::string_view eol, std::stop_token stop, int indent = jsonIndentWidth);
 bool CanFormat(Language language);
 FormatResult FormatDocument(Language language, const std::filesystem::path& path,
-                            std::string text, std::string_view eol, std::stop_token stop);
+                            std::string text, std::string_view eol, std::stop_token stop, int indent = jsonIndentWidth);

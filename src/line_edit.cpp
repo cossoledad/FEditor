@@ -8,7 +8,10 @@
 
 std::string_view LineComment(Language language) {
     switch (language) {
+    case Language::typeScript: case Language::cSharp: case Language::go: case Language::rust:
     case Language::c: case Language::cpp: case Language::javascript: case Language::java: return "//";
+    case Language::ini: return ";";
+    case Language::yaml: case Language::toml:
     case Language::bash: case Language::python: case Language::powerShell: return "#";
     case Language::sql: return "--";
     case Language::visualBasic: return "'";

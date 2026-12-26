@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(FEditor VERSION 1.3.0 LANGUAGES C CXX RC)
+project(FEditor VERSION 1.3.1 LANGUAGES C CXX RC)
 
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "Windows" OR NOT MSVC OR
    NOT CMAKE_CXX_COMPILER_ARCHITECTURE_ID STREQUAL "x64")
@@ -63,7 +63,7 @@ target_include_directories(scintilla_win PUBLIC "${scintilla_SOURCE_DIR}/include
 target_link_libraries(scintilla_win PUBLIC gdi32 imm32 ole32 oleaut32 advapi32)
 
 file(GLOB lexilla_support CONFIGURE_DEPENDS "${lexilla_SOURCE_DIR}/lexlib/*.cxx")
-set(lexers LexCPP LexPython LexBash LexJSON LexHTML LexSQL LexVB LexPowerShell LexMarkdown)
+set(lexers LexCPP LexPython LexBash LexJSON LexHTML LexSQL LexVB LexPowerShell LexMarkdown LexProps LexTOML LexYAML LexRust LexCSS)
 list(TRANSFORM lexers PREPEND "${lexilla_SOURCE_DIR}/lexers/")
 list(TRANSFORM lexers APPEND ".cxx")
 add_library(editor_lexers STATIC ${lexilla_support} ${lexers})
@@ -71,11 +71,11 @@ target_include_directories(editor_lexers PUBLIC "${lexilla_SOURCE_DIR}/include"
     PRIVATE "${lexilla_SOURCE_DIR}/lexlib" "${scintilla_SOURCE_DIR}/include")
 
 add_library(editor_localization STATIC src/localization.cpp)
-add_library(editor_core STATIC src/editor.cpp src/item_picker.cpp src/file_search.cpp src/file_search_window.cpp
+add_library(editor_core STATIC src/editor.cpp src/text_link.cpp src/item_picker.cpp src/file_search.cpp src/file_search_window.cpp
     src/markdown_render.cpp src/markdown_preview.cpp src/markdown_image.cpp src/markdown_fences.cpp
      src/file_compare.cpp src/compare_window.cpp src/replacement_plan.cpp src/log_analysis.cpp src/file_monitor.cpp src/line_edit.cpp src/match_list.cpp src/editor_settings.cpp src/font_dialog.cpp src/owned_window_chrome.cpp
     src/document_file.cpp src/file_version.cpp src/text_io.cpp src/binary_view.cpp src/session_store.cpp
-    src/language_detection.cpp src/syntax.cpp src/document_format.cpp src/search_pattern.cpp src/multiline_regex.cpp src/search_matches.cpp
+    src/language_detection.cpp src/syntax.cpp src/document_format.cpp src/xml_format.cpp src/search_pattern.cpp src/multiline_regex.cpp src/search_matches.cpp
     src/portable.cpp src/print_document.cpp src/system_print.cpp src/shell_integration.cpp src/text_viewport.cpp)
 target_include_directories(editor_core PRIVATE "${lexilla_SOURCE_DIR}/lexlib" assets)
 target_compile_options(editor_core PRIVATE /W4)
@@ -90,7 +90,7 @@ target_compile_definitions(FEditor PRIVATE FEDITOR_VERSION="${PROJECT_VERSION}"
     FEDITOR_VERSION_PATCH=${PROJECT_VERSION_PATCH})
 target_link_libraries(FEditor PRIVATE editor_core)
 target_link_libraries(editor_core PUBLIC markdown_parser scintilla_win editor_lexers editor_localization pcre2-8-static
-    comdlg32 comctl32 shell32 uxtheme d2d1 d3d11 dwrite windowscodecs runtimeobject crypt32)
+    comdlg32 comctl32 shell32 xmllite shlwapi uxtheme d2d1 d3d11 dwrite windowscodecs runtimeobject crypt32)
 include(cmake/BundleClangFormat.cmake)
 
 include(CTest)
@@ -117,6 +117,12 @@ if(BUILD_TESTING)
     target_compile_options(live_detection_test PRIVATE /W4)
     add_test(NAME live_language_detection COMMAND live_detection_test)
     set_tests_properties(live_language_detection PROPERTIES TIMEOUT 20)
+    add_executable(link_test tests/link_test.cpp)
+    target_include_directories(link_test PRIVATE src)
+    target_link_libraries(link_test PRIVATE editor_core)
+    target_compile_options(link_test PRIVATE /W4)
+    add_test(NAME link_navigation COMMAND link_test)
+
     add_executable(markdown_test tests/markdown_test.cpp src/editor.manifest)
     target_include_directories(markdown_test PRIVATE src)
     target_link_libraries(markdown_test PRIVATE editor_core)
@@ -185,11 +191,19 @@ if(BUILD_TESTING)
     target_link_libraries(syntax_test PRIVATE scintilla_win editor_lexers editor_localization d2d1 dwrite)
     add_test(NAME syntax_highlighting COMMAND syntax_test)
 
-    add_executable(document_format_test tests/document_format_test.cpp src/document_format.cpp src/language_detection.cpp)
+    add_executable(document_format_test tests/document_format_test.cpp src/document_format.cpp src/xml_format.cpp src/language_detection.cpp)
     target_include_directories(document_format_test PRIVATE src)
     target_compile_options(document_format_test PRIVATE /W4)
-    target_link_libraries(document_format_test PRIVATE editor_localization ole32)
+    target_link_libraries(document_format_test PRIVATE editor_localization ole32 xmllite shlwapi)
     add_test(NAME document_format COMMAND document_format_test --bundled-clang)
+    find_program(GOFMT_TOOL gofmt)
+    find_program(RUSTFMT_TOOL rustfmt)
+    if(GOFMT_TOOL)
+        add_test(NAME format_go COMMAND document_format_test --go)
+    endif()
+    if(RUSTFMT_TOOL)
+        add_test(NAME format_rust COMMAND document_format_test --rust)
+    endif()
     add_test(NAME bundled_clang_format COMMAND "$<TARGET_FILE_DIR:FEditor>/clang-format.exe" --version)
     set_tests_properties(bundled_clang_format PROPERTIES PASS_REGULAR_EXPRESSION "clang-format version 23[.]1[.]5")
 endif()

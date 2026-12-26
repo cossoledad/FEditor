@@ -172,6 +172,15 @@ int main() {
     const auto start = [&] { SendMessageW(dialog, WM_COMMAND, IDOK, 0); };
     start();
     CHECK(Wait([&] {return IsWindowEnabled(GetDlgItem(dialog, IDC_FS_QUERY)) && ListView_GetItemCount(list) == 2;}));
+    SetUiLanguage(UiLanguage::simplifiedChinese);
+    pane.Localize();
+    wchar_t translated[256]{};
+    GetDlgItemTextW(dialog, IDC_FS_STATUS, translated, 256);
+    CHECK(std::wstring_view(translated).find(L"匹配") != std::wstring_view::npos);
+    SetUiLanguage(UiLanguage::english);
+    pane.Localize();
+    GetDlgItemTextW(dialog, IDC_FS_STATUS, translated, 256);
+    CHECK(std::wstring_view(translated).find(L"hits") != std::wstring_view::npos);
     wchar_t sample[128]{};
     ListView_GetItemText(list, 0, 3, sample, 128);
     CHECK(std::wstring_view(sample) == L"abc abc");

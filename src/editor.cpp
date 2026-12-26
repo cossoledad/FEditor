@@ -28,6 +28,7 @@
 #include "editor_tab.h"
 #include "compare_window.h"
 #include "file_search.h"
+#include "text_link.h"
 #include "navigation_history.h"
 #include "markdown_preview.h"
 #include "bookmarks.h"
@@ -86,7 +87,7 @@ constexpr UINT_PTR loadTimer = 1, highlightTimer = 2, countTimer = 3, findTimer 
 constexpr UINT_PTR formatTimer = 5;
 constexpr UINT_PTR replaceTimer = 7, binarySearchTimer = 8;
 constexpr UINT_PTR viewportTimer = 9, binaryIndexTimer = 10, bookmarkTimer = 11;
-constexpr UINT_PTR fileTimer = 12, logStyleTimer = 13;
+constexpr UINT_PTR fileTimer = 12, logStyleTimer = 13, headingTimer = 15, linkHintTimer = 16;
 constexpr int matchIndicator = 8;
 constexpr int viewportEolStyle = 254;
 constexpr int viewportChineseStyle = 255;
@@ -289,6 +290,9 @@ private:
     HWND storage_ = nullptr;
     HWND verticalBar_ = nullptr, horizontalBar_ = nullptr;
     HWND status_ = nullptr;
+    std::wstring linkHint_;
+    HWND linkControl_ = nullptr;
+    void LinkHint(HWND control, std::wstring text);
     std::array<std::wstring, 4> statusText_{};
     HWND queryBox_ = nullptr;
     bool invalidFind_ = false, invalidReplacement_ = false;
@@ -346,6 +350,16 @@ private:
         ShowRange(start, end);
     }
     void StatusClick(int part);
+    bool FollowLink(bool preview, bool click, LPARAM point);
+    struct HeadingSearch {
+        std::wstring key;
+        TextSource source;
+        MarkdownFence fence;
+        std::string line;
+        std::size_t start = 0, offset = 0;
+    };
+    std::optional<HeadingSearch> headingSearch_;
+    void HeadingStep();
     void Changed(const SCNotification& change);
     void ShiftBookmarks(const SCNotification& change);
     bool AttachDocument(LoadResult result, RecoveryDraft* draft);
@@ -583,6 +597,131 @@ void Editor::BreakTyping() {
     }
 }
 
+void Editor::HeadingStep() {
+    KillTimer(window, headingTimer);
+    auto& job = *headingSearch_;
+    const auto deadline = Clock::now() + 4ms;
+    std::string block(65536, '\0');
+    while (job.offset < job.source.size) {
+        const auto size = std::min(block.size(), job.source.size - job.offset);
+        if (loading_.valid() || !IsWindowVisible(window) ||
+            !job.source.read(job.offset, std::span(block).first(size))) {
+            headingSearch_.reset();
+            return;
+        }
+        std::string_view chunk(block.data(), size);
+        while (!chunk.empty()) {
+            const auto eol = chunk.find_first_of("\r\n");
+            const auto part = chunk.substr(0, eol);
+            const auto bytes = part.size() + (eol != chunk.npos);
+            job.line.append(part.substr(0, 8192 - job.line.size()));
+            job.offset += bytes;
+            if (eol != chunk.npos || job.offset == job.source.size) {
+                auto title = std::string_view(job.line);
+                const auto indent = title.find_first_not_of(' ');
+                title.remove_prefix(indent <= 3 ? indent : 0);
+                const auto hashes = title.find_first_not_of('#');
+                if (!job.fence.Active() && hashes >= 1 && hashes <= 6 && job.line.size() < 8192 &&
+                    (title[hashes] == ' ' || title[hashes] == '\t') && HeadingKey(ToWide(title.substr(hashes))) == job.key) {
+                    const auto start = job.start;
+                    headingSearch_.reset();
+                    filter_.Close();
+                    JumpRange(start, start);
+                    SetFocus(editor_);
+                    return;
+                }
+                job.line.clear();
+                job.start = job.offset;
+            }
+            job.fence.Scan(chunk.substr(0, bytes));
+            chunk.remove_prefix(bytes);
+        }
+        if (Clock::now() >= deadline && job.offset < job.source.size) {
+            if (SetTimer(window, headingTimer, 1, nullptr))
+                return;
+            break;
+        }
+    }
+    headingSearch_.reset();
+    Error(Tr(L"Cannot open this link."));
+}
+
+void Editor::LinkHint(HWND control, std::wstring text) {
+    if (linkHint_ == text && linkControl_ == control)
+        return;
+    linkControl_ = control;
+    linkHint_ = std::move(text);
+    if (!linkHint_.empty())
+        SetTimer(window, linkHintTimer, 100, nullptr);
+    else
+        KillTimer(window, linkHintTimer);
+    const auto label = linkHint_.empty() ? statusText_[0].c_str() : linkHint_.c_str();
+    SendMessageW(status_, SB_SETTEXTW, 0, reinterpret_cast<LPARAM>(label));
+    SendMessageW(status_, SB_SETTIPTEXTW, 0, reinterpret_cast<LPARAM>(label));
+}
+
+bool Editor::FollowLink(bool preview, bool click, LPARAM point) try {
+    const POINT pt{GET_X_LPARAM(point), GET_Y_LPARAM(point)};
+    std::wstring destination;
+    if (preview && preview_) {
+        destination = preview_->LinkAt(pt);
+    } else if (!preview) {
+        const Position at = Sci(SCI_CHARPOSITIONFROMPOINTCLOSE, pt.x, pt.y);
+        if (at < 0)
+            return false;
+        // Only read a bounded piece of the displayed line, even in the
+        // sliding viewport. Never request a contiguous document pointer.
+        const auto line = Sci(SCI_LINEFROMPOSITION, at);
+        const Position from = std::max<Position>(Sci(SCI_POSITIONFROMLINE, line),
+            at > 8192 ? Sci(SCI_POSITIONAFTER, at - 8193) : 0);
+        const Position end = Sci(SCI_GETLINEENDPOSITION, line);
+        const Position to = end > at + 8192 ? Sci(SCI_POSITIONBEFORE, at + 8193) : end;
+        if (at >= to || from > at)
+            return false;
+        std::string bytes(to - from + 1, '\0');
+        Sci_TextRangeFull range{{from, to}, bytes.data()};
+        if (Sci(SCI_GETTEXTRANGEFULL, 0, reinterpret_cast<LPARAM>(&range)) != to - from)
+            return false;
+        bytes.pop_back();
+        const auto view = std::string_view(bytes);
+        auto text = ToWide(view.substr(0, at - from));
+        const auto offset = text.size();
+        text += ToWide(view.substr(at - from));
+        destination = LinkAt(text, offset);
+    }
+    if (destination.empty())
+        return false;
+    const auto link = ResolveLink(destination, (recovered_ ? recoveredSource_ : FilePath()).parent_path());
+    if (!link)
+        return false;
+    if (!click) {
+        LinkHint(preview ? preview_->Pane() : editor_, link->destination);
+        SetCursor(LoadCursorW(nullptr, IDC_HAND));
+        return true;
+    }
+    LinkHint(nullptr, {});
+    bool opened = false;
+    if (link->kind == LinkKind::external) {
+        opened = reinterpret_cast<INT_PTR>(ShellExecuteW(Owner(), L"open", link->destination.c_str(),
+                                                        nullptr, nullptr, SW_SHOWNORMAL)) > 32;
+    } else if (link->kind == LinkKind::heading) {
+        headingSearch_.emplace(HeadingSearch{link->destination, Source(), {}, {}});
+        HeadingStep();
+        return true;
+    } else {
+        const Path path(link->destination);
+        std::error_code ec;
+        if (std::filesystem::is_regular_file(path, ec))
+            opened = SendMessageW(Owner(), editorOpenLocalLink, reinterpret_cast<WPARAM>(window),
+                                  reinterpret_cast<LPARAM>(&path)) != 0;
+    }
+    if (!opened)
+        Error(Tr(L"Cannot open this link."));
+    return true;
+} catch (...) {
+    return false;
+}
+
 LRESULT Editor::EditorInput(HWND control, UINT message, WPARAM wParam, LPARAM lParam) {
     const auto next = [&] { return DefSubclassProc(control, message, wParam, lParam); };
     if (message == WM_IME_STARTCOMPOSITION) {
@@ -603,6 +742,11 @@ LRESULT Editor::EditorInput(HWND control, UINT message, WPARAM wParam, LPARAM lP
     if ((imeComposing_ && !viewport_) || !editor_ || loading_.valid())
         return next();
 
+    if (!binarySize_ && (message == WM_LBUTTONDOWN || message == WM_MOUSEMOVE) && (wParam & MK_CONTROL) &&
+        FollowLink(false, message == WM_LBUTTONDOWN, lParam))
+        return 0;
+    if (message == WM_MOUSEMOVE && !linkHint_.empty())
+        LinkHint(nullptr, {});
     if (binarySize_ && (message == WM_MOUSEWHEEL ||
         (message == WM_KEYDOWN && (wParam == VK_PRIOR || wParam == VK_NEXT) && GetKeyState(VK_CONTROL) >= 0))) {
         if (message == WM_MOUSEWHEEL) {
@@ -1361,6 +1505,8 @@ void Editor::UpdateStatus() {
     for (std::size_t i = 0; i < labels.size(); ++i) {
         if (labels[i] != statusText_[i]) {
             statusText_[i] = std::move(labels[i]);
+            if (i == 0 && !linkHint_.empty())
+                continue;
             SendMessageW(status_, SB_SETTEXTW, i, reinterpret_cast<LPARAM>(statusText_[i].c_str()));
             SendMessageW(status_, SB_SETTIPTEXTW, i, reinterpret_cast<LPARAM>(statusText_[i].c_str()));
         }
@@ -1852,7 +1998,7 @@ Path Editor::ChoosePath(bool save, const Path& suggestion) {
     dialog.lStructSize = sizeof(dialog);
     dialog.hwndOwner = Owner();
     const auto filter = std::wstring(Tr(L"Text and source files")) + L'\0' +
-        L"*.txt;*.log;*.c;*.cpp;*.h;*.hpp;*.py;*.sh;*.js;*.json;*.xml" + L'\0' +
+        L"*.txt;*.log;*.c;*.cpp;*.h;*.hpp;*.py;*.sh;*.js;*.json;*.xml;*.ts;*.tsx;*.cs;*.go;*.rs;*.css;*.yaml;*.yml;*.toml;*.ini;*.md;*.html;*.sql;*.java;*.vb;*.ps1" + L'\0' +
         Tr(L"All files") + L'\0' + L"*.*" + L'\0';
     dialog.lpstrFilter = filter.c_str();
     dialog.nFilterIndex = 2;
@@ -2263,7 +2409,7 @@ void Editor::BeginFormat() {
     try {
         stopFormatting_ = std::stop_source{};
         formatting_ = std::async(std::launch::async, ::FormatDocument, language, FilePath(),
-                                std::string(pointer, length), eol, stopFormatting_.get_token());
+                                std::string(pointer, length), eol, stopFormatting_.get_token(), indentWidth_);
     } catch (const std::exception&) {
         Error(Tr(L"Could not start formatting."));
         return;
@@ -5032,6 +5178,11 @@ LRESULT Editor::Dispatch(UINT message, WPARAM wParam, LPARAM lParam) {
             }
         }
         return 0;
+    case markdownLink:
+        if (preview_ && !loading_.valid() && FollowLink(true, wParam == WM_LBUTTONDOWN, lParam))
+            return TRUE;
+        LinkHint(nullptr, {});
+        return FALSE;
     case markdownScroll:
         if (preview_ && reinterpret_cast<HWND>(wParam) == preview_->Pane() && !loading_.valid())
             ScrollFromPreview();
@@ -5177,6 +5328,12 @@ LRESULT Editor::Dispatch(UINT message, WPARAM wParam, LPARAM lParam) {
         if (wParam == markdownTimer && preview_ && !loading_.valid())
             preview_->Tick(storage_ ? storage_ : editor_, MarkdownTop(), settings_,
                            (recovered_ ? recoveredSource_ : FilePath()).parent_path());
+        else if (wParam == linkHintTimer) {
+            POINT pt{};
+            if (GetKeyState(VK_CONTROL) >= 0 || !GetCursorPos(&pt) || WindowFromPoint(pt) != linkControl_)
+                LinkHint(nullptr, {});
+        } else if (wParam == headingTimer && headingSearch_)
+            HeadingStep();
         else if (wParam == fileTimer)
             PollFile();
         else if (wParam == logStyleTimer)

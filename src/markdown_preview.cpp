@@ -1,5 +1,6 @@
 #include "markdown_preview.h"
 #include "localization.h"
+#include "text_link.h"
 #include "editor_tab.h"
 #include "Scintilla.h"
 
@@ -98,6 +99,9 @@ LRESULT CALLBACK DividerProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l, UINT_PTR, 
 }
 
 LRESULT CALLBACK PreviewProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l, UINT_PTR, DWORD_PTR) {
+    if ((msg == WM_LBUTTONDOWN || msg == WM_MOUSEMOVE) && (w & MK_CONTROL) &&
+        SendMessageW(GetParent(hwnd), markdownLink, msg, l))
+        return 0;
     if (msg == WM_MOUSEWHEEL && (GET_KEYSTATE_WPARAM(w) & MK_CONTROL))
         return SendMessageW(GetParent(GetParent(hwnd)), editorZoomWheel, 0, GET_WHEEL_DELTA_WPARAM(w));
     // The scroll range is an estimate until the last paragraph has been laid out.
@@ -272,7 +276,7 @@ void MarkdownPreview::Start(HWND source, MarkdownLocation top, const EditorSetti
                       (contrast.dwFlags & HCF_HIGHCONTRASTON);
     MarkdownStyle style{L"Times New Roman", settings.fontFace,
         MulDiv(settings.fontSize * 27, settings.zoomPercent, 1100), high,
-        widthTwips_, static_cast<int>(GetDpiForWindow(owner_)), directory, begin_ == 0, pictures_};
+        widthTwips_, static_cast<int>(GetDpiForWindow(owner_)), directory, begin_ == 0, pictures_, settings.chineseFontFace};
     stop_ = std::stop_source{};
     parsing_ = std::async(std::launch::async,
         [text = std::move(text), prefix, style = std::move(style), token = stop_.get_token()] {
@@ -321,7 +325,9 @@ void MarkdownPreview::Display(MarkdownPage page, MarkdownLocation top) {
     if (page.rtf.empty() || input.dwError) {
         Rich(WM_SETTEXT, 0, reinterpret_cast<LPARAM>(Tr(L"Markdown preview unavailable.")));
         page.anchors.clear();
+        page.links.clear();
     }
+    page_.links = std::move(page.links);
     page_.widthDependent = page.widthDependent;
     page_.anchors = std::move(page.anchors);
     Rich(EM_SETMODIFY, FALSE);
@@ -329,6 +335,33 @@ void MarkdownPreview::Display(MarkdownPage page, MarkdownLocation top) {
     Follow(top);
     Rich(WM_SETREDRAW, TRUE);
     InvalidateRect(pane_, nullptr, TRUE);
+}
+
+std::wstring MarkdownPreview::LinkAt(POINT pt) const {
+    if (pending_ || applying_ || parsing_.valid() || page_.anchors.empty())
+        return {};
+    POINTL point{pt.x, pt.y}, start{}, end{};
+    const auto pos = Rich(EM_CHARFROMPOS, 0, reinterpret_cast<LPARAM>(&point));
+    if (pos < 0)
+        return {};
+    Rich(EM_POSFROMCHAR, reinterpret_cast<WPARAM>(&start), pos);
+    Rich(EM_POSFROMCHAR, reinterpret_cast<WPARAM>(&end), pos + 1);
+    if (point.x < start.x || point.y < start.y ||
+        (end.y == start.y && point.x >= end.x) || (end.y != start.y && point.x - start.x > 32))
+        return {};
+    const auto target = page_.Link(static_cast<std::uint32_t>(pos));
+    if (!target.empty())
+        return ToWide(target);
+
+    // Raw URLs inside code blocks are not MD4C link spans.
+    const auto first = std::max<LRESULT>(0, pos - 2048);
+    std::wstring line(4098, L'\0');
+    TEXTRANGEW range{{static_cast<LONG>(first), static_cast<LONG>(pos + 2049)}, line.data()};
+    const auto count = Rich(EM_GETTEXTRANGE, 0, reinterpret_cast<LPARAM>(&range));
+    if (count <= 0)
+        return {};
+    line.resize(count);
+    return std::wstring(::LinkAt(line, pos - first));
 }
 
 bool MarkdownPreview::NeedsWindow(std::size_t byte) const {

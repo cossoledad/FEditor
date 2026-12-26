@@ -73,7 +73,7 @@ int main(int argc, char** argv) {
               GuessLanguage("Option Explicit\nSub Main()\nEnd Sub") == Language::visualBasic &&
               GuessLanguage("#!/usr/bin/env pwsh\nGet-ChildItem") == Language::powerShell,
               "A distinctive sample of an untitled file was not detected.");
-        Check(!CanFormat(Language::html) && !CanFormat(Language::sql) && !CanFormat(Language::java) &&
+        Check(!CanFormat(Language::html) && !CanFormat(Language::sql) && CanFormat(Language::java) &&
               !CanFormat(Language::visualBasic) && !CanFormat(Language::powerShell),
               "Adding highlighting made the formatter appear available for an unsupported language.");
         const auto expected = "{\r\n"
@@ -88,6 +88,24 @@ int main(int argc, char** argv) {
                               "        []\r\n"
                               "    ]\r\n"
                               "}";
+        Check(DetectLanguage("x.tsx") == Language::typeScript && DetectLanguage("x.CS") == Language::cSharp &&
+              DetectLanguage("x.rs") == Language::rust && DetectLanguage("x.go") == Language::go &&
+              DetectLanguage("x.css") == Language::css && DetectLanguage("x.YML") == Language::yaml &&
+              DetectLanguage("x.toml") == Language::toml && DetectLanguage("x.ini") == Language::ini,
+              "New extensions");
+        Check(GuessLanguage("fn main() {}") == Language::rust && GuessLanguage("using System;") == Language::cSharp &&
+              GuessLanguage("package main\nfunc main() {}") == Language::go &&
+              GuessLanguage("export interface Test {}") == Language::typeScript &&
+              GuessLanguage("name: test\nitems: []") == Language::yaml, "Pasted code");
+        const auto xml = FormatDocument(Language::xml, {}, "<r><a x='>'/><b>中<c/> 文&amp;</b><!-- > --></r>", "\r\n", {});
+        Check(xml.error.empty() && xml.text == "<r>\r\n    <a x='>'/>\r\n    <b>中<c/> 文&amp;</b>\r\n    <!-- > -->\r\n</r>" &&
+              FormatXml(xml.text, "\r\n", {}).text == xml.text, "XML indentation");
+        for (const auto inputXml : {"<a xml:space='preserve'><b/>  <c/></a>", "<a><![CDATA[x<y]]><b/></a>", "<a>   </a>"})
+            Check(FormatXml(inputXml, "\n", {}).text == inputXml, "Significant XML whitespace");
+        Check(!FormatXml("<a></b>", "\n", {}).error.empty() &&
+              !FormatXml("<!DOCTYPE a><a/>", "\n", {}).error.empty(), "Invalid XML or DTD accepted");
+        Check(FormatDocument(Language::json, {}, "[1]", "\n", {}, 2).text == "[\n  1\n]" &&
+              FormatXml("<a><b/></a>", "\n", {}, 2).text == "<a>\n  <b/>\n</a>", "Custom indentation");
         const auto formatted = FormatDocument(Language::json, {}, input, "\r\n", {});
         Check(formatted.error.empty() && formatted.text == expected, "JSON changed a token or line ending.");
         const auto again = FormatDocument(Language::json, {}, formatted.text, "\r\n", {});
@@ -113,12 +131,22 @@ int main(int argc, char** argv) {
         Check(cancelled.text.empty(), "Cancelled formatting returned output.");
 
         if (argc > 1 && std::string_view(argv[1]) == "--bundled-clang") {
+            for (const auto lang : {Language::java, Language::cSharp, Language::typeScript}) {
+                const auto inputCode = lang == Language::typeScript ? "const n:number=1;" : "class A{int n=1;}";
+                const auto formattedCode = FormatDocument(lang, {}, inputCode, "\n", {});
+                Check(formattedCode.error.empty() && formattedCode.text.find(" = 1;") != std::string::npos,
+                      "Bundled formatter language failed");
+            }
             const auto cpp = "int f( ){return 1;}\n";
             const auto language = GuessLanguage(cpp);
             CheckExternal(language, L"file.txt", cpp, "int f()\r\n{\r\n    return 1;\r\n}\r\n");
             const auto untitled = FormatDocument(language, {}, cpp, "\n", {});
             Check(untitled.error.empty() && untitled.text == "int f()\n{\n    return 1;\n}\n",
                   "Bundled clang-format did not format an untitled C++ document.");
+        } else if (argc > 1 && std::string_view(argv[1]) == "--go") {
+            CheckExternal(Language::go, L"demo.go", "package main\nvar x=1\n", "package main\r\n\r\nvar x = 1\r\n");
+        } else if (argc > 1 && std::string_view(argv[1]) == "--rust") {
+            CheckExternal(Language::rust, L"demo.rs", "fn main(){let x=1;}\n", "fn main() {\r\n    let x = 1;\r\n}\r\n");
         } else if (argc > 1) {
             CheckExternal(Language::c, L"file.c", "int f( ){return 1;}\n", "int f()\r\n{\r\n    return 1;\r\n}\r\n");
             CheckExternal(Language::cpp, L"file.cpp", "int f( ){return 1;}\n", "int f()\r\n{\r\n    return 1;\r\n}\r\n");

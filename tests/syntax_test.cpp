@@ -66,6 +66,14 @@ int main() {
         check(Language::java, "public class Demo {}", "public", SCE_C_WORD) &&
         check(Language::visualBasic, "Sub Main()\r\nEnd Sub", "Sub", SCE_B_KEYWORD) &&
         check(Language::powerShell, "Get-ChildItem $path", "Get-ChildItem", SCE_POWERSHELL_CMDLET) &&
+        check(Language::typeScript, "interface User {}", "interface", SCE_C_WORD) &&
+        check(Language::cSharp, "using System;", "using", SCE_C_WORD) &&
+        check(Language::go, "func main() {}", "func", SCE_C_WORD) &&
+        check(Language::rust, "fn main() {}", "fn", SCE_RUST_WORD) &&
+        check(Language::css, ".page { color: red; }", "page", SCE_CSS_CLASS) &&
+        check(Language::ini, "[editor]", "editor", SCE_PROPS_SECTION) &&
+        check(Language::yaml, "name: demo", "name", SCE_YAML_IDENTIFIER) &&
+        check(Language::toml, "[package]", "package", SCE_TOML_TABLE) &&
         check(Language::cpp, "std::vector<int> x;", "vector", SCE_C_WORD2) &&
         check(Language::cpp, "// std::vector<int> x;", "vector", SCE_C_COMMENTLINE);
     HIGHCONTRASTW contrast{sizeof(contrast)};

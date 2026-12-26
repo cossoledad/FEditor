@@ -1985,6 +1985,10 @@ LRESULT Workspace::Dispatch(UINT message, WPARAM wParam, LPARAM lParam) {
         break;
     }
     case WM_DROPFILES: Drop(reinterpret_cast<HDROP>(wParam)); return 0;
+    case editorOpenLocalLink:
+        if (active_ && reinterpret_cast<HWND>(wParam) == active_ && lParam)
+            return Open(*reinterpret_cast<const Path*>(lParam)) != nullptr;
+        return 0;
     case editorTabChanged: UpdateTab(reinterpret_cast<HWND>(wParam)); return 0;
     case draftProgress: FinishDrafts(false); return 0;
     case editorDraftChanged: draftsDirty_ = true; return 0;

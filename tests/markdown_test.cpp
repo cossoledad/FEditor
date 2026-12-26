@@ -1,4 +1,5 @@
 #include "editor_tab.h"
+#include "text_link.h"
 #include "Scintilla.h"
 #include "syntax.h"
 #include "markdown_preview.h"
@@ -170,6 +171,38 @@ int main() {
     sci(SCI_UNDO);
     CHECK(Wait([&] { return text() == preview; }));
 
+    // Hit-test real character coordinates in both controls. No external application is started.
+    const std::string linked = "[章节](#中文-title)\n\n中文\n换行\n\nEnglish\nwords\n\n"
+                               "A | B\n---|---\n1 | [内容](#中文-title)\n\n## 中文 Title\n";
+    set(linked);
+    CHECK(Wait([&] { return raw().find(L"中文 Title") != std::wstring::npos; }));
+    const auto rendered = raw();
+    CHECK(rendered.find(L"中文换行") != rendered.npos && rendered.find(L"English words") != rendered.npos);
+    const auto composed = RenderMarkdown(linked, style);
+    CHECK(composed.Link(static_cast<unsigned>(rendered.find(L"内容"))) == "#中文-title");
+    CHECK(composed.Link(0) == "#中文-title" && composed.Link(2).empty());
+    const auto heading = static_cast<LRESULT>(linked.find("##"));
+    sci(SCI_SETSAVEPOINT);
+    sci(SCI_EMPTYUNDOBUFFER);
+    const auto pointAt = MAKELPARAM(sci(SCI_POINTXFROMPOSITION, 0, 1) + 2, sci(SCI_POINTYFROMPOSITION, 0, 1) + 5);
+    sci(WM_LBUTTONDOWN, MK_CONTROL | MK_LBUTTON, pointAt);
+    sci(WM_LBUTTONUP, MK_CONTROL, pointAt);
+    CHECK(sci(SCI_GETCURRENTPOS) == heading);
+    sci(SCI_GOTOPOS, 0);
+    POINTL pos{};
+    rich(EM_POSFROMCHAR, reinterpret_cast<WPARAM>(&pos), 0);
+    const auto previewPoint = MAKELPARAM(pos.x + 2, pos.y + 5);
+    rich(WM_LBUTTONDOWN, MK_LBUTTON, previewPoint);
+    rich(WM_LBUTTONUP, 0, previewPoint);
+    CHECK(sci(SCI_GETCURRENTPOS) == 0);
+    rich(WM_LBUTTONDOWN, MK_CONTROL | MK_LBUTTON, previewPoint);
+    rich(WM_LBUTTONUP, MK_CONTROL, previewPoint);
+    CHECK(sci(SCI_GETCURRENTPOS) == heading && !sci(SCI_GETMODIFY) && !sci(SCI_CANUNDO));
+    set("[skip](#target)\n\n~~~cpp\n# Target\n~~~\n\n# Target");
+    CHECK(Wait([&] { return text().starts_with(L"skip"); }));
+    sci(WM_LBUTTONDOWN, MK_CONTROL | MK_LBUTTON, pointAt);
+    sci(WM_LBUTTONUP, MK_CONTROL, pointAt);
+    CHECK(sci(SCI_GETCURRENTPOS) == sci(SCI_GETLENGTH) - 8);
     std::string headings;
     for (int i = 0; i < 300; ++i)
         headings += "# Section " + std::to_string(i) + "\n";

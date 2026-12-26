@@ -8,6 +8,7 @@
 #include "markdown_fences.h"
 
 inline constexpr UINT markdownResize = WM_APP + 90;
+inline constexpr UINT markdownLink = WM_APP + 92;
 inline constexpr UINT markdownScroll = WM_APP + 91;
 inline constexpr UINT_PTR markdownTimer = 14;
 
@@ -34,6 +35,7 @@ public:
     void Tick(HWND source, MarkdownLocation top, const EditorSettings& settings, const std::filesystem::path& directory);
     void Follow(MarkdownLocation top);
     std::optional<MarkdownLocation> ReadScroll();
+    std::wstring LinkAt(POINT pt) const;
 
 private:
     HWND owner_, pane_ = nullptr, divider_ = nullptr;

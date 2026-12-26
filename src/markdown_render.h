@@ -14,6 +14,7 @@ struct MarkdownStyle {
     int widthTwips = 6400, dpi = 96;
     std::filesystem::path directory;
     bool firstPage = true, pictures = true;
+    std::wstring chineseFont = L"Microsoft YaHei";
 };
 
 struct MarkdownAnchor {
@@ -21,7 +22,14 @@ struct MarkdownAnchor {
 };
 
 // Relative UTF-8 source offsets and Rich Edit UTF-16 character positions.
+struct MarkdownLink {
+    std::uint32_t first, end;
+    std::string target;
+};
+
 struct MarkdownPage {
+    std::vector<MarkdownLink> links;
+    std::string_view Link(std::uint32_t character) const;
     std::string rtf;
     std::vector<MarkdownAnchor> anchors;
     bool widthDependent = false;
