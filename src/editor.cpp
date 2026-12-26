@@ -376,6 +376,9 @@ private:
     bool replaceVisible_ = false;
     bool highlighted_ = false;
     bool syntaxEnabled_ = false;
+    Language folding_ = Language::plain;
+    void Fold(Command command);
+    void Reveal(Position start, Position end);
     bool automaticSyntax_ = true;
     bool languageQueued_ = false;
     std::optional<bool> syntaxOverride_;
@@ -985,6 +988,10 @@ bool Editor::CreateControls() {
     Sci(SCI_SETMARGINMASKN, 1, 1);
     Sci(SCI_SETMARGINSENSITIVEN, 1, 1);
     Sci(SCI_SETMARGINCURSORN, 1, SC_CURSORARROW);
+    Sci(SCI_SETMARGINTYPEN, 2, SC_MARGIN_SYMBOL);
+    Sci(SCI_SETMARGINMASKN, 2, SC_MASK_FOLDERS);
+    Sci(SCI_SETMARGINSENSITIVEN, 2, 1);
+    Sci(SCI_SETMARGINCURSORN, 2, SC_CURSORARROW);
     Sci(SCI_SETMARGINWIDTHN, 2, 0);
     Sci(SCI_ASSIGNCMDKEY, 'Z' | ((SCMOD_CTRL | SCMOD_SHIFT) << 16), SCI_REDO);
     Sci(SCI_SETSCROLLWIDTHTRACKING, 1);
@@ -1521,6 +1528,7 @@ void Editor::UpdateMargin() {
     if (digits == marginDigits_)
         return;
     marginDigits_ = digits;
+    Sci(SCI_SETMARGINWIDTHN, 2, folding_ == Language::plain ? 0 : MulDiv(15, GetDpiForWindow(window), 96));
     Sci(SCI_SETMARGINWIDTHN, 1, binarySize_ ? 0 : MulDiv(12, GetDpiForWindow(window), 96));
     const auto sample = std::string(std::max(3, digits) + 1, '9');
     Sci(SCI_SETMARGINWIDTHN, 0, digits ? Sci(SCI_TEXTWIDTH, STYLE_LINENUMBER,
@@ -1641,6 +1649,8 @@ void Editor::UpdateMenu() {
     enable(formatDocument, formatReady);
     enable(toggleMarkdown, !loading_.valid() && !binarySize_ && document_.TextEncoding() != Encoding::mixedUtf8);
     CheckMenuItem(menu, toggleMarkdown, MF_BYCOMMAND | (previewEnabled_ ? MF_CHECKED : MF_UNCHECKED));
+    for (const auto id : {foldCurrent, expandCurrent, foldAll, expandAll})
+        enable(id, ready && folding_ != Language::plain && !filter_.Visible());
     enable(toggleSyntax, ready && !binarySize_ && language_ != Language::plain);
     enable(previousSection, (viewport_ || binarySize_) && topRow_ > 0);
     enable(nextSection, (viewport_ || binarySize_) && topRow_ < ScrollLimit(false));
@@ -1802,6 +1812,7 @@ void Editor::RestoreView(ViewPosition view) {
             restoreAnchor_ = ViewportRows::Location{line, view.left};
         RenderViewport();
     } else {
+        Reveal(start, end);
         Sci(SCI_SETSEL, start, end);
         if (!binarySize_)
             Sci(SCI_SCROLLVERTICAL, std::min<std::uint64_t>(view.top, Sci(SCI_GETLINECOUNT) - 1),
@@ -1971,6 +1982,7 @@ void Editor::SetLanguage(std::optional<Language> language) {
 }
 
 void Editor::ConfigureDocument() {
+    folding_ = Language::plain;
     navigation_ = {};
     undoGrouping_.Reset();
     Sci(SCI_SETCODEPAGE, SC_CP_UTF8);
@@ -2265,7 +2277,14 @@ void Editor::ConfigureSyntax() {
     // A plain document has no lexer to advance SCI_GETENDSTYLED. Repeated
     // idle styling after a long scroll would starve the UI's refresh timers.
     Sci(SCI_SETIDLESTYLING, syntaxEnabled_ && !viewport_ ? SC_IDLESTYLING_TOVISIBLE : SC_IDLESTYLING_NONE);
-    ApplySyntax(editor_, syntaxEnabled_ ? language_ : Language::plain);
+    const auto syntax = syntaxEnabled_ ? language_ : Language::plain;
+    const auto next = !viewport_ && !binarySize_ && SupportsFolding(syntax) ? syntax : Language::plain;
+    const bool keep = next != Language::plain && next == folding_;
+    if (!keep && folding_ != Language::plain)
+        Sci(SCI_FOLDALL, SC_FOLDACTION_EXPAND);
+    folding_ = next;
+    ApplySyntax(editor_, syntax, keep);
+    ConfigureFolding(editor_, folding_);
     if (syntaxEnabled_ && !viewport_ && Sci(SCI_GETLENGTH) <= languageSampleSize)
         Sci(SCI_COLOURISE, 0, -1);
     if (syntaxBuffer_)
@@ -3490,7 +3509,7 @@ void Editor::Highlight() {
     }
     RECT area{};
     GetClientRect(editor_, &area);
-    const auto margin = static_cast<int>(Sci(SCI_GETMARGINWIDTHN, 0) + Sci(SCI_GETMARGINWIDTHN, 1) + Sci(SCI_GETMARGINLEFT));
+    const auto margin = static_cast<int>(Sci(SCI_GETMARGINWIDTHN, 0) + Sci(SCI_GETMARGINWIDTHN, 1) + Sci(SCI_GETMARGINWIDTHN, 2) + Sci(SCI_GETMARGINLEFT));
     const auto deadline = Clock::now() + 12ms;
     int matches = 0;
     const auto highlightRange = [&](Position from, Position to) {
@@ -3535,18 +3554,16 @@ void Editor::Highlight() {
         highlightRange(from, to > from ? to : last);
         return;
     }
-    const auto after = std::min(lineCount, first + visible + 1);
-    const auto start = Sci(SCI_POSITIONFROMLINE, first);
-    const auto end = after == lineCount ? length : Sci(SCI_POSITIONFROMLINE, after);
-    if (start < 0 || end <= start)
-        return;
     const auto lineHeight = std::max<LRESULT>(1, Sci(SCI_TEXTHEIGHT, 0));
-    // Use per-row horizontal bounds for long rows to avoid searching their off-screen text.
-    for (auto line = first; line < after && Clock::now() < deadline; ++line) {
+    // Display rows can skip arbitrarily large collapsed ranges.
+    for (auto row = first; row <= first + visible && Clock::now() < deadline; ++row) {
+        const auto line = Sci(SCI_DOCLINEFROMVISIBLE, row);
+        if (line < 0 || line >= lineCount)
+            break;
         auto from = Sci(SCI_POSITIONFROMLINE, line);
         auto to = line + 1 == lineCount ? length : Sci(SCI_POSITIONFROMLINE, line + 1);
         if (to - from > searchBlock || Sci(SCI_GETXOFFSET) != 0) {
-            const auto y = static_cast<LPARAM>((line - first) * lineHeight + lineHeight / 2);
+            const auto y = static_cast<LPARAM>((row - first) * lineHeight + lineHeight / 2);
             const auto left = Sci(SCI_POSITIONFROMPOINT, margin, y);
             const auto right = Sci(SCI_POSITIONFROMPOINT, area.right - 1, y);
             const auto overlap = static_cast<Position>(query_.size()) * 4;
@@ -4066,8 +4083,44 @@ void Editor::UpdateBinaryMatchStatus() {
     UpdateStatus();
 }
 
+void Editor::Fold(Command command) {
+    const auto caret = Sci(SCI_GETCURRENTPOS);
+    auto line = Sci(SCI_LINEFROMPOSITION, caret);
+    if (command == foldAll || command == expandAll) {
+        Sci(SCI_FOLDALL, command == foldAll ? SC_FOLDACTION_CONTRACT_EVERY_LEVEL : SC_FOLDACTION_EXPAND);
+    } else {
+        // Resolve a body line to its closest containing block. Do not force
+        // a full-document lex just to toggle a fold under the caret.
+        const auto end = Sci(SCI_POSITIONFROMLINE, line + 1);
+        const auto styled = Sci(SCI_GETENDSTYLED);
+        if (styled < (end < 0 ? Sci(SCI_GETLENGTH) : end))
+            Sci(SCI_COLOURISE, styled, end);
+        auto header = line;
+        if (!(Sci(SCI_GETFOLDLEVEL, line) & SC_FOLDLEVELHEADERFLAG))
+            header = Sci(SCI_GETFOLDPARENT, line);
+        if (header < 0)
+            return;
+        Sci(SCI_FOLDLINE, header, command == foldCurrent ? SC_FOLDACTION_CONTRACT : SC_FOLDACTION_EXPAND);
+    }
+    while (line >= 0 && !Sci(SCI_GETLINEVISIBLE, line))
+        line = Sci(SCI_GETFOLDPARENT, line);
+    if (line >= 0 && line != Sci(SCI_LINEFROMPOSITION, caret))
+        Sci(SCI_GOTOPOS, Sci(SCI_GETLINEENDPOSITION, line));
+}
+
+void Editor::Reveal(Position start, Position end) {
+    if (folding_ == Language::plain)
+        return;
+    for (const auto position : {start, end}) {
+        const auto line = Sci(SCI_LINEFROMPOSITION, position);
+        if (!Sci(SCI_GETLINEVISIBLE, line))
+            Sci(SCI_ENSUREVISIBLE, line);
+    }
+}
+
 void Editor::ShowRange(Position start, Position end, bool reverse) {
     if (!viewport_) {
+        Reveal(start, end);
         Sci(SCI_SETSEL, reverse ? end : start, reverse ? start : end);
         Sci(SCI_SCROLLCARET);
         return;
@@ -4661,7 +4714,7 @@ PrintContent Editor::CapturePrintContent(std::wstring title, bool selectionOnly)
     };
     RECT client{};
     GetClientRect(editor_, &client);
-    content.gutter = dip(Sci(SCI_GETMARGINWIDTHN, 0) + Sci(SCI_GETMARGINWIDTHN, 1) + Sci(SCI_GETMARGINLEFT));
+    content.gutter = dip(Sci(SCI_GETMARGINWIDTHN, 0) + Sci(SCI_GETMARGINWIDTHN, 1) + Sci(SCI_GETMARGINWIDTHN, 2) + Sci(SCI_GETMARGINLEFT));
     content.width = std::max(1.0f, dip(client.right));
     content.lineHeight = std::max(1.0f, dip(Sci(SCI_TEXTHEIGHT, 0)));
     content.fontSize = (settings_.fontSize + static_cast<int>(Sci(SCI_GETZOOM))) * (96.0f / 72);
@@ -4907,6 +4960,11 @@ void Editor::CommandReceived(WORD command) {
         if (command == copy || command == selectAll || command == cut || command == paste ||
             command == undo || command == redo)
             return;
+    }
+    if (command >= foldCurrent && command <= expandAll) {
+        if (!loading_.valid() && !filter_.Visible() && folding_ != Language::plain)
+            Fold(static_cast<Command>(command));
+        return;
     }
     if (command == filterLines) {
         if (filter_.Visible()) {

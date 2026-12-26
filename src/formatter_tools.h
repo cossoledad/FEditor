@@ -3,6 +3,8 @@
 #include <atomic>
 #include <filesystem>
 #include <span>
+#include <vector>
+#include <string>
 #include <stop_token>
 #include <string_view>
 
@@ -10,25 +12,31 @@ namespace formatter {
 using Path = std::filesystem::path;
 
 struct Asset {
-    const wchar_t* url;
-    const char* sha256;
+    std::wstring url;
+    std::string sha256;
     unsigned bytes;
-    const wchar_t* member; // Empty for an uncompressed executable.
+    std::wstring member; // Empty for an uncompressed executable.
     Path FileName(const wchar_t* executable) const {
-        return *member ? Path(member).filename() : Path(executable);
+        return !member.empty() ? Path(member).filename() : Path(executable);
     }
 };
 
 struct Tool {
     const wchar_t* title;
     const wchar_t* executable;
-    std::span<const Asset> assets;
+    std::vector<Asset> assets;
+    std::string version; // Rust uses the matching stable toolchain version.
+    std::string component; // rustfmt has a separate version number.
     unsigned DownloadBytes() const;
     Path Directory() const;
     Path Installed() const;
 };
 
 std::span<const Tool> Tools();
+bool IsVersion(std::string_view version);
+bool Newer(std::string_view candidate, std::string_view current);
+bool IsDriver(std::wstring_view name);
+std::string InstalledVersion(const Tool& tool, std::string* component = nullptr); // Empty if absent, "?" if unmanaged.
 Path InstalledTool(std::wstring_view name);
 
 // Unique per download or invocation, always on the portable data volume.
@@ -44,5 +52,9 @@ public:
 
 bool VerifyFile(const Path& file, const Asset& asset, std::stop_token stop);
 enum class Result { busy, complete, cancelled, download, checksum, unpack, storage, systemTools };
+const wchar_t* ReleaseFeed(const Tool& tool);
+bool ParseRelease(Tool& tool, std::string_view body);
+Result CheckLatest(Tool& tool, std::stop_token stop);
+Result Uninstall(const Tool& tool);
 Result Install(const Tool& tool, std::atomic<unsigned>& received, std::stop_token stop);
 }

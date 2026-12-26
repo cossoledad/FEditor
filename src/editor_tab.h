@@ -29,7 +29,8 @@ enum Command : WORD {
     firstRecentFile = 1200, firstEditorZoom = 1300, editorZoomIn = 1320, editorZoomOut, resetEditorZoom, printSelectedText,
     compareDisk, quickTabs, navigateBack, navigateForward, temporaryReadOnly, manageSearch,
     pauseRecent, pauseSearch, preferSpaces, manualPreview, findFiles, nextFileHit, previousFileHit,
-    defaultCrLf, defaultCr, defaultLf, firstDefaultIndent = 1360, firstDefaultEncoding = 1380
+    defaultCrLf, defaultCr, defaultLf, foldCurrent, expandCurrent, foldAll, expandAll,
+    firstDefaultIndent = 1360, firstDefaultEncoding = 1380
 };
 
 static_assert(toggleMarkdown < firstOpenEncoding);

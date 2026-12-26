@@ -14,10 +14,43 @@ void Check(bool condition, const char* message) {
         throw std::runtime_error(message);
 }
 
-void TestPortableTools(bool download) {
+void TestCatalog() {
+    Check(Newer("1.10.0", "1.9.99") && !Newer("2.0", "2.0.0") && !IsVersion("1.3.2-beta") &&
+          !IsVersion("1.2/../file") && !IsVersion("0.1.2.3"), "Invalid version ordering");
+    const std::string hash(64, 'a');
+    const std::string github = R"({"tag_name":"v9.0.0","draft":false,"prerelease":false,"assets":[{"name":"shfmt_v9.0.0_windows_amd64.exe","size":256,"digest":"sha256:)" + hash + R"("}]})";
+    const std::string go = R"([{"version":"go8.12.0","stable":true,"files":[{"filename":"go8.12.0.windows-amd64.zip","size":100,"sha256":")" + hash + R"("}]}])";
+    for (int pass = 0; pass < 3; ++pass) {
+        auto shell = Tools()[1];
+        Check(ParseRelease(shell, github) && shell.version == "9.0.0" && shell.assets[0].bytes == 256,
+              "Release metadata rejected");
+        auto malformed = github;
+        malformed[malformed.find(hash)] = 'x';
+        Check(!ParseRelease(shell, malformed) && shell.version == "9.0.0", "Invalid digest accepted");
+        auto compiler = Tools()[2];
+        Check(ParseRelease(compiler, go) && compiler.version == "8.12.0", "Go metadata rejected");
+    }
+    auto rust = Tools().back();
+    const auto manifest = [&](std::string version) {
+        std::string text = "manifest-version = \"2\"\ndate = \"2026-12-22\"\n[pkg.rustfmt-preview]\nversion = \"2.2.1\"\n";
+        for (const std::string part : {"rustc", "rustfmt-preview"}) {
+            const auto stem = part == "rustc" ? "rustc-2.0.0" : "rustfmt-" + version;
+            text += "[pkg." + part + ".target.x86_64-pc-windows-msvc]\nurl = \"https://static.rust-lang.org/dist/2026-12-22/" +
+                    stem + "-x86_64-pc-windows-msvc.tar.gz\"\nhash = \"" + hash + "\"\n";
+        }
+        return text;
+    };
+    Check(!ParseRelease(rust, manifest("2.0.1")), "Mismatched Rust runtime accepted");
+    Check(ParseRelease(rust, manifest("2.0.0")) && rust.component == "2.2.1" &&
+          rust.assets.size() == 2 && rust.assets.front().member.ends_with(L"rustc_driver-*.dll"),
+          "Rust package not found");
+}
+
+void TestPortableTools(bool download, bool latest = false) {
+    TestCatalog();
     const auto tools = Tools();
     Check(tools.size() == 4, "Incomplete catalog");
-    for (const auto& tool : tools) {
+    for (auto tool : tools) {
         Check(tool.Installed().empty(), "Unexpected tool");
         for (const auto& file : tool.assets) {
             Check(std::wstring_view(file.url).starts_with(L"https://") && file.bytes > 0 &&
@@ -31,10 +64,15 @@ void TestPortableTools(bool download) {
         Check(Install(tool, received, cancel.get_token()) == Result::cancelled, "Ignored cancellation");
         if (download) {
             std::wcout << tool.executable << std::endl;
+            if (latest) {
+                tool.version = "0.0.1";
+                Check(CheckLatest(tool, {}) == Result::complete && tool.version != "0.0.1", "Update lookup failed");
+            }
             const auto status = Install(tool, received, {});
             if (status != Result::complete)
                 std::cerr << "Install status " << static_cast<int>(status) << ", bytes " << received << '\n';
             Check(status == Result::complete && received == tool.DownloadBytes(), "Download failed");
+            Check(InstalledVersion(tool) == tool.version, "Unknown version after installation");
             Check(InstalledTool(tool.executable) == tool.Directory() / tool.executable, "Tool not discovered");
         }
     }
@@ -71,6 +109,25 @@ void TestPortableTools(bool download) {
     std::filesystem::copy_file(ExecutablePath(), rust.Directory() / rust.executable);
     Check(rust.Installed().empty(), "Incomplete Rust installation exposed");
 
+    Check(InstalledVersion(rust) == "?" && Uninstall(rust) == Result::storage &&
+          std::filesystem::exists(rust.Directory() / rust.executable), "Removed unknown executable");
+
+    const auto& shell = tools[1];
+    const auto folder = shell.Directory();
+    std::filesystem::create_directory(folder);
+    const auto metadata = folder / "FEditor.version";
+    const auto exe = folder / shell.executable;
+    std::ofstream(exe) << "abc";
+    std::ofstream(metadata) << "2.0.0\nba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\n";
+    std::ofstream(folder / "notes.txt") << "user data";
+    Check(InstalledVersion(shell) == "2.0.0", "Installed version was confused with latest");
+    auto locked = CreateFileW(metadata.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    Check(locked != INVALID_HANDLE_VALUE, "Lock failed");
+    Check(Uninstall(shell) == Result::storage && std::filesystem::exists(exe), "Rollback failed");
+    CloseHandle(locked);
+    Check(Uninstall(shell) == Result::complete && !std::filesystem::exists(exe) &&
+          !std::filesystem::exists(metadata) && std::filesystem::exists(folder / "notes.txt") &&
+          Uninstall(shell) == Result::complete, "Uninstall changed unrelated files");
     const auto& python = tools.front();
     std::filesystem::create_directory(python.Directory());
     std::filesystem::copy_file(ExecutablePath(), python.Directory() / python.executable);
@@ -88,6 +145,19 @@ int wmain(int argc, wchar_t** argv) try {
             Path(temp) != Path(home) || Path(temp).parent_path() != exe.parent_path().parent_path())
             return 2;
         std::cout << "x = 1\n";
+        return 0;
+    }
+    if (argc == 2 && std::wstring_view(argv[1]) == L"--check") {
+        int failures = 0;
+        for (auto tool : Tools()) {
+            const auto status = CheckLatest(tool, {});
+            std::cout << tool.version << " " << int(status) << std::endl;
+            failures += status != Result::complete;
+        }
+        return failures;
+    }
+    if (argc == 2 && std::wstring_view(argv[1]) == L"--latest") {
+        TestPortableTools(true, true);
         return 0;
     }
     if (argc == 2 && std::wstring_view(argv[1]) == L"--download") {

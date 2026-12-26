@@ -185,6 +185,10 @@ HMENU WorkspaceMenu(HMENU& recent) {
                     {toggleMarkdown, Tr(L"Markdown Preview\tCtrl+Shift+V")}, {0, nullptr},
                     {previousSection, Tr(L"Scroll Up\tCtrl+Page Up")},
                     {nextSection, Tr(L"Scroll Down\tCtrl+Page Down")}});
+    const auto folds = CreatePopupMenu();
+    AddItems(folds, {{foldCurrent, Tr(L"Fold\tCtrl+Shift+[")}, {expandCurrent, Tr(L"Unfold\tCtrl+Shift+]")},
+                     {0, nullptr}, {foldAll, Tr(L"Fold All")}, {expandAll, Tr(L"Unfold All")}});
+    AddPopup(view, folds, Tr(L"Code Folding"));
     AddItems(view, {{0, nullptr}, {autoReload, Tr(L"Auto Reload")},
                     {followFile, Tr(L"Follow File End\tCtrl+Shift+L")},
                     {highlightLog, Tr(L"Highlight Logs")}, {0, nullptr}});
@@ -2181,6 +2185,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
         {FVIRTKEY | FCONTROL, VK_TAB, nextTab}, {FVIRTKEY | FCONTROL | FSHIFT, VK_TAB, previousTab},
         {FVIRTKEY | FCONTROL, 'S', saveFile}, {FVIRTKEY | FCONTROL | FSHIFT, 'S', saveFileAs},
         {FVIRTKEY | FCONTROL, 'P', printDocument}, {FVIRTKEY | FCONTROL, '0', resetEditorZoom},
+        {FVIRTKEY | FCONTROL | FSHIFT, VK_OEM_4, foldCurrent},
+        {FVIRTKEY | FCONTROL | FSHIFT, VK_OEM_6, expandCurrent},
         {FVIRTKEY | FCONTROL, VK_ADD, editorZoomIn}, {FVIRTKEY | FCONTROL, VK_SUBTRACT, editorZoomOut},
         {FVIRTKEY | FCONTROL, 'F', showFind}, {FVIRTKEY | FCONTROL, 'H', showReplace},
         {FVIRTKEY | FCONTROL, 'G', goToLine},

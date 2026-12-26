@@ -8,7 +8,9 @@
 #include "language_detection.h"
 
 const wchar_t* LanguageName(Language language);
-void ApplySyntax(HWND editor, Language language);
+void ApplySyntax(HWND editor, Language language, bool keepLexer = false);
+bool SupportsFolding(Language language);
+void ConfigureFolding(HWND editor, Language language);
 void HighlightMatchingBrackets(HWND editor, Language language);
 
 struct SnippetStyles {

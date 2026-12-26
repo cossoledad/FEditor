@@ -2,25 +2,28 @@
 #include "portable.h"
 
 #include <objbase.h>
+#include <array>
+#include <charconv>
+#include <fstream>
 #include <stdexcept>
 
 namespace formatter {
 namespace {
 // Windows x64 upstream release assets. Keep the rustc driver and rustfmt in lockstep.
 // List dependencies before the executable, which is published last.
-constexpr Asset ruff[]{
+const Asset ruff[]{
     {L"https://github.com/astral-sh/ruff/releases/download/0.17.8/ruff-x86_64-pc-windows-msvc.zip",
      "ed862f3aa59beac013c20006dc283b2b8db9ffe2eae04d2fbe36e2ada9c2bed0", 10436119, L"ruff.exe"}
 };
-constexpr Asset shfmt[]{
+const Asset shfmt[]{
     {L"https://github.com/mvdan/sh/releases/download/v3.15.0/shfmt_v3.15.0_windows_amd64.exe",
      "78a8d36b2e43fb791f47e34a8185f0252da0111dba89f86bc66482d0815859a5", 3917824, L""}
 };
-constexpr Asset gofmt[]{
+const Asset gofmt[]{
     {L"https://dl.google.com/go/go1.27.5.windows-amd64.zip",
      "d32fac0b088b92c35df5c230fd5e8a71f3b68c5196c5c53dd349cbcb989e1847", 79174232, L"go/bin/gofmt.exe"}
 };
-constexpr Asset rustfmt[]{
+const Asset rustfmt[]{
     {L"https://static.rust-lang.org/dist/2026-12-24/rustc-1.101.0-x86_64-pc-windows-msvc.tar.gz",
      "9531527060ef4ac0af7a7e72555f82b697be75ccb0930876adf3bdbfcd5745aa", 138142437,
      L"rustc-1.101.0-x86_64-pc-windows-msvc/rustc/bin/rustc_driver-b695d68a1764dd57.dll"},
@@ -28,11 +31,11 @@ constexpr Asset rustfmt[]{
      "5fdc6f91fa5b5a113bc846bb42ee8be958dcfcc57bf14f8615560ba1c046e0d9", 4154849,
      L"rustfmt-1.101.0-x86_64-pc-windows-msvc/rustfmt-preview/bin/rustfmt.exe"}
 };
-constexpr Tool tools[]{
-    {L"Python · Ruff 0.17.8", L"ruff.exe", ruff},
-    {L"Shell · shfmt 3.15.0", L"shfmt.exe", shfmt},
-    {L"Go · gofmt 1.27.5", L"gofmt.exe", gofmt},
-    {L"Rust · rustfmt (Rust 1.101.0)", L"rustfmt.exe", rustfmt}
+const Tool tools[]{
+    {L"Python · Ruff", L"ruff.exe", {std::begin(ruff), std::end(ruff)}, "0.17.8"},
+    {L"Shell · shfmt", L"shfmt.exe", {std::begin(shfmt), std::end(shfmt)}, "3.15.0"},
+    {L"Go · gofmt", L"gofmt.exe", {std::begin(gofmt), std::end(gofmt)}, "1.27.5"},
+    {L"Rust · rustfmt", L"rustfmt.exe", {std::begin(rustfmt), std::end(rustfmt)}, "1.101.0", "1.12.0"}
 };
 
 bool LocalEntry(const Path& path, bool directory) {
@@ -72,16 +75,59 @@ Path Tool::Directory() const {
     return root.empty() ? Path{} : root / Path(executable).stem();
 }
 
+bool IsDriver(std::wstring_view name) {
+    if (!name.starts_with(L"rustc_driver-") || !name.ends_with(L".dll"))
+        return false;
+    const auto id = name.substr(13, name.size() - 17);
+    return id.size() == 16 && id.find_first_not_of(L"0123456789abcdef") == id.npos;
+}
+
 Path Tool::Installed() const {
     const auto folder = Directory();
-    if (folder.empty() || !LocalEntry(folder, true))
+    if (folder.empty() || !LocalEntry(folder, true) || !LocalEntry(folder / executable, false))
         return {};
-    for (const auto& asset : assets) {
-        const auto file = folder / asset.FileName(executable);
-        if (!LocalEntry(file, false))
+    if (assets.size() > 1) {
+        // Rust ships a different versioned driver with each toolchain.
+        auto driver = assets.front().FileName(executable);
+        if (LocalEntry(folder / L"FEditor.version", false)) {
+            std::error_code ec;
+            if (std::filesystem::file_size(folder / L"FEditor.version", ec) > 256 || ec)
+                return {};
+            std::ifstream record(folder / L"FEditor.version");
+            std::string release, digest, name;
+            if (!(record >> release >> digest >> name) || !IsDriver(std::wstring(name.begin(), name.end())))
+                return {};
+            driver = name;
+        }
+        if (!LocalEntry(folder / driver, false))
             return {};
     }
     return folder / executable;
+}
+
+namespace {
+using Version = std::array<unsigned, 3>;
+Version ParseVersion(std::string_view text) {
+    Version version{};
+    for (unsigned i = 0; i < 3; ++i) {
+        auto end = text.find('.');
+        const auto part = text.substr(0, end);
+        if (part.empty() || part.size() > 6 || (part.size() > 1 && part.front() == '0') ||
+            part.find_first_not_of("0123456789") != part.npos)
+            return {};
+        std::from_chars(part.data(), part.data() + part.size(), version[i]);
+        if (end == text.npos)
+            return i ? version : Version{};
+        text.remove_prefix(end + 1);
+    }
+    return {};
+}
+}
+
+bool IsVersion(std::string_view version) { return ParseVersion(version) != Version{}; }
+
+bool Newer(std::string_view candidate, std::string_view current) {
+    return ParseVersion(candidate) > ParseVersion(current);
 }
 
 Path InstalledTool(std::wstring_view name) {
@@ -103,6 +149,8 @@ Scratch::Scratch() {
 }
 
 Scratch::~Scratch() {
+    if (path.empty())
+        return;
     std::error_code error;
     std::filesystem::remove_all(path, error);
 }

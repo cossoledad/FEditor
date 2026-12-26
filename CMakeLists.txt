@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(FEditor VERSION 1.3.3 LANGUAGES C CXX RC)
+project(FEditor VERSION 1.3.4 LANGUAGES C CXX RC)
 
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "Windows" OR NOT MSVC OR
    NOT CMAKE_CXX_COMPILER_ARCHITECTURE_ID STREQUAL "x64")
@@ -81,7 +81,7 @@ add_library(editor_core STATIC src/editor.cpp src/text_link.cpp src/item_picker.
     src/portable.cpp src/print_document.cpp src/system_print.cpp src/shell_integration.cpp src/text_viewport.cpp)
 target_include_directories(editor_core PRIVATE "${lexilla_SOURCE_DIR}/lexlib" assets)
 target_compile_options(editor_core PRIVATE /W4)
-add_executable(FEditor WIN32 src/workspace.cpp src/portable_update.cpp src/tool_download.cpp src/formatter_dialog.cpp
+add_executable(FEditor WIN32 src/workspace.cpp src/portable_update.cpp src/tool_download.cpp src/tool_catalog.cpp src/formatter_dialog.cpp
     src/editor.rc src/editor.manifest assets/feditor.ico)
 set_source_files_properties(src/editor.rc PROPERTIES OBJECT_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/assets/feditor.ico;${CMAKE_CURRENT_SOURCE_DIR}/src/portable_update.ps1")
@@ -193,7 +193,7 @@ if(BUILD_TESTING)
     target_link_libraries(syntax_test PRIVATE scintilla_win editor_lexers editor_localization d2d1 dwrite)
     add_test(NAME syntax_highlighting COMMAND syntax_test)
 
-    add_executable(formatter_tools_test tests/formatter_tools_test.cpp src/tool_download.cpp)
+    add_executable(formatter_tools_test tests/formatter_tools_test.cpp src/tool_download.cpp src/tool_catalog.cpp)
     target_include_directories(formatter_tools_test PRIVATE src)
     target_compile_options(formatter_tools_test PRIVATE /W4)
     target_link_libraries(formatter_tools_test PRIVATE editor_core bcrypt)

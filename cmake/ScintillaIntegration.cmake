@@ -24,6 +24,19 @@ foreach(entry "void Editor::SetLastXChosen() {" "void Editor::EnsureCaretVisible
     endif()
     string(REPLACE "${entry}" "${entry}\n\tif (GetClientRectangle().Empty())\n\t\treturn;" editor_source "${editor_source}")
 endforeach()
+# A whole-line deletion ending at the next visible header does not modify it.
+# Don't traverse that header's descendants and expand unrelated folds on undo.
+set(fold_boundary "Sci::Line lineLast = pdoc->SciLineFromPosition(mh.position+mh.length);")
+string(FIND "${editor_source}" "${fold_boundary}" fold_offset)
+if(fold_offset EQUAL -1)
+    message(FATAL_ERROR "Update the folding boundary hook for this Scintilla version.")
+endif()
+set(skip_next_block [=[
+                if (lineLast > lineOfPos && mh.position == pdoc->LineStart(lineOfPos) &&
+                    endNeedShown == pdoc->LineStart(lineLast) && pcs->GetVisible(lineLast))
+                    --lineLast;
+]=])
+string(REPLACE "${fold_boundary}" "${fold_boundary}\n${skip_next_block}" editor_source "${editor_source}")
 set(scintilla_editor "${CMAKE_CURRENT_BINARY_DIR}/FEditorScintillaEditor.cxx")
 file(CONFIGURE OUTPUT "${scintilla_editor}" CONTENT "${editor_source}" @ONLY)
 

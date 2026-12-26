@@ -361,10 +361,48 @@ SnippetStyles HighlightSnippet(Language language, std::string_view text) {
     return styles;
 }
 
-void ApplySyntax(HWND editor, Language language) {
+bool SupportsFolding(Language language) {
+    const auto lexer = Module(language);
+    return lexer == &lmCPP || lexer == &lmJSON || lexer == &lmXML || lexer == &lmHTML ||
+           lexer == &lmPython || lexer == &lmRust || lexer == &lmCss;
+}
+
+void ConfigureFolding(HWND editor, Language language) {
+    if (!SupportsFolding(language)) {
+        SendMessageW(editor, SCI_SETAUTOMATICFOLD, SC_AUTOMATICFOLD_NONE, 0);
+        return;
+    }
+    // Lexilla computes levels from token styles as it lexes changed lines.
+    // A display-only viewport must never become a separate folding document.
+    Property(editor, "fold");
+    if (Module(language) == &lmCPP)
+        Property(editor, "fold.at.else");
+    if (language == Language::xml || language == Language::html) {
+        Property(editor, "fold.html");
+        if (language == Language::xml)
+            Property(editor, "fold.xml.at.tag.open");
+    }
+    SendMessageW(editor, SCI_SETAUTOMATICFOLD,
+                 SC_AUTOMATICFOLD_SHOW | SC_AUTOMATICFOLD_CLICK | SC_AUTOMATICFOLD_CHANGE, 0);
+    SendMessageW(editor, SCI_FOLDDISPLAYTEXTSETSTYLE, SC_FOLDDISPLAYTEXT_STANDARD, 0);
+    SendMessageW(editor, SCI_SETDEFAULTFOLDDISPLAYTEXT, 0, reinterpret_cast<LPARAM>(" …"));
+    const auto color = HighContrast() ? GetSysColor(COLOR_WINDOWTEXT) : RGB(82, 100, 121);
+    SendMessageW(editor, SCI_STYLESETFORE, STYLE_FOLDDISPLAYTEXT, color);
+    for (int id = SC_MARKNUM_FOLDEREND; id <= SC_MARKNUM_FOLDEROPEN; ++id) {
+        const int shape = id == SC_MARKNUM_FOLDER || id == SC_MARKNUM_FOLDEREND ? SC_MARK_ARROW :
+            id == SC_MARKNUM_FOLDEROPEN || id == SC_MARKNUM_FOLDEROPENMID ? SC_MARK_ARROWDOWN : SC_MARK_EMPTY;
+        SendMessageW(editor, SCI_MARKERDEFINE, id, shape);
+        SendMessageW(editor, SCI_MARKERSETFORE, id, color);
+        SendMessageW(editor, SCI_MARKERSETBACK, id, color);
+    }
+}
+
+void ApplySyntax(HWND editor, Language language, bool keepLexer) {
     const auto module = Module(language);
-    SendMessageW(editor, SCI_SETILEXER, 0, module ? reinterpret_cast<LPARAM>(module->Create()) : 0);
-    SendMessageW(editor, SCI_CLEARDOCUMENTSTYLE, 0, 0);
+    if (!keepLexer) {
+        SendMessageW(editor, SCI_SETILEXER, 0, module ? reinterpret_cast<LPARAM>(module->Create()) : 0);
+        SendMessageW(editor, SCI_CLEARDOCUMENTSTYLE, 0, 0);
+    }
     SendMessageW(editor, SCI_STYLESETFORE, STYLE_DEFAULT, GetSysColor(COLOR_WINDOWTEXT));
     SendMessageW(editor, SCI_STYLESETBACK, STYLE_DEFAULT, GetSysColor(COLOR_WINDOW));
     SendMessageW(editor, SCI_STYLECLEARALL, 0, 0);
@@ -388,7 +426,7 @@ void ApplySyntax(HWND editor, Language language) {
     ConfigureTokens(editor, language, module);
     // Clearing styles marks every byte styled as zero. A lexer without a
     // keyword list (XML, JSON) won't reset that boundary by itself.
-    if (module)
+    if (module && !keepLexer)
         SendMessageW(editor, SCI_STARTSTYLING, 0, 0);
     if (highContrast) {
         for (int style = 0; style <= STYLE_MAX; ++style)

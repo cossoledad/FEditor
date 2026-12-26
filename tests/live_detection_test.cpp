@@ -169,6 +169,84 @@ int main() {
     CHECK(sci(SCI_GETLEXER) == SCLEX_JSON && title().ends_with(L".txt *"));
     sci(SCI_UNDO);
     CHECK(Wait([&] { return sci(SCI_GETLEXER) == SCLEX_XML && title() == file.filename().wstring(); }));
+    const auto header = [&](int n) { return (sci(SCI_GETFOLDLEVEL, n) & SC_FOLDLEVELHEADERFLAG) != 0; };
+    for (const auto& [language, source] : {
+        std::pair{Language::cpp, "void f() {\n if (x) {\n puts(\"}\"); // {\n }\n}\n// end"},
+        std::pair{Language::json, "{\n \"items\": [\n \"}]\", \"{\"\n ]\n}\n"},
+        std::pair{Language::xml, "<root>\n <items>\n <item a=\">\"/><!-- </items> -->\n </items>\n</root>\n"}}) {
+        paste(source);
+        SetEditorTabLanguage(tab, language);
+        sci(SCI_COLOURISE, 0, -1);
+        CHECK(sci(SCI_GETMARGINWIDTHN, 2) > 0 && header(0) && header(1) && !header(2));
+        CHECK(sci(SCI_GETLASTCHILD, 1, -1) == 3);
+        sci(SCI_GOTOPOS, sci(SCI_POSITIONFROMLINE, 2));
+        sci(SCI_SETSAVEPOINT);
+        command(toggleBookmark);
+        command(foldCurrent);
+        CHECK(!sci(SCI_GETLINEVISIBLE, 2) && sci(SCI_GETLINEVISIBLE, 4));
+        CHECK(sci(SCI_LINEFROMPOSITION, sci(SCI_GETCURRENTPOS)) == 1);
+        command(expandCurrent);
+        CHECK(sci(SCI_GETLINEVISIBLE, 2));
+        command(foldAll);
+        CHECK(!sci(SCI_GETLINEVISIBLE, 1));
+        command(expandCurrent);
+        CHECK(sci(SCI_GETLINEVISIBLE, 1) && !sci(SCI_GETLINEVISIBLE, 2));
+        command(nextBookmark);
+        CHECK(sci(SCI_GETLINEVISIBLE, 2) && sci(SCI_LINEFROMPOSITION, sci(SCI_GETCURRENTPOS)) == 2);
+        command(clearBookmarks);
+        command(foldAll);
+        command(expandAll);
+        CHECK(sci(SCI_GETLINEVISIBLE, 3) && !sci(SCI_GETMODIFY));
+        command(foldAll);
+        SetEditorTabLanguage(tab, Language::plain);
+        CHECK(sci(SCI_GETLINEVISIBLE, 3) && sci(SCI_GETMARGINWIDTHN, 2) == 0);
+    }
+    SetEditorTabLanguage(tab, Language::cpp);
+    paste("void f() {\n if (ok) {\n  first();\n } else {\n  second();\n }\n}\n");
+    sci(SCI_COLOURISE, 0, -1);
+    CHECK(header(0) && header(1) && header(3));
+    sci(SCI_GOTOPOS, sci(SCI_POSITIONFROMLINE, 1));
+    command(foldCurrent);
+    CHECK(!sci(SCI_GETLINEVISIBLE, 2) && sci(SCI_GETLINEVISIBLE, 3));
+    settings.fontSize += 1;
+    settings.lineNumbers = false;
+    ApplyEditorTabSettings(tab, settings);
+    CHECK(sci(SCI_GETMARGINWIDTHN, 2) && !sci(SCI_GETLINEVISIBLE, 2));
+    sci(SCI_INSERTTEXT, 0, reinterpret_cast<LPARAM>("// heading\n"));
+    sci(SCI_COLOURISE, 0, -1);
+    CHECK(header(2) && !sci(SCI_GETLINEVISIBLE, 3) && sci(SCI_GETLINEVISIBLE, 4));
+    sci(SCI_UNDO);
+    sci(SCI_COLOURISE, 0, -1);
+    CHECK(header(1) && !sci(SCI_GETLINEVISIBLE, 2));
+    // Removing a header must not strand its formerly hidden lines.
+    sci(SCI_DELETERANGE, sci(SCI_GETLINEENDPOSITION, 1) - 1, 1);
+    sci(SCI_COLOURISE, 0, -1);
+    CHECK(!header(1) && sci(SCI_GETLINEVISIBLE, 2));
+    SetEditorTabLanguage(tab, Language::json);
+    paste("{\n\"first\":[\n 1\n],\n\"last\":[\n \"target\"\n]\n}");
+    sci(SCI_COLOURISE, 0, -1);
+    sci(SCI_GOTOPOS, 0);
+    sci(SCI_EMPTYUNDOBUFFER);
+    command(foldAll);
+    UseEditorSearch(tab, {L"target"});
+    command(findNext);
+    CHECK(Wait([&] { return sci(SCI_GETLINEVISIBLE, 5) && sci(SCI_GETSELECTIONEND) - sci(SCI_GETSELECTIONSTART) == 6; }));
+    CHECK(!sci(SCI_GETLINEVISIBLE, 2) && !sci(SCI_CANUNDO));
+    command(hideFind);
+    for (const auto& item : {
+        Sample{Language::html, "<div>\n<span>test</span>\n</div>"},
+        Sample{Language::css, ".a {\n display: flex;\n}"},
+        Sample{Language::python, "def f():\n    return 42\n"},
+        Sample{Language::rust, "fn main() {\n let a = 0;\n}"},
+        Sample{Language::go, "func main() {\n println(1)\n}"}}) {
+        SetEditorTabLanguage(tab, item.lang);
+        paste(item.text);
+        sci(SCI_COLOURISE, 0, -1);
+        CHECK(header(0));
+        command(foldAll);
+        CHECK(!sci(SCI_GETLINEVISIBLE, 1));
+        command(expandAll);
+    }
     DestroyWindow(parent);
     Scintilla_ReleaseResources();
     return 0;
