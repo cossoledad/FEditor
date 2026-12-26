@@ -240,7 +240,7 @@ LoadResult LoadText(const std::filesystem::path& path, Loader loader,
         LineInfo lines;
         if (indexViewport)
             result.viewport = std::make_shared<TextViewportIndex>();
-        std::string buffer(chunkSize + 4, '\0');
+        std::string buffer(std::min<std::size_t>(chunkSize, result.source.version.size) + 4, '\0');
         std::size_t carry = 0;
         auto remaining = result.source.version.size;
         bool first = true;

@@ -28,7 +28,7 @@ enum Command : WORD {
     eolCrLf = 1160, eolLf, eolCr, languageAuto = 1170, firstLanguage,
     firstRecentFile = 1200, firstEditorZoom = 1300, editorZoomIn = 1320, editorZoomOut, resetEditorZoom, printSelectedText,
     compareDisk, quickTabs, navigateBack, navigateForward, temporaryReadOnly, manageSearch,
-    pauseRecent, pauseSearch, preferSpaces, manualPreview,
+    pauseRecent, pauseSearch, preferSpaces, manualPreview, findFiles, nextFileHit, previousFileHit,
     defaultCrLf, defaultCr, defaultLf, firstDefaultIndent = 1360, firstDefaultEncoding = 1380
 };
 
@@ -59,6 +59,12 @@ inline constexpr UINT editorWillClose = WM_APP + 10;
 inline constexpr UINT editorNewResults = WM_APP + 11;
 inline constexpr UINT editorCheckFile = WM_APP + 12;
 
+struct SearchBuffer;
+struct FileHit;
+enum class RevealResult { waiting, stale, shown };
+SearchBuffer EditorSearchBuffer(HWND tab);
+std::wstring EditorSearchSelection(HWND tab);
+RevealResult RevealEditorHit(HWND tab, const FileHit& hit);
 bool RegisterEditorTab(HINSTANCE instance);
 HWND CreateEditorTab(HWND parent, HINSTANCE instance, const EditorSettings& settings, unsigned untitledNumber);
 void OpenInEditorTab(HWND tab, const DocumentPath& file, OpenOptions options = {});

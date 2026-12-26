@@ -4,6 +4,7 @@
 #include "editor_fonts.h"
 #include "font_dialog.h"
 #include "item_picker.h"
+#include "file_search_window.h"
 
 #include <commctrl.h>
 #include <commdlg.h>
@@ -161,6 +162,8 @@ HMENU WorkspaceMenu(HMENU& recent) {
     AddItems(search, {{showFind, Tr(L"&Find…\tCtrl+F")}, {showReplace, Tr(L"&Replace…\tCtrl+H")},
                       {findNext, Tr(L"Find &Next\tF3")},
                       {findPrevious, Tr(L"Find &Previous\tShift+F3")}, {goToLine, Tr(L"&Go to Line / Byte Offset…\tCtrl+G")}});
+    AddItems(search, {{0, nullptr}, {findFiles, Tr(L"Find in Files…\tCtrl+Alt+F")},
+                      {nextFileHit, Tr(L"Next File Match\tF4")}, {previousFileHit, Tr(L"Previous File Match\tShift+F4")}});
     const auto marks = CreatePopupMenu();
     AddItems(marks, {{toggleBookmark, Tr(L"Toggle Bookmark\tCtrl+F2")},
                      {nextBookmark, Tr(L"Next Bookmark\tF2")},
@@ -358,16 +361,19 @@ public:
     HINSTANCE instance = nullptr;
     HWND window = nullptr;
     HWND Active() const { return active_; }
+    bool SearchMessage(MSG& message) { return fileSearch_.Translate(message); }
     static Workspace* FromWindow(HWND window);
     static Workspace* New(HINSTANCE instance, POINT position, SIZE size, const Workspace* source = nullptr);
     bool CancelTabDrag();
     LRESULT Dispatch(UINT message, WPARAM wParam, LPARAM lParam);
-    HWND Open(const Path& path, OpenOptions options = {});
+    HWND Open(const Path& path, OpenOptions options = {}, const FileSnapshot* expected = nullptr);
     HMENU BuildMenu() { return WorkspaceMenu(recentMenu_); }
     void RecoverDrafts();
 
 private:
     bool createInitialTab_ = true;
+    FileSearchWindow fileSearch_;
+    void ShowFileSearch();
     HWND tabBar_ = nullptr;
     HWND addButton_ = nullptr;
     HFONT font_ = nullptr;
@@ -524,9 +530,9 @@ HWND Workspace::FindOpenTab(const DocumentPath& file) const {
     return existing == tabs_.end() ? nullptr : *existing;
 }
 
-HWND Workspace::Open(const Path& path, OpenOptions options) {
+HWND Workspace::Open(const Path& path, OpenOptions options, const FileSnapshot* expected) {
     const auto file = DocumentPath::Inspect(path);
-    if (file.path.empty())
+    if (file.path.empty() || (expected && !expected->Matches(file.snapshot)))
         return nullptr;
     for (const auto workspace : workspaces) {
         const auto existing = workspace->FindOpenTab(file);
@@ -1246,6 +1252,8 @@ void Workspace::CommandReceived(WORD command) {
     case chooseEditorFont: ChooseEditorFont(); return;
     case openHistory: ShowOpenHistory(); return;
     case quickTabs: SwitchTab(); return;
+    case findFiles: ShowFileSearch(); return;
+    case nextFileHit: case previousFileHit: fileSearch_.Step(command == previousFileHit); return;
     case manageSearch: ShowSearchHistory(); return;
     case checkForUpdates: CheckForUpdates(); return;
     case uiSystem:
@@ -1357,6 +1365,7 @@ void Workspace::SetLanguagePreference(UiLanguage language) {
 }
 
 void Workspace::Relocalize() {
+    fileSearch_.Localize();
     const auto old = GetMenu(window);
     SetMenu(window, BuildMenu());
     DestroyMenu(old);
@@ -1456,6 +1465,37 @@ void Workspace::ShowTabMenu() {
     DestroyMenu(menu);
     if (command)
         CommandReceived(static_cast<WORD>(command));
+}
+
+void Workspace::ShowFileSearch() {
+    const auto directory = active_ ? EditorTabSession(active_).path.parent_path() : Path{};
+    fileSearch_.Show(window, active_ ? EditorSearchSelection(active_) : std::wstring{}, directory,
+        [this](bool folder) {
+            std::vector<SearchBuffer> buffers;
+            for (const auto workspace : workspaces) {
+                if (!folder && workspace != this)
+                    continue;
+                for (const auto tab : workspace->tabs_)
+                    buffers.push_back(EditorSearchBuffer(tab));
+            }
+            return buffers;
+        },
+        [this](const SearchTarget& target) -> HWND {
+            if (!target.tab)
+                return Open(target.path, {}, &target.version);
+            for (const auto workspace : workspaces) {
+                if (std::ranges::find(workspace->tabs_, target.tab) != workspace->tabs_.end()) {
+                    if (workspace != this) {
+                        if (IsIconic(workspace->window))
+                            ShowWindow(workspace->window, SW_RESTORE);
+                        SetForegroundWindow(workspace->window);
+                    }
+                    workspace->Activate(target.tab);
+                    return target.tab;
+                }
+            }
+            return nullptr;
+        });
 }
 
 void Workspace::SwitchTab() {
@@ -2078,7 +2118,7 @@ Workspace* Workspace::New(HINSTANCE instance, POINT position, SIZE size, const W
 }
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
-    const INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_BAR_CLASSES | ICC_STANDARD_CLASSES | ICC_TAB_CLASSES};
+    const INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_BAR_CLASSES | ICC_STANDARD_CLASSES | ICC_TAB_CLASSES | ICC_LISTVIEW_CLASSES};
     if (!InitCommonControlsEx(&controls) || !Scintilla_RegisterClasses(instance) || !RegisterEditorTab(instance))
         return 1;
     std::vector<std::wstring> arguments;
@@ -2115,6 +2155,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
         app->Open(file);
 
     ACCEL shortcuts[] = {
+        {FVIRTKEY | FCONTROL | FALT, 'F', findFiles},
+        {FVIRTKEY, VK_F4, nextFileHit}, {FVIRTKEY | FSHIFT, VK_F4, previousFileHit},
         {FVIRTKEY | FCONTROL | FSHIFT, 'A', quickTabs},
         {FVIRTKEY | FALT, VK_LEFT, navigateBack}, {FVIRTKEY | FALT, VK_RIGHT, navigateForward},
         {FVIRTKEY | FCONTROL | FSHIFT, 'V', toggleMarkdown},
@@ -2146,6 +2188,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
         const auto owner = GetAncestor(message.hwnd, GA_ROOTOWNER);
         const auto target = std::ranges::find(workspaces, owner, &Workspace::window);
         const auto workspace = target == workspaces.end() ? nullptr : *target;
+        if (workspace && workspace->SearchMessage(message))
+            continue;
         if (workspace && message.message == WM_KEYDOWN && message.wParam == VK_ESCAPE && workspace->CancelTabDrag())
             continue;
         if (!workspace || (!NavigateEditorTab(workspace->Active(), message) &&

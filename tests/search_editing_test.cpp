@@ -173,6 +173,25 @@ void TestLargePatternResults() {
               compressed.LowerBound(hit->begin) == i && compressed.LowerBound(hit->begin + 1) == i + 1,
               "Compressed match block or its unsealed tail lost an offset.");
     }
+    // One bitmap, paired bitmaps, varints, stride runs, and cross-chunk words.
+    SearchMatches dense;
+    reference.clear();
+    std::size_t byte = 4;
+    for (std::size_t i = 0; i < 172319; ++i) {
+        const auto kind = (i / 256) % 5;
+        const auto width = kind == 0 ? 1 : kind == 1 ? i % 4 : kind == 2 ? 0 : kind == 3 ? 3 : i % 8;
+        reference.push_back({byte, byte + width});
+        byte += kind == 3 ? 6 : kind == 4 ? 500 + i % 8 : width + 1 + i % 3;
+    }
+    dense.Append(reference);
+    for (std::size_t i = 0; i < reference.size(); ++i) {
+        const auto actual = dense.At(i);
+        const auto want = reference[i];
+        Check(actual && actual->begin == want.begin && actual->end == want.end &&
+              dense.LowerBound(want.begin) == i && dense.LowerBound(want.begin + 1) == i + 1,
+              "Dense rank or select crossed a block or chunk boundary.");
+    }
+    Check(!dense.At(reference.size()) && dense.LowerBound(byte + 1) == reference.size(), "Invalid dense tail");
     SearchMatches frequent;
     const auto repeated = std::string("Ab\nab\nab\nab\naB\nab\n") + std::string(1024 * 1024, 'x') + "ab\n";
     Check(ScanPattern(repeated, R"(ab\R)", false, frequent, {}, 76) == PatternScanState::complete &&

@@ -27,6 +27,7 @@
 #include "background_writer.h"
 #include "editor_tab.h"
 #include "compare_window.h"
+#include "file_search.h"
 #include "navigation_history.h"
 #include "markdown_preview.h"
 #include "bookmarks.h"
@@ -247,6 +248,9 @@ public:
     }
     bool FlushSave() { return !saving_.Running() || FinishSave(true); }
     SessionTab Session() const;
+    SearchBuffer SearchInput() const;
+    RevealResult RevealHit(const FileHit& hit);
+    std::wstring SearchSelection() { return !loading_.valid() && !binarySize_ ? SelectedFindText() : std::wstring{}; }
     RecoveryDraft CaptureDraft(const SessionStore& store);
     void RestoreView(ViewPosition view);
     void DraftWarning(bool failed) { draftWarning_ = failed; UpdateStatus(); }
@@ -1657,6 +1661,44 @@ void Editor::RestoreView(ViewPosition view) {
         Sci(SCI_SETXOFFSET, std::min<std::uint64_t>(view.left, INT_MAX));
     }
     UpdateStatus();
+}
+
+SearchBuffer Editor::SearchInput() const {
+    SearchBuffer buffer;
+    auto& target = buffer.target;
+    target.path = loading_.valid() ? document_.PendingPath() : FilePath();
+    target.label = target.path.empty() ? UntitledName() : target.path.filename().wstring();
+    target.tab = window;
+    target.document = documentId_;
+    target.revision = *revision_;
+    target.encoding = document_.TextEncoding();
+    if (!loading_.valid() && !binarySize_ && target.encoding != Encoding::mixedUtf8)
+        buffer.text = Source();
+    return buffer;
+}
+
+RevealResult Editor::RevealHit(const FileHit& hit) {
+    const auto& target = hit.target;
+    if (loading_.valid())
+        return RevealResult::waiting;
+    // Never apply an old byte range to a new revision, even if Windows
+    // has recycled a closed tab's HWND or a path now names another file.
+    if (target.tab) {
+        if (target.tab != window || target.document != documentId_ || target.revision != *revision_)
+            return RevealResult::stale;
+    } else if (Dirty() || !target.version.Matches(document_.Current().snapshot) ||
+               target.encoding != document_.TextEncoding() || external_ != DiskChange::unchanged ||
+               (reloadEnabled_ && !target.version.Matches(logCursor_.source))) {
+        return RevealResult::stale;
+    }
+    if (binarySize_ || hit.range.end > static_cast<std::size_t>(Doc(SCI_GETLENGTH)))
+        return RevealResult::stale;
+    StopFind();
+    pendingPatternNavigation_.reset();
+    filter_.Close();
+    JumpRange(hit.range.begin, hit.range.end);
+    SetFocus(editor_);
+    return RevealResult::shown;
 }
 
 SessionTab Editor::Session() const {
@@ -5254,6 +5296,24 @@ void OpenInEditorTab(HWND tab, const DocumentPath& file, OpenOptions options) {
 bool EditorTabMatchesFile(HWND tab, const DocumentPath& file) {
     const auto editor = TabController(tab);
     return editor && editor->MatchesFile(file);
+}
+
+SearchBuffer EditorSearchBuffer(HWND tab) {
+    return TabController(tab)->SearchInput();
+}
+
+std::wstring EditorSearchSelection(HWND tab) {
+    return TabController(tab)->SearchSelection();
+}
+
+RevealResult RevealEditorHit(HWND tab, const FileHit& hit) {
+    wchar_t name[64]{};
+    if (!tab || GetWindowThreadProcessId(tab, nullptr) != GetCurrentThreadId() ||
+        !GetClassNameW(tab, name, 64) || lstrcmpW(name, windowClass))
+        return RevealResult::stale;
+    if (const auto editor = TabController(tab))
+        return editor->RevealHit(hit);
+    return RevealResult::stale;
 }
 
 SessionTab EditorTabSession(HWND tab) {

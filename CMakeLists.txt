@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(FEditor VERSION 1.2.5 LANGUAGES C CXX RC)
+project(FEditor VERSION 1.3.0 LANGUAGES C CXX RC)
 
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "Windows" OR NOT MSVC OR
    NOT CMAKE_CXX_COMPILER_ARCHITECTURE_ID STREQUAL "x64")
@@ -71,7 +71,7 @@ target_include_directories(editor_lexers PUBLIC "${lexilla_SOURCE_DIR}/include"
     PRIVATE "${lexilla_SOURCE_DIR}/lexlib" "${scintilla_SOURCE_DIR}/include")
 
 add_library(editor_localization STATIC src/localization.cpp)
-add_library(editor_core STATIC src/editor.cpp src/item_picker.cpp
+add_library(editor_core STATIC src/editor.cpp src/item_picker.cpp src/file_search.cpp src/file_search_window.cpp
     src/markdown_render.cpp src/markdown_preview.cpp src/markdown_image.cpp src/markdown_fences.cpp
      src/file_compare.cpp src/compare_window.cpp src/replacement_plan.cpp src/log_analysis.cpp src/file_monitor.cpp src/line_edit.cpp src/match_list.cpp src/editor_settings.cpp src/font_dialog.cpp src/owned_window_chrome.cpp
     src/document_file.cpp src/file_version.cpp src/text_io.cpp src/binary_view.cpp src/session_store.cpp
@@ -95,6 +95,14 @@ include(cmake/BundleClangFormat.cmake)
 
 include(CTest)
 if(BUILD_TESTING)
+    add_executable(file_search_test tests/file_search_test.cpp src/editor.rc src/editor.manifest)
+    target_include_directories(file_search_test PRIVATE src assets)
+    target_compile_definitions(file_search_test PRIVATE $<TARGET_PROPERTY:FEditor,COMPILE_DEFINITIONS>)
+    target_link_libraries(file_search_test PRIVATE editor_core)
+    target_compile_options(file_search_test PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/W4>)
+    add_test(NAME file_search_and_navigation COMMAND file_search_test)
+    set_tests_properties(file_search_and_navigation PROPERTIES TIMEOUT 40)
+
     add_executable(workflow_test tests/workflow_test.cpp src/editor.rc src/editor.manifest)
     target_include_directories(workflow_test PRIVATE src assets)
     target_compile_definitions(workflow_test PRIVATE $<TARGET_PROPERTY:FEditor,COMPILE_DEFINITIONS>)
