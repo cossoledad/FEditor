@@ -73,7 +73,7 @@ int main(int argc, char** argv) {
               GuessLanguage("Option Explicit\nSub Main()\nEnd Sub") == Language::visualBasic &&
               GuessLanguage("#!/usr/bin/env pwsh\nGet-ChildItem") == Language::powerShell,
               "A distinctive sample of an untitled file was not detected.");
-        Check(!CanFormat(Language::html) && !CanFormat(Language::sql) && CanFormat(Language::java) &&
+        Check(CanFormat(Language::html) && CanFormat(Language::sql) && CanFormat(Language::java) &&
               !CanFormat(Language::visualBasic) && !CanFormat(Language::powerShell),
               "Adding highlighting made the formatter appear available for an unsupported language.");
         const auto expected = "{\r\n"

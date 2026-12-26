@@ -427,7 +427,7 @@ std::string NormalizeLineEndings(std::string text, std::string_view eol) {
 }
 
 bool CanFormat(Language language) {
-    return language == Language::c || language == Language::cpp || language == Language::javascript ||
+    return HasLayoutFormatter(language) || language == Language::c || language == Language::cpp || language == Language::javascript ||
            language == Language::python || language == Language::bash || language == Language::json ||
            language == Language::typeScript || language == Language::java || language == Language::cSharp ||
            language == Language::xml || language == Language::go || language == Language::rust;
@@ -445,6 +445,8 @@ FormatResult FormatDocument(Language language, const Path& path, std::string tex
                 return {std::move(text), {}};
             return {JsonFormatter(text, eol, stop, indent).Run(), {}};
         }
+        if (HasLayoutFormatter(language))
+            return FormatLayout(language, text, eol, stop, indent);
         if (language == Language::xml)
             return FormatXml(text, eol, stop, indent);
         std::wstring_view tool;

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(FEditor VERSION 1.3.1 LANGUAGES C CXX RC)
+project(FEditor VERSION 1.3.2 LANGUAGES C CXX RC)
 
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "Windows" OR NOT MSVC OR
    NOT CMAKE_CXX_COMPILER_ARCHITECTURE_ID STREQUAL "x64")
@@ -71,11 +71,13 @@ target_include_directories(editor_lexers PUBLIC "${lexilla_SOURCE_DIR}/include"
     PRIVATE "${lexilla_SOURCE_DIR}/lexlib" "${scintilla_SOURCE_DIR}/include")
 
 add_library(editor_localization STATIC src/localization.cpp)
+set(formatter_sources src/document_format.cpp src/xml_format.cpp src/layout_format.cpp
+    src/config_format.cpp src/web_format.cpp src/sql_format.cpp)
 add_library(editor_core STATIC src/editor.cpp src/text_link.cpp src/item_picker.cpp src/file_search.cpp src/file_search_window.cpp
     src/markdown_render.cpp src/markdown_preview.cpp src/markdown_image.cpp src/markdown_fences.cpp
      src/file_compare.cpp src/compare_window.cpp src/replacement_plan.cpp src/log_analysis.cpp src/file_monitor.cpp src/line_edit.cpp src/match_list.cpp src/editor_settings.cpp src/font_dialog.cpp src/owned_window_chrome.cpp
     src/document_file.cpp src/file_version.cpp src/text_io.cpp src/binary_view.cpp src/session_store.cpp
-    src/language_detection.cpp src/syntax.cpp src/document_format.cpp src/xml_format.cpp src/search_pattern.cpp src/multiline_regex.cpp src/search_matches.cpp
+    src/language_detection.cpp src/syntax.cpp ${formatter_sources} src/search_pattern.cpp src/multiline_regex.cpp src/search_matches.cpp
     src/portable.cpp src/print_document.cpp src/system_print.cpp src/shell_integration.cpp src/text_viewport.cpp)
 target_include_directories(editor_core PRIVATE "${lexilla_SOURCE_DIR}/lexlib" assets)
 target_compile_options(editor_core PRIVATE /W4)
@@ -191,7 +193,13 @@ if(BUILD_TESTING)
     target_link_libraries(syntax_test PRIVATE scintilla_win editor_lexers editor_localization d2d1 dwrite)
     add_test(NAME syntax_highlighting COMMAND syntax_test)
 
-    add_executable(document_format_test tests/document_format_test.cpp src/document_format.cpp src/xml_format.cpp src/language_detection.cpp)
+    add_executable(layout_format_test tests/layout_format_test.cpp)
+    target_include_directories(layout_format_test PRIVATE src)
+    target_compile_options(layout_format_test PRIVATE /W4)
+    target_link_libraries(layout_format_test PRIVATE editor_core)
+    add_test(NAME builtin_formatters COMMAND layout_format_test)
+
+    add_executable(document_format_test tests/document_format_test.cpp ${formatter_sources} src/language_detection.cpp)
     target_include_directories(document_format_test PRIVATE src)
     target_compile_options(document_format_test PRIVATE /W4)
     target_link_libraries(document_format_test PRIVATE editor_localization ole32 xmllite shlwapi)

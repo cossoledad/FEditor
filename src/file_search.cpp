@@ -2,7 +2,7 @@
 #include "localization.h"
 #include "ILoader.h"
 #include "Scintilla.h"
-#include <objbase.h>
+#include "scratch_text.h"
 #include <algorithm>
 #include <array>
 #include <cstring>
@@ -61,61 +61,13 @@ bool Matches(const std::vector<std::wstring>& masks, const Path& relative) {
     });
 }
 
-// Scratch files have no durable name after the last handle closes.
-FileHandle Scratch() {
-    GUID id{};
-    wchar_t name[40]{};
-    if (FAILED(CoCreateGuid(&id)) || !StringFromGUID2(id, name, 40))
-        throw std::runtime_error("Temporary name");
-    const auto path = std::filesystem::temp_directory_path() / (std::wstring(L"feditor-") + name + L".tmp");
-    FileHandle file(CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, CREATE_NEW,
-                                FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr));
-    if (file.get() == INVALID_HANDLE_VALUE)
-        throw std::runtime_error("Temporary file");
-    return file;
-}
-
-void Write(HANDLE file, const void* data, DWORD size) {
-    DWORD written;
-    if (!WriteFile(file, data, size, &written, nullptr) || written != size)
-        throw std::runtime_error("Temporary write");
-}
-
-// PCRE2 needs a contiguous subject for arbitrary lookbehind and multiline
-// expressions. Keep small inputs in RAM and map larger decoded snapshots.
-class Subject final : public Scintilla::ILoader {
-    std::string bytes_;
-    FileHandle file_, mapping_;
-    const char* view_ = nullptr;
-    std::size_t length_ = 0;
+class Subject final : public Scintilla::ILoader, public ScratchText {
 public:
-    ~Subject() {
-        if (view_)
-            UnmapViewOfFile(view_);
-    }
     int SCI_METHOD Release() override { return 0; } // Borrowed by LoadText.
     void* SCI_METHOD ConvertToDocument() override { return nullptr; }
     int SCI_METHOD AddData(const char* data, Sci_Position count) override {
-        if (!file_ && length_ + count > 2 * 1024 * 1024) {
-            file_ = Scratch();
-            Write(file_.get(), bytes_.data(), static_cast<DWORD>(bytes_.size()));
-            std::string{}.swap(bytes_);
-        }
-        if (file_)
-            Write(file_.get(), data, static_cast<DWORD>(count));
-        else
-            bytes_.append(data, count);
-        length_ += count;
+        Append({data, static_cast<std::size_t>(count)});
         return SC_STATUS_OK;
-    }
-
-    std::string_view Text() {
-        if (!file_)
-            return bytes_;
-        mapping_.reset(CreateFileMappingW(file_.get(), nullptr, PAGE_READONLY, 0, 0, nullptr));
-        if (!mapping_ || !(view_ = static_cast<const char*>(MapViewOfFile(mapping_.get(), FILE_MAP_READ, 0, 0, 0))))
-            throw std::runtime_error("Temporary mapping");
-        return {view_, length_};
     }
 };
 
@@ -163,8 +115,8 @@ public:
     }
     void Seal() {
         if (!file_)
-            file_ = Scratch();
-        Write(file_.get(), memory_.back()->data(), pageSize);
+            file_ = OpenScratchFile();
+        WriteScratch(file_.get(), memory_.back()->data(), pageSize);
     }
     static bool Full(std::size_t size) { return size > hot * 512 && !(size % 512); }
     void DropTail() { memory_.pop_back(); }

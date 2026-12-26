@@ -379,6 +379,7 @@
     {L"Find in Files…\tCtrl+Alt+F", L"多文件查找…\tCtrl+Alt+F"},
     {L"Next File Match\tF4", L"下一处多文件匹配\tF4"},
     {L"Previous File Match\tShift+F4", L"上一处多文件匹配\tShift+F4"},
+    {L"Formatting stopped. Check quotes, comments and delimiters.", L"格式化已停止，请检查引号、注释和分隔符。"},
     {L"Invalid XML or unsupported DTD.", L"XML 无效或含不支持的 DTD。"},
     {L"Formatted XML is too large.", L"格式化后的 XML 过大。"},
     {L"Cannot open this link.", L"无法打开此链接。"},

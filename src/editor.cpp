@@ -23,6 +23,7 @@
 #include "ILoader.h"
 #include "Scintilla.h"
 #include "document_format.h"
+#include "scratch_text.h"
 #include "binary_view.h"
 #include "background_writer.h"
 #include "editor_tab.h"
@@ -59,6 +60,7 @@ using Path = std::filesystem::path;
 constexpr wchar_t windowClass[] = L"FEditor.EditorTab";
 constexpr wchar_t findWindowClass[] = L"FEditor.FindWindow";
 constexpr UINT saveProgress = WM_APP + 71;
+constexpr UINT formatProgress = WM_APP + 74;
 constexpr UINT findWindowLayout = WM_APP + 70;
 constexpr UINT refreshEditedLanguage = WM_APP + 73;
 
@@ -312,7 +314,7 @@ private:
     HWND replaceAllButton_ = nullptr;
     std::future<LoadResult> loading_;
     std::stop_source stopLoading_;
-    std::future<FormatResult> formatting_;
+    BackgroundWriter<FormatResult> formatting_;
     std::stop_source stopFormatting_;
     DocumentFile document_;
     LogCursor logCursor_;
@@ -366,7 +368,7 @@ private:
     bool FinishSave(bool wait);
     void CompareDisk(const Path& path, bool modal);
     bool StartSave(DocumentPath destination, std::optional<Encoding> conversion,
-                   std::optional<FileSnapshot> confirmed = {}, std::optional<std::string> copy = {});
+                   std::optional<FileSnapshot> confirmed = {}, std::optional<FormatResult> copy = {});
     unsigned untitledNumber_ = 1;
     bool recovered_ = false;
     Path recoveredSource_;
@@ -1632,7 +1634,7 @@ void Editor::UpdateMenu() {
         CheckMenuItem(menu, command, MF_BYCOMMAND | (languageOverride_ == editorLanguages[i] ? MF_CHECKED : MF_UNCHECKED));
     }
     CheckMenuItem(menu, languageAuto, MF_BYCOMMAND | (languageOverride_ ? MF_UNCHECKED : MF_CHECKED));
-    const auto formatCopy = storage_ && language_ == Language::json;
+    const auto formatCopy = storage_ && (language_ == Language::json || HasLayoutFormatter(language_));
     ModifyMenuW(menu, formatDocument, MF_BYCOMMAND | MF_STRING, formatDocument,
                 formatCopy ? Tr(L"&Format to Copy…\tShift+Alt+F") : Tr(L"&Format Document\tShift+Alt+F"));
     const auto formatReady = FormatAvailable();
@@ -2380,13 +2382,13 @@ void Editor::RefreshLanguage(bool force) {
 
 bool Editor::FormatAvailable() const {
     const auto language = language_;
-    return !loading_.valid() && !saving_.Running() && !readOnly_ && !formatting_.valid() && !binarySize_ &&
+    return !loading_.valid() && !saving_.Running() && !readOnly_ && !formatting_.Running() && !binarySize_ &&
            document_.TextEncoding() != Encoding::mixedUtf8 && CanFormat(language) &&
-           (!storage_ || language == Language::json);
+           (!storage_ || language == Language::json || HasLayoutFormatter(language));
 }
 
 void Editor::InvalidateFormat() {
-    if (formatting_.valid())
+    if (formatting_.Running())
         stopFormatting_.request_stop();
     formatStatus_.clear();
 }
@@ -2399,17 +2401,34 @@ void Editor::BeginFormat() {
     const auto length = Doc(SCI_GETLENGTH);
     if (!length)
         return;
-    const auto pointer = reinterpret_cast<const char*>(Doc(SCI_GETCHARACTERPOINTER));
-    if (!pointer) {
-        Error(Tr(L"Could not read the document to format it."));
-        return;
-    }
     const auto mode = Sci(SCI_GETEOLMODE);
     const std::string_view eol = mode == SC_EOL_LF ? "\n" : mode == SC_EOL_CR ? "\r" : "\r\n";
     try {
         stopFormatting_ = std::stop_source{};
-        formatting_ = std::async(std::launch::async, ::FormatDocument, language, FilePath(),
-                                std::string(pointer, length), eol, stopFormatting_.get_token(), indentWidth_);
+        formatting_.Start(window, formatProgress,
+            [this, language, path = FilePath(), source = Source(), eol, indent = indentWidth_,
+             toCopy = storage_ != nullptr, stop = stopFormatting_.get_token()]() -> FormatResult {
+                // Only the UI reads Scintilla, in bounded revision-checked
+                // chunks. Large layout jobs spill both input and output.
+                if (toCopy && HasLayoutFormatter(language)) {
+                    ScratchText snapshot;
+                    std::string block(256 * 1024, '\0');
+                    for (std::size_t i = 0; i < source.size; i += block.size()) {
+                        const auto count = std::min(block.size(), source.size - i);
+                        if (stop.stop_requested() || !formatting_.Read(source, i, std::span(block).first(count)))
+                            return {{}, Tr(L"Could not read the document to format it.")};
+                        snapshot.Append(std::string_view(block).substr(0, count));
+                    }
+                    return FormatLayout(language, snapshot.Text(), eol, stop, indent, true);
+                }
+                std::string text(source.size, '\0');
+                for (std::size_t i = 0; i < source.size; i += 256 * 1024) {
+                    const auto count = std::min<std::size_t>(256 * 1024, source.size - i);
+                    if (stop.stop_requested() || !formatting_.Read(source, i, std::span(text).subspan(i, count)))
+                        return {{}, Tr(L"Could not read the document to format it.")};
+                }
+                return FormatDocument(language, path, std::move(text), eol, stop, indent);
+            });
     } catch (const std::exception&) {
         Error(Tr(L"Could not start formatting."));
         return;
@@ -2421,12 +2440,12 @@ void Editor::BeginFormat() {
 }
 
 void Editor::FinishFormat() {
-    if (!IsWindowVisible(window) || !IsWindowEnabled(Owner()) || formatting_.wait_for(0ms) != std::future_status::ready)
+    if (!IsWindowVisible(window) || !IsWindowEnabled(Owner()) || !formatting_.Poll())
         return;
     KillTimer(window, formatTimer);
     FormatResult result;
     try {
-        result = formatting_.get();
+        result = formatting_.Wait();
     } catch (const std::exception&) {
         result.error = Tr(L"Could not finish formatting the document.");
     }
@@ -2441,9 +2460,19 @@ void Editor::FinishFormat() {
     }
 
     const auto length = Doc(SCI_GETLENGTH);
-    const auto original = reinterpret_cast<const char*>(Doc(SCI_GETCHARACTERPOINTER));
-    const std::string_view before(original ? original : "", original ? length : 0);
-    if (!original || (result.text.empty() && before.find_first_not_of(" \t\r\n") != std::string_view::npos)) {
+    bool unchanged = result.unchanged;
+    bool valid = true;
+    if (result.snapshot) {
+        // The worker already compared the streamed bytes. Do not move
+        // the document gap or touch every page on the UI thread.
+        valid = storage_ && !result.snapshot->Text().empty();
+    } else {
+        const auto original = reinterpret_cast<const char*>(Doc(SCI_GETCHARACTERPOINTER));
+        const std::string_view before(original ? original : "", original ? length : 0);
+        valid = original && (!result.text.empty() || before.find_first_not_of(" \t\r\n") == before.npos);
+        unchanged = before == result.text;
+    }
+    if (!valid) {
         formatStatus_.clear();
         UpdateStatus();
         Error(Tr(L"Formatter returned no text."));
@@ -2455,7 +2484,7 @@ void Editor::FinishFormat() {
         Error(Tr(L"The formatted document is too large."));
         return;
     }
-    if (before == result.text) {
+    if (unchanged) {
         formatStatus_ = Tr(L"Already formatted");
         UpdateStatus();
         return;
@@ -2471,7 +2500,7 @@ void Editor::FinishFormat() {
             Error(Tr(L"Choose a different file for the formatted copy."));
             return;
         }
-        StartSave(std::move(destination), {}, {}, std::move(result.text));
+        StartSave(std::move(destination), {}, {}, std::move(result));
         return;
     }
     const auto location = [&](LRESULT position) {
@@ -2605,7 +2634,7 @@ bool Editor::Save(bool as, std::optional<Encoding> conversion) {
 }
 
 bool Editor::StartSave(DocumentPath destination, std::optional<Encoding> conversion,
-                       std::optional<FileSnapshot> confirmed, std::optional<std::string> copy) {
+                       std::optional<FileSnapshot> confirmed, std::optional<FormatResult> copy) {
     if (destination.path.empty())
         return false;
     if (FileInOtherTab(destination)) {
@@ -2622,7 +2651,8 @@ bool Editor::StartSave(DocumentPath destination, std::optional<Encoding> convers
             [this, document = document_, source = Source(), destination = std::move(destination),
              confirmed, conversion, copy = std::move(copy)]() mutable {
                 if (copy) {
-                    auto result = SaveText(destination.path, *copy, document.TextEncoding(),
+                    const auto text = copy->snapshot ? copy->snapshot->Text() : std::string_view(copy->text);
+                    auto result = SaveText(destination.path, text, document.TextEncoding(),
                                            document.HasBom(), &destination.snapshot);
                     return SaveOutcome{std::move(result), {}, true};
                 }
@@ -5155,6 +5185,10 @@ LRESULT Editor::Dispatch(UINT message, WPARAM wParam, LPARAM lParam) {
         if (!FilePath().empty())
             PollFile();
         return 0;
+    case formatProgress:
+        if (formatting_.Running())
+            formatting_.Poll();
+        return 0;
     case saveProgress: FinishSave(false); return 0;
     case findWindowLayout:
         if (findHost_ && IsWindowVisible(findHost_)) {
@@ -5342,7 +5376,7 @@ LRESULT Editor::Dispatch(UINT message, WPARAM wParam, LPARAM lParam) {
             FinishOpen();
         else if (wParam == bookmarkTimer && marking_)
             MarkStep();
-        else if (wParam == formatTimer && formatting_.valid())
+        else if (wParam == formatTimer && formatting_.Running())
             FinishFormat();
         else if (wParam == highlightTimer) {
             KillTimer(window, highlightTimer);
@@ -5383,6 +5417,8 @@ LRESULT Editor::Dispatch(UINT message, WPARAM wParam, LPARAM lParam) {
             DestroyWindow(findHost_);
         stopLoading_.request_stop();
         stopFormatting_.request_stop();
+        if (formatting_.Running())
+            formatting_.Wait();
         StopCount();
         matchList_.Close();
         stopBinaryIndex_.request_stop();

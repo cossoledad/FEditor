@@ -81,7 +81,8 @@ Language Markup(std::string_view text) {
     if (end == text.npos)
         return Language::plain;
     for (const auto tag : {"<div", "<body", "<head", "<section", "<article", "<p", "<span",
-                           "<script", "<style", "<form", "<h1", "<ul", "<img", "<a", "<table"})
+                           "<script", "<style", "<form", "<h1", "<ul", "<img", "<a", "<table",
+                           "<main", "<footer", "<header", "<nav", "<aside", "<ol", "<pre", "<button"})
         if (StartsTag(text, tag))
             return Language::html;
     const auto nameEnd = text.find_first_of(" \t\r\n>");
@@ -157,6 +158,8 @@ Language GuessLanguage(std::string_view text, bool* preview) {
     }
 
     bool section = false;
+    unsigned assignments = 0;
+    bool tomlValue = false;
     unsigned yamlKeys = 0;
     bool cHeader = false;
     bool cStyleFunction = false;
@@ -202,14 +205,29 @@ Language GuessLanguage(std::string_view text, bool* preview) {
             (line.starts_with("interface ") && Has(line, "{") && Has(text, ":")) ||
             ((line.starts_with("const ") || line.starts_with("let ")) && line.find(':') < line.find('=') && Has(line, "=")))
             return Language::typeScript;
-        if (line.starts_with("@media ") || line.starts_with("@font-face ") ||
-            ((line.starts_with(".") || line.starts_with("#") || line.starts_with("body ")) &&
-             Has(line, "{") && Has(text, ":") && Has(text, "}")))
+        if (line.starts_with("@media ") || line.starts_with("@font-face ") || line.starts_with("@keyframes "))
             return Language::css;
-        if (line.starts_with("[") && line.ends_with("]") && !Has(line, "](")) {
+        const auto brace = line.find('{');
+        if (brace && brace != line.npos && !heading && !markdown) {
+            const auto selector = line.substr(0, brace);
+            const auto declaration = TrimStart(text.substr(brace + 1));
+            const auto split = declaration.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_ ");
+            if (selector.find_first_of("=();") == selector.npos && split && split != declaration.npos &&
+                declaration[split] == ':' && (Has(declaration, ";") || Has(declaration, "}")))
+                return Language::css;
+        }
+        if (line.starts_with("[") && line.ends_with("]") && !Has(line, "]("))
             section = true;
-        } else if (section && Has(line, "=") && !line.starts_with("#")) {
-            return Has(line, " = \"") || Has(line, " = [") ? Language::toml : Language::ini;
+        const auto assign = line.find('=');
+        if (assign && assign != line.npos && !line.ends_with(';') && !line.substr(assign + 1).starts_with('=')) {
+            const auto key = line.substr(0, line.substr(0, assign).find_last_not_of(" \t") + 1);
+            const auto value = TrimStart(line.substr(assign + 1));
+            if (key.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-") == key.npos) {
+                tomlValue |= value.starts_with('"') || value.starts_with('[') || value.starts_with('\'');
+                ++assignments;
+                if (section)
+                    return tomlValue ? Language::toml : Language::ini;
+            }
         }
         const auto colon = line.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-");
         if (colon && colon != line.npos && line[colon] == ':' &&
@@ -228,7 +246,9 @@ Language GuessLanguage(std::string_view text, bool* preview) {
             StartsWithIgnoreCase(line, "get-childitem ") || StartsWithIgnoreCase(line, "get-content "))
             return Language::powerShell;
         sawSelect |= StartsWithIgnoreCase(line, "select ") || (line.size() == 6 && StartsWithIgnoreCase(line, "select"));
-        if ((sawSelect && StartsWithIgnoreCase(line, "from ")) || StartsWithIgnoreCase(line, "delete from ") ||
+        if ((StartsWithIgnoreCase(line, "with ") && ContainsIgnoreCase(line, " as (") && ContainsIgnoreCase(text, "select ")) ||
+            (StartsWithIgnoreCase(line, "select ") && line.size() > 7 && line[7] >= '0' && line[7] <= '9') ||
+            (sawSelect && StartsWithIgnoreCase(line, "from ")) || StartsWithIgnoreCase(line, "delete from ") ||
             (StartsWithIgnoreCase(line, "update ") && ContainsIgnoreCase(line, " set ")) ||
             StartsWithIgnoreCase(line, "create table ") || StartsWithIgnoreCase(line, "insert into ") ||
             (StartsWithIgnoreCase(line, "select ") && (line.ends_with(';') || ContainsIgnoreCase(line, " from "))))
@@ -263,12 +283,15 @@ Language GuessLanguage(std::string_view text, bool* preview) {
             break;
         text = text.substr(end + 1);
     }
-    if (yamlKeys >= 2 && !heading && !markdown) return Language::yaml;
     if (cpp) return Language::cpp;
     if (cHeader) return Language::c;
     if (cStyleFunction) return Language::cpp;
     if (python) return Language::python;
     if (javascript) return Language::javascript;
+    if (!heading && !markdown) {
+        if (yamlKeys >= 2) return Language::yaml;
+        if (assignments >= 2) return tomlValue ? Language::toml : Language::ini;
+    }
     if (heading || markdown || bullets >= 2) {
         if (preview)
             *preview = markdown || body;

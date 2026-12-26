@@ -91,6 +91,41 @@ int main() {
     CHECK(Wait([&] { return sci(SCI_GETLINECOUNT) == 3; }));
     sci(SCI_UNDO);
     CHECK(sci(SCI_GETLINECOUNT) == 1 && sci(SCI_GETLENGTH) == 11);
+    const auto read = [&] {
+        std::string result(sci(SCI_GETLENGTH) + 1, '\0');
+        sci(SCI_GETTEXT, result.size(), reinterpret_cast<LPARAM>(result.data()));
+        result.pop_back();
+        return result;
+    };
+    struct Sample { Language lang; const char* text; };
+    const Sample samples[] = {
+        {Language::html, "<div><p>Text</p></div>"}, {Language::css, "a{color:red}"},
+        {Language::sql, "SELECT a,b FROM t WHERE id=1"}, {Language::yaml, "name:   value"},
+        {Language::toml, "x=[1,2]"}, {Language::ini, "key=value"}
+    };
+    for (const auto& item : samples) {
+        SetEditorTabLanguage(tab, item.lang);
+        paste(item.text);
+        sci(SCI_EMPTYUNDOBUFFER);
+        sci(SCI_SETSAVEPOINT);
+        command(formatDocument);
+        CHECK(Wait([&] { return sci(SCI_CANUNDO) != 0; }));
+        const auto formatted = read();
+        CHECK(formatted != item.text);
+        sci(SCI_UNDO);
+        CHECK(read() == item.text && !sci(SCI_CANUNDO) && !sci(SCI_GETMODIFY));
+        sci(SCI_REDO);
+        CHECK(read() == formatted);
+    }
+    // Cancel before the first background read. A stale result must never
+    // replace newer edits, including changes to an untitled tab.
+    paste("first=value");
+    command(formatDocument);
+    paste("user edits");
+    const auto until = GetTickCount64() + 100;
+    CHECK(Wait([&] { return GetTickCount64() >= until; }));
+    CHECK(read() == "user edits");
+    SetEditorTabLanguage(tab, std::nullopt);
     paste("Just a note.");
     CHECK(sci(SCI_GETLEXER) == SCLEX_CONTAINER && sci(SCI_GETSTYLEAT, 0) == 0);
     SetEditorTabLanguage(tab, Language::plain);
