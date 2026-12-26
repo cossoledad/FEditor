@@ -92,12 +92,12 @@ public:
     void* SCI_METHOD ConvertToDocument() override { return nullptr; }
 };
 
-void Read(const std::filesystem::path& path, CompareText& text, std::stop_token stop) {
+void Read(const std::filesystem::path& path, CompareText& text, std::stop_token stop, OpenOptions options = {}) {
     std::error_code ec;
     const auto size = std::filesystem::file_size(path, ec);
     if (!ec)
         text.bytes.reserve(std::min<std::uintmax_t>(size, 64 * 1024 * 1024));
-    auto loaded = LoadText(path, Loader(new TextSink(text.bytes)), {}, stop);
+    auto loaded = LoadText(path, Loader(new TextSink(text.bytes)), options, stop);
     if (stop.stop_requested())
         return;
     if (loaded.binarySize)
@@ -270,13 +270,17 @@ Comparison CompareLines(CompareText left, CompareText right, std::stop_token sto
     return result;
 }
 
-Comparison CompareFiles(const CompareRequest& request, std::stop_token stop) {
+Comparison CompareFiles(CompareRequest request, std::stop_token stop) {
     Comparison result;
     try {
         CompareText left, right;
-        Read(request.left, left, stop);
-        if (!stop.stop_requested())
+        Read(request.left, left, stop, request.leftOptions);
+        if (request.rightBytes) {
+            right.bytes = std::move(*request.rightBytes);
+            right.encoding = request.rightEncoding;
+        } else if (!stop.stop_requested()) {
             Read(request.right, right, stop);
+        }
         if (!stop.stop_requested())
             return CompareLines(std::move(left), std::move(right), stop);
     } catch (const std::wstring& error) {

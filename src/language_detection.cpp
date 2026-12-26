@@ -99,7 +99,9 @@ bool MarkdownLink(std::string_view line) {
 }
 }
 
-Language GuessLanguage(std::string_view text) {
+Language GuessLanguage(std::string_view text, bool* preview) {
+    if (preview)
+        *preview = false;
     text = TrimStart(text);
     if (text.starts_with("\xef\xbb\xbf"))
         text = TrimStart(text.substr(3));
@@ -146,7 +148,7 @@ Language GuessLanguage(std::string_view text) {
     bool cHeader = false;
     bool cStyleFunction = false;
     bool markdown = false;
-    bool heading = false;
+    bool heading = false, body = false;
     unsigned bullets = 0;
     bool cpp = false;
     bool sawSelect = false;
@@ -156,8 +158,13 @@ Language GuessLanguage(std::string_view text) {
         const auto end = text.find_first_of("\r\n");
         const auto line = TrimStart(text.substr(0, end));
         // Fenced snippets must not determine the language of their container.
-        if (line.starts_with("```") || line.starts_with("~~~") || TableSeparator(line))
+        if (line.starts_with("```") || line.starts_with("~~~") || TableSeparator(line)) {
+            if (preview)
+                *preview = true;
             return Language::markdown;
+        }
+        if (heading && !line.empty() && !line.starts_with('#'))
+            body = true;
         if (line.starts_with('#')) {
             const auto hashes = line.find_first_not_of('#');
             if (hashes <= 6 && (line[hashes] == ' ' || line[hashes] == '\t') &&
@@ -222,6 +229,10 @@ Language GuessLanguage(std::string_view text) {
     if (cStyleFunction) return Language::cpp;
     if (python) return Language::python;
     if (javascript) return Language::javascript;
-    if (heading || markdown || bullets >= 2) return Language::markdown;
+    if (heading || markdown || bullets >= 2) {
+        if (preview)
+            *preview = markdown || body;
+        return Language::markdown;
+    }
     return Language::plain;
 }

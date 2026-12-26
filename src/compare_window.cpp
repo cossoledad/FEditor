@@ -273,7 +273,14 @@ class CompareWindow {
         if (!back_ || !forward_ || !status_ || !left_ || !right_ || !rows_ || !scroll_)
             return false;
         Fonts();
-        loading_ = std::async(std::launch::async, CompareFiles, std::cref(request_), stop_.get_token());
+        // Keep the labels on the UI thread and transfer the snapshot only once.
+        CompareRequest input;
+        input.left = request_.left;
+        input.right = request_.right;
+        input.rightBytes = std::move(request_.rightBytes);
+        input.rightEncoding = request_.rightEncoding;
+        input.leftOptions = request_.leftOptions;
+        loading_ = std::async(std::launch::async, CompareFiles, std::move(input), stop_.get_token());
         return SetTimer(window_, 1, 25, nullptr) != 0;
     }
 
@@ -354,6 +361,8 @@ public:
     CompareWindow(CompareRequest request, const EditorSettings& settings)
         : request_(std::move(request)), settings_(settings) {}
 
+    HWND HandleWindow() const { return window_; }
+
     bool Open(HWND owner) {
         standalone_ = owner == nullptr;
         const auto instance = GetModuleHandleW(nullptr);
@@ -385,11 +394,36 @@ public:
 };
 }
 
-bool ShowComparison(HWND owner, CompareRequest request, const EditorSettings& settings) {
+bool ShowComparison(HWND owner, CompareRequest request, const EditorSettings& settings, bool modal) {
+    const auto focus = GetFocus();
     auto state = std::make_unique<CompareWindow>(std::move(request), settings);
     if (!state->Open(owner))
         return false;
-    state.release();
+    const auto popup = state.release()->HandleWindow();
+    if (modal && owner) {
+        const bool disable = IsWindowEnabled(owner) != FALSE;
+        if (disable)
+            EnableWindow(owner, FALSE);
+        MSG message{};
+        while (IsWindow(popup)) {
+            const auto status = GetMessageW(&message, nullptr, 0, 0);
+            if (status <= 0) {
+                if (!status)
+                    PostQuitMessage(static_cast<int>(message.wParam));
+                break;
+            }
+            if (!CompareMessage(message)) {
+                TranslateMessage(&message);
+                DispatchMessageW(&message);
+            }
+        }
+        if (disable && IsWindow(owner)) {
+            EnableWindow(owner, TRUE);
+            SetActiveWindow(owner);
+            if (IsChild(owner, focus))
+                SetFocus(focus);
+        }
+    }
     return true;
 }
 

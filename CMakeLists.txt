@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(FEditor VERSION 1.2.4 LANGUAGES C CXX RC)
+project(FEditor VERSION 1.2.5 LANGUAGES C CXX RC)
 
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "Windows" OR NOT MSVC OR
    NOT CMAKE_CXX_COMPILER_ARCHITECTURE_ID STREQUAL "x64")
@@ -71,7 +71,7 @@ target_include_directories(editor_lexers PUBLIC "${lexilla_SOURCE_DIR}/include"
     PRIVATE "${lexilla_SOURCE_DIR}/lexlib" "${scintilla_SOURCE_DIR}/include")
 
 add_library(editor_localization STATIC src/localization.cpp)
-add_library(editor_core STATIC src/editor.cpp
+add_library(editor_core STATIC src/editor.cpp src/item_picker.cpp
     src/markdown_render.cpp src/markdown_preview.cpp src/markdown_image.cpp src/markdown_fences.cpp
      src/file_compare.cpp src/compare_window.cpp src/replacement_plan.cpp src/log_analysis.cpp src/file_monitor.cpp src/line_edit.cpp src/match_list.cpp src/editor_settings.cpp src/font_dialog.cpp src/owned_window_chrome.cpp
     src/document_file.cpp src/file_version.cpp src/text_io.cpp src/binary_view.cpp src/session_store.cpp
@@ -95,6 +95,14 @@ include(cmake/BundleClangFormat.cmake)
 
 include(CTest)
 if(BUILD_TESTING)
+    add_executable(workflow_test tests/workflow_test.cpp src/editor.rc src/editor.manifest)
+    target_include_directories(workflow_test PRIVATE src assets)
+    target_compile_definitions(workflow_test PRIVATE $<TARGET_PROPERTY:FEditor,COMPILE_DEFINITIONS>)
+    target_link_libraries(workflow_test PRIVATE editor_core)
+    target_compile_options(workflow_test PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/W4>)
+    add_test(NAME editor_workflows COMMAND workflow_test)
+    set_tests_properties(editor_workflows PROPERTIES TIMEOUT 30)
+
     add_executable(live_detection_test tests/live_detection_test.cpp src/editor.manifest)
     target_include_directories(live_detection_test PRIVATE src)
     target_link_libraries(live_detection_test PRIVATE editor_core)

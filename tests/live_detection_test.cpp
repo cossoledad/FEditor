@@ -87,6 +87,17 @@ int main() {
     CHECK(sci(SCI_GETLEXER) == SCLEX_CONTAINER);
     SetEditorTabLanguage(tab, std::nullopt);
     CHECK(sci(SCI_GETLEXER) == SCLEX_XML);
+    paste("# comment");
+    CHECK(!pane() && sci(SCI_GETLEXER) == SCLEX_MARKDOWN);
+    paste("- one\n- two");
+    CHECK(!pane() && sci(SCI_GETLEXER) == SCLEX_MARKDOWN);
+    settings.manualPreview = true;
+    ApplyEditorTabSettings(tab, settings);
+    paste("# Heading\n\nBody");
+    CHECK(!pane());
+    settings.manualPreview = false;
+    ApplyEditorTabSettings(tab, settings);
+    CHECK(pane());
     paste("# Heading\n\nText");
     CHECK(pane());
     command(toggleMarkdown);

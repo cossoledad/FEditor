@@ -3,6 +3,7 @@
 #include "background_writer.h"
 #include "editor_fonts.h"
 #include "font_dialog.h"
+#include "item_picker.h"
 
 #include <commctrl.h>
 #include <commdlg.h>
@@ -117,7 +118,8 @@ HMENU WorkspaceMenu(HMENU& recent) {
     AddPopup(file, recent, Tr(L"Recent Files"));
     AddItems(file, {{openHistory, Tr(L"Open History…")}, {restoreSession, Tr(L"Restore Last Session")}});
     AddPopup(file, EncodingMenu(firstOpenEncoding), Tr(L"Open with &Encoding"));
-    AddItems(file, {{compareFiles, Tr(L"Compare Files…")}, {reloadFile, Tr(L"Reload from Disk\tF5")}});
+    AddItems(file, {{compareFiles, Tr(L"Compare Files…")}, {compareDisk, Tr(L"Compare with Disk")},
+                    {reloadFile, Tr(L"Reload from Disk\tF5")}});
     AddPopup(file, EncodingMenu(firstReopenEncoding), Tr(L"&Reopen with Encoding"));
     AddItems(file, {{openHex, Tr(L"Open as &Hexadecimal…")}, {0, nullptr},
                     {saveFile, Tr(L"&Save\tCtrl+S")}, {saveFileAs, Tr(L"Save &As…\tCtrl+Shift+S")}});
@@ -168,11 +170,12 @@ HMENU WorkspaceMenu(HMENU& recent) {
                      {markMatches, Tr(L"Bookmark Matching Lines")},
                      {copyBookmarkedLines, Tr(L"Copy Bookmarked Lines")}});
     AddPopup(search, marks, Tr(L"Bookmarks"));
+    AddItems(search, {{navigateBack, Tr(L"Back\tAlt+Left")}, {navigateForward, Tr(L"Forward\tAlt+Right")}});
     AddItems(search, {{filterLines, Tr(L"Filter Lines…\tCtrl+Shift+F")}});
     AddPopup(menu, search, Tr(L"&Search"));
 
     const auto view = CreatePopupMenu();
-    AddItems(view, {{toggleWrap, Tr(L"&Wrap to Window")}, {toggleLineNumbers, Tr(L"&Line Numbers")},
+    AddItems(view, {{temporaryReadOnly, Tr(L"Read Only")}, {toggleWrap, Tr(L"&Wrap to Window")}, {toggleLineNumbers, Tr(L"&Line Numbers")},
                     {toggleEol, Tr(L"Show Line &Endings")}, {toggleWhitespace, Tr(L"Show Spaces and &Tabs")},
                     {toggleSyntax, Tr(L"&Syntax Highlighting")},
                     {toggleMarkdown, Tr(L"Markdown Preview\tCtrl+Shift+V")}, {0, nullptr},
@@ -189,7 +192,7 @@ HMENU WorkspaceMenu(HMENU& recent) {
     AddPopup(menu, view, Tr(L"&View"));
 
     const auto tabs = CreatePopupMenu();
-    AddItems(tabs, {{newFile, Tr(L"&New Tab\tCtrl+N")}, {closeTab, Tr(L"&Close Tab\tCtrl+W")},
+    AddItems(tabs, {{quickTabs, Tr(L"Switch Tab…\tCtrl+Shift+A")}, {newFile, Tr(L"&New Tab\tCtrl+N")}, {closeTab, Tr(L"&Close Tab\tCtrl+W")},
                     {nextTab, Tr(L"Next Tab\tCtrl+Tab")}, {previousTab, Tr(L"Previous Tab\tCtrl+Shift+Tab")},
                     {moveTabLeft, Tr(L"Move Tab Left")}, {moveTabRight, Tr(L"Move Tab Right")}, {0, nullptr},
                     {tabsTop, Tr(L"Tabs at Top")}, {tabsBottom, Tr(L"Tabs at Bottom")}});
@@ -197,6 +200,22 @@ HMENU WorkspaceMenu(HMENU& recent) {
     AddTabActions(tabs);
     AddPopup(menu, tabs, Tr(L"&Tabs"));
     const auto preferences = CreatePopupMenu();
+    const auto defaults = CreatePopupMenu();
+    AddPopup(defaults, EncodingMenu(firstDefaultEncoding, saveEncodings), Tr(L"Encoding"));
+    const auto defaultEndings = CreatePopupMenu();
+    AddItems(defaultEndings, {{defaultCrLf, L"CRLF"}, {defaultLf, L"LF"}, {defaultCr, L"CR"}});
+    AddPopup(defaults, defaultEndings, Tr(L"Line Ending"));
+    const auto indent = CreatePopupMenu();
+    for (int i = 1; i <= 8; ++i)
+        AppendMenuW(indent, MF_STRING, firstDefaultIndent + i, std::to_wstring(i).c_str());
+    AddPopup(defaults, indent, Tr(L"Indent Width"));
+    AddItems(defaults, {{preferSpaces, Tr(L"Indent with Spaces")}});
+    AddPopup(preferences, defaults, Tr(L"New Documents"));
+    AddItems(preferences, {{manualPreview, Tr(L"Manual Markdown Preview Only")}});
+    const auto histories = CreatePopupMenu();
+    AddItems(histories, {{openHistory, Tr(L"Open History…")}, {manageSearch, Tr(L"Search History…")},
+                         {0, nullptr}, {pauseRecent, Tr(L"Pause File History")}, {pauseSearch, Tr(L"Pause Search History")}});
+    AddPopup(preferences, histories, Tr(L"History"));
     AddItems(preferences, {{chooseEditorFont, Tr(L"Editor &Font…")}, {0, nullptr},
                            {toggleFloatingSearch, Tr(L"Find in Separate Window")}, {0, nullptr},
                            {toggleExplorerMenu, Tr(L"Explorer Context Menu")}, {0, nullptr}});
@@ -363,7 +382,6 @@ private:
     EditorSettings settings_;
     SessionStore session_{dataDirectory_.empty() ? Path{} : dataDirectory_ / L"Session"};
     std::vector<Path> recent_ = session_.ReadRecent();
-    std::vector<SearchHistoryEntry> searchHistory_ = session_.ReadSearchHistory();
     HMENU recentMenu_ = nullptr;
     bool draftsDirty_ = false, draftWarning_ = false;
     BackgroundWriter<bool> draftWriter_;
@@ -426,6 +444,8 @@ private:
     void SetZoom(int percent);
     void ChooseEditorFont();
     void ShowOpenHistory();
+    void ShowSearchHistory();
+    void SwitchTab();
     void SetLanguagePreference(UiLanguage language);
     void Relocalize();
     void RememberSearch(const SearchHistoryEntry& entry);
@@ -712,6 +732,17 @@ void Workspace::UpdateMenu() {
     UpdateTabActions(menu);
     check(tabsTop, !settings_.tabsAtBottom);
     check(tabsBottom, settings_.tabsAtBottom);
+    check(pauseRecent, settings_.pauseFiles);
+    check(pauseSearch, settings_.pauseSearches);
+    check(preferSpaces, settings_.spaces);
+    check(manualPreview, settings_.manualPreview);
+    check(defaultCrLf, settings_.newEol == 0);
+    check(defaultCr, settings_.newEol == 1);
+    check(defaultLf, settings_.newEol == 2);
+    for (UINT i = 0; i < std::size(saveEncodings); ++i)
+        check(firstDefaultEncoding + i, saveEncodings[i] == settings_.newEncoding);
+    CheckMenuRadioItem(menu, firstDefaultIndent + 1, firstDefaultIndent + 8,
+                       firstDefaultIndent + settings_.indentWidth, MF_BYCOMMAND);
     check(toggleFloatingSearch, settings_.floatingSearch);
     CheckMenuRadioItem(menu, firstEditorZoom, firstEditorZoom + (maxEditorZoom - minEditorZoom) / 10,
                        firstEditorZoom + (settings_.zoomPercent - minEditorZoom) / 10, MF_BYCOMMAND);
@@ -1139,8 +1170,26 @@ void Workspace::CommandReceived(WORD command) {
         SetZoom(minEditorZoom + (command - firstEditorZoom) * 10);
         return;
     }
+    if (command >= firstDefaultEncoding && command < firstDefaultEncoding + std::size(saveEncodings)) {
+        settings_.newEncoding = saveEncodings[command - firstDefaultEncoding];
+        PersistSettings();
+        return;
+    }
+    if (command > firstDefaultIndent && command <= firstDefaultIndent + 8) {
+        settings_.indentWidth = command - firstDefaultIndent;
+        PersistSettings();
+        return;
+    }
     bool preferences = false;
     switch (command) {
+    case pauseRecent: settings_.pauseFiles = !settings_.pauseFiles; preferences = true; break;
+    case pauseSearch: settings_.pauseSearches = !settings_.pauseSearches; preferences = true; break;
+    case preferSpaces: settings_.spaces = !settings_.spaces; preferences = true; break;
+    case manualPreview: settings_.manualPreview = !settings_.manualPreview; preferences = true; break;
+    case defaultCrLf: case defaultCr: case defaultLf:
+        settings_.newEol = command - defaultCrLf;
+        preferences = true;
+        break;
     case compareFiles: {
         const auto current = active_ ? EditorTabSession(active_).path : Path{};
         auto files = ChooseFiles(window, current.empty() ? Tr(L"Choose two files or the left file") :
@@ -1196,6 +1245,8 @@ void Workspace::CommandReceived(WORD command) {
     case resetEditorZoom: SetZoom(100); return;
     case chooseEditorFont: ChooseEditorFont(); return;
     case openHistory: ShowOpenHistory(); return;
+    case quickTabs: SwitchTab(); return;
+    case manageSearch: ShowSearchHistory(); return;
     case checkForUpdates: CheckForUpdates(); return;
     case uiSystem:
     case uiEnglish:
@@ -1322,25 +1373,25 @@ void Workspace::Relocalize() {
 }
 
 void Workspace::RememberSearch(const SearchHistoryEntry& entry) {
-    if (auto persisted = session_.ReadSearchHistory(); !persisted.empty())
-        searchHistory_ = std::move(persisted);
-    if (entry.text.empty() || (!searchHistory_.empty() && searchHistory_.front() == entry))
+    if (settings_.pauseSearches)
         return;
-    std::erase(searchHistory_, entry);
-    searchHistory_.insert(searchHistory_.begin(), entry);
-    if (searchHistory_.size() > searchHistoryLimit)
-        searchHistory_.resize(searchHistoryLimit);
-    session_.WriteSearchHistory(searchHistory_);
+    auto history = session_.ReadSearchHistory();
+    if (entry.text.empty() || (!history.empty() && history.front() == entry))
+        return;
+    std::erase(history, entry);
+    history.insert(history.begin(), entry);
+    if (history.size() > searchHistoryLimit)
+        history.resize(searchHistoryLimit);
+    session_.WriteSearchHistory(history);
 }
 
 bool Workspace::PickSearch(HWND button, SearchHistoryEntry& entry) {
-    if (auto persisted = session_.ReadSearchHistory(); !persisted.empty())
-        searchHistory_ = std::move(persisted);
+    auto history = session_.ReadSearchHistory();
     const auto menu = CreatePopupMenu();
-    if (searchHistory_.empty())
+    if (history.empty())
         AppendMenuW(menu, MF_STRING | MF_GRAYED, 1, Tr(L"No search history"));
-    for (std::size_t i = 0; i < searchHistory_.size(); ++i) {
-        auto label = searchHistory_[i].text;
+    for (std::size_t i = 0; i < history.size(); ++i) {
+        auto label = history[i].text;
         std::ranges::replace_if(label, [](wchar_t ch) { return ch == L'\r' || ch == L'\n' || ch == L'\t'; }, L' ');
         if (label.size() > 75)
             label = label.substr(0, 75) + L"…";
@@ -1356,9 +1407,9 @@ bool Workspace::PickSearch(HWND button, SearchHistoryEntry& entry) {
     GetWindowRect(button, &anchor);
     const auto choice = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY, anchor.left, anchor.bottom, 0, window, nullptr);
     DestroyMenu(menu);
-    if (!choice || choice > searchHistory_.size())
+    if (!choice || choice > history.size())
         return false;
-    entry = searchHistory_[choice - 1];
+    entry = history[choice - 1];
     return true;
 }
 
@@ -1407,52 +1458,59 @@ void Workspace::ShowTabMenu() {
         CommandReceived(static_cast<WORD>(command));
 }
 
-INT_PTR CALLBACK OpenHistoryProc(HWND dialog, UINT message, WPARAM wParam, LPARAM lParam) {
-    if (message == WM_INITDIALOG) {
-        const auto& paths = *reinterpret_cast<const std::vector<Path>*>(lParam);
-        SetWindowTextW(dialog, Tr(L"Open History"));
-        SetDlgItemTextW(dialog, IDOK, Tr(L"Open"));
-        SetDlgItemTextW(dialog, IDCANCEL, Tr(L"Close"));
-        int longest = 0;
-        const auto list = GetDlgItem(dialog, IDC_HISTORY_FILES);
-        const auto dc = GetDC(list);
-        const auto font = reinterpret_cast<HFONT>(SendMessageW(list, WM_GETFONT, 0, 0));
-        const auto old = font ? SelectObject(dc, font) : nullptr;
-        for (const auto& path : paths) {
-            SendMessageW(list, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(path.c_str()));
-            SIZE width{};
-            GetTextExtentPoint32W(dc, path.c_str(), static_cast<int>(path.native().size()), &width);
-            longest = std::max(longest, static_cast<int>(width.cx));
-        }
-        if (old)
-            SelectObject(dc, old);
-        ReleaseDC(list, dc);
-        SendMessageW(list, LB_SETHORIZONTALEXTENT, longest + 8, 0);
-        SendMessageW(list, LB_SETCURSEL, 0, 0);
-        EnableWindow(GetDlgItem(dialog, IDOK), !paths.empty());
-        return TRUE;
+void Workspace::SwitchTab() {
+    ItemPicker picker{Tr(L"Switch Tab")};
+    const auto tabs = tabs_;
+    for (const auto tab : tabs) {
+        std::wstring caption(GetWindowTextLengthW(tab) + 1, L'\0');
+        caption.resize(GetWindowTextW(tab, caption.data(), static_cast<int>(caption.size())));
+        const auto path = EditorTabSession(tab).path;
+        if (!path.empty())
+            caption += L"    " + path.wstring();
+        picker.labels.push_back(std::move(caption));
     }
-    if (message != WM_COMMAND)
-        return FALSE;
-    if (LOWORD(wParam) == IDCANCEL) {
-        EndDialog(dialog, 0);
-        return TRUE;
-    }
-    if (LOWORD(wParam) == IDOK || (LOWORD(wParam) == IDC_HISTORY_FILES && HIWORD(wParam) == LBN_DBLCLK)) {
-        const auto selected = SendDlgItemMessageW(dialog, IDC_HISTORY_FILES, LB_GETCURSEL, 0, 0);
-        if (selected != LB_ERR)
-            EndDialog(dialog, selected + 1);
-        return TRUE;
-    }
-    return FALSE;
+    if (const auto choice = picker.Show(window); choice && std::ranges::find(tabs_, tabs[*choice]) != tabs_.end())
+        Activate(tabs[*choice]);
 }
 
 void Workspace::ShowOpenHistory() {
     const auto paths = session_.ReadRecent();
-    const auto selected = DialogBoxParamW(instance, MAKEINTRESOURCEW(IDD_OPEN_HISTORY), window,
-                                          OpenHistoryProc, reinterpret_cast<LPARAM>(&paths));
-    if (selected > 0 && static_cast<std::size_t>(selected) <= paths.size())
-        Open(paths[selected - 1]);
+    ItemPicker picker{Tr(L"Open History")};
+    for (const auto& path : paths)
+        picker.labels.push_back(path.wstring());
+    picker.remove = [&](std::optional<std::size_t> index) {
+        auto items = session_.ReadRecent();
+        if (index)
+            std::erase(items, paths[*index]);
+        else
+            items.clear();
+        if (!session_.WriteRecent(items))
+            return false;
+        for (auto workspace : workspaces) {
+            workspace->recent_ = items;
+            workspace->FillRecentMenu();
+        }
+        return true;
+    };
+    if (const auto choice = picker.Show(window))
+        Open(paths[*choice]);
+}
+
+void Workspace::ShowSearchHistory() {
+    const auto entries = session_.ReadSearchHistory();
+    ItemPicker picker{Tr(L"Search History")};
+    for (const auto& entry : entries)
+        picker.labels.push_back(entry.text);
+    picker.remove = [&](std::optional<std::size_t> index) {
+        auto items = session_.ReadSearchHistory();
+        if (index)
+            std::erase(items, entries[*index]);
+        else
+            items.clear();
+        return session_.WriteSearchHistory(items);
+    };
+    if (const auto choice = picker.Show(window); choice && active_)
+        UseEditorSearch(active_, entries[*choice]);
 }
 
 void Workspace::CheckForUpdates() {
@@ -1624,6 +1682,9 @@ void Workspace::FillRecentMenu() {
 }
 
 void Workspace::Remember(const Path& path) {
+    if (settings_.pauseFiles)
+        return;
+    recent_ = session_.ReadRecent();
     if (path.empty() || (!recent_.empty() && recent_.front() == path))
         return;
     std::erase_if(recent_, [&](const Path& entry) {
@@ -1837,6 +1898,10 @@ LRESULT Workspace::Dispatch(UINT message, WPARAM wParam, LPARAM lParam) {
                       (ExplorerMenuInstalled() ? MF_CHECKED : MF_UNCHECKED));
         break;
     case WM_INITMENUPOPUP:
+        if (reinterpret_cast<HMENU>(wParam) == recentMenu_) {
+            recent_ = session_.ReadRecent();
+            FillRecentMenu();
+        }
         if (reinterpret_cast<HMENU>(wParam) == GetSubMenu(GetMenu(window), 1))
             UpdateEditorHistoryMenu(active_);
         break;
@@ -2050,6 +2115,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
         app->Open(file);
 
     ACCEL shortcuts[] = {
+        {FVIRTKEY | FCONTROL | FSHIFT, 'A', quickTabs},
+        {FVIRTKEY | FALT, VK_LEFT, navigateBack}, {FVIRTKEY | FALT, VK_RIGHT, navigateForward},
         {FVIRTKEY | FCONTROL | FSHIFT, 'V', toggleMarkdown},
         {FVIRTKEY | FCONTROL | FSHIFT, 'F', filterLines}, {FVIRTKEY | FCONTROL | FSHIFT, 'L', followFile},
         {FVIRTKEY | FCONTROL | FSHIFT, 'T', reopenClosed}, {FVIRTKEY | FCONTROL | FALT, 'S', saveAll},

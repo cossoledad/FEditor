@@ -1,5 +1,6 @@
 #pragma once
 
+#include "text_io.h"
 #include <filesystem>
 #include <string>
 #include <string_view>
@@ -27,6 +28,11 @@ struct EditorSettings {
     std::wstring chineseFontFace = L"Microsoft YaHei";
     int fontSize = 11;
     int zoomPercent = 100;
+    bool pauseFiles = false, pauseSearches = false;
+    bool manualPreview = false, spaces = false;
+    Encoding newEncoding = Encoding::utf8;
+    int newEol = 0; // Scintilla CRLF, CR, LF
+    int indentWidth = 4;
 };
 
 EditorSettings ReadEditorSettings(const std::filesystem::path& directory);

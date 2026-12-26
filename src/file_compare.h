@@ -9,6 +9,10 @@ struct CompareRequest {
     std::wstring leftTitle, rightTitle;
     bool quiet = false;
     bool valid = false;
+    // Present even for an empty editor buffer. CLI comparisons still read two paths.
+    std::optional<std::string> rightBytes;
+    Encoding rightEncoding = Encoding::utf8;
+    OpenOptions leftOptions;
 };
 
 // Arguments exclude the executable. An empty optional means normal editor startup.
@@ -44,4 +48,4 @@ struct Comparison {
 };
 
 Comparison CompareLines(CompareText left, CompareText right, std::stop_token stop = {});
-Comparison CompareFiles(const CompareRequest& request, std::stop_token stop = {});
+Comparison CompareFiles(CompareRequest request, std::stop_token stop = {});

@@ -26,7 +26,10 @@ enum Command : WORD {
     markMatches, autoReload, followFile, highlightLog, filterLines, compareFiles, toggleMarkdown,
     firstOpenEncoding = 1100, firstReopenEncoding = 1120, firstSaveEncoding = 1140,
     eolCrLf = 1160, eolLf, eolCr, languageAuto = 1170, firstLanguage,
-    firstRecentFile = 1200, firstEditorZoom = 1300, editorZoomIn = 1320, editorZoomOut, resetEditorZoom, printSelectedText
+    firstRecentFile = 1200, firstEditorZoom = 1300, editorZoomIn = 1320, editorZoomOut, resetEditorZoom, printSelectedText,
+    compareDisk, quickTabs, navigateBack, navigateForward, temporaryReadOnly, manageSearch,
+    pauseRecent, pauseSearch, preferSpaces, manualPreview,
+    defaultCrLf, defaultCr, defaultLf, firstDefaultIndent = 1360, firstDefaultEncoding = 1380
 };
 
 static_assert(toggleMarkdown < firstOpenEncoding);
@@ -68,6 +71,7 @@ void RestoreEditorView(HWND tab, ViewPosition view);
 void EditorDraftWarning(HWND tab, bool failed);
 bool RestoreEditorDraft(HWND tab, RecoveryDraft draft);
 bool LoadEditorResults(HWND tab, const TextSource& source);
+void UseEditorSearch(HWND tab, const SearchHistoryEntry& entry);
 void SetEditorTabLanguage(HWND tab, std::optional<Language> language);
 void ApplyEditorTabSettings(HWND tab, const EditorSettings& settings);
 void EditorTabWorkspaceChanged(HWND tab);
