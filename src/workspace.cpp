@@ -3,6 +3,7 @@
 #include "background_writer.h"
 #include "editor_fonts.h"
 #include "font_dialog.h"
+#include "formatter_dialog.h"
 #include "item_picker.h"
 #include "file_search_window.h"
 
@@ -1281,13 +1282,19 @@ void Workspace::CommandReceived(WORD command) {
         dialog.hInstance = instance;
         dialog.dwFlags = TDF_ENABLE_HYPERLINKS | TDF_POSITION_RELATIVE_TO_WINDOW | TDF_ALLOW_DIALOG_CANCELLATION;
         dialog.dwCommonButtons = TDCBF_CLOSE_BUTTON;
+        const TASKDIALOG_BUTTON tools{100, Tr(L"Formatting tools…")};
+        dialog.cButtons = 1;
+        dialog.pButtons = &tools;
+        dialog.nDefaultButton = IDCLOSE;
         dialog.pszWindowTitle = Tr(L"About FEditor");
         dialog.pszMainIcon = MAKEINTRESOURCEW(IDI_EDITOR);
         dialog.pszMainInstruction = version.c_str();
         dialog.pszContent = text.c_str();
         dialog.pfCallback = AboutLink;
         dialog.lpCallbackData = reinterpret_cast<LONG_PTR>(folder.c_str());
-        TaskDialogIndirect(&dialog, nullptr, nullptr, nullptr);
+        int choice = 0;
+        if (SUCCEEDED(TaskDialogIndirect(&dialog, &choice, nullptr, nullptr)) && choice == tools.nButtonID)
+            ShowFormattingTools(window);
         return;
     }
     case newFile: AddTab(); return;

@@ -1,4 +1,6 @@
 #include "document_format.h"
+#include "formatter_tools.h"
+#include "portable.h"
 #include "localization.h"
 
 #include <objbase.h>
@@ -225,11 +227,11 @@ std::wstring ClangStyle(const Path& filename, Language language, int indent) {
 
 Path FormatterExecutable(std::wstring_view name) {
     // Only use explicitly installed tools. Opening a document never adds its folder to the search.
-    std::wstring executable(32768, L'\0');
-    const auto length = GetModuleFileNameW(nullptr, executable.data(), static_cast<DWORD>(executable.size()));
-    if (length && length < executable.size()) {
-        executable.resize(length);
-        const auto adjacent = Path(executable).parent_path() / name;
+    if (auto installed = formatter::InstalledTool(name); !installed.empty())
+        return installed;
+    const auto executable = ExecutablePath();
+    if (!executable.empty()) {
+        const auto adjacent = executable.parent_path() / name;
         if (IsFile(adjacent))
             return adjacent;
     }
@@ -282,15 +284,12 @@ std::wstring Quote(std::wstring_view argument) {
     return result + L'"';
 }
 
-Handle RedirectedStream() {
-    std::wstring directory(32768, L'\0');
-    const auto length = GetTempPathW(static_cast<DWORD>(directory.size()), directory.data());
+Handle RedirectedStream(const Path& directory) {
     GUID id{};
     wchar_t name[40]{};
-    if (!length || length >= directory.size() || FAILED(CoCreateGuid(&id)) || !StringFromGUID2(id, name, 40))
+    if (FAILED(CoCreateGuid(&id)) || !StringFromGUID2(id, name, 40))
         throw std::wstring(Tr(L"Could not create a temporary formatter stream."));
-    directory.resize(length);
-    const auto path = Path(directory) / (std::wstring(L"feditor-") + name + L".tmp");
+    const auto path = directory / (std::wstring(name) + L".tmp");
     SECURITY_ATTRIBUTES access{sizeof(access), nullptr, TRUE};
     const auto stream = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, 0, &access, CREATE_NEW,
                                     FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
@@ -346,9 +345,13 @@ FormatResult RunFormatter(const Path& executable, const std::vector<std::wstring
         throw Cancelled{};
     if (text.size() >= std::numeric_limits<int>::max())
         return {{}, Tr(L"File too large for the formatter.")};
-    const auto input = RedirectedStream();
-    const auto output = RedirectedStream();
-    const auto diagnostics = RedirectedStream();
+    formatter::Scratch scratch;
+    const bool managed = executable == formatter::InstalledTool(executable.filename().native()) ||
+        (executable.filename() == L"clang-format.exe" && executable.parent_path() == ExecutablePath().parent_path());
+    auto environment = managed ? scratch.Environment() : std::wstring{};
+    const auto input = RedirectedStream(scratch.path);
+    const auto output = RedirectedStream(scratch.path);
+    const auto diagnostics = RedirectedStream(scratch.path);
     DWORD written = 0;
     if (!WriteFile(input.get(), text.data(), static_cast<DWORD>(text.size()), &written, nullptr) ||
         written != text.size())
@@ -369,7 +372,8 @@ FormatResult RunFormatter(const Path& executable, const std::vector<std::wstring
     startup.lpAttributeList = attributes.list;
     PROCESS_INFORMATION process{};
     if (!CreateProcessW(executable.c_str(), command.data(), nullptr, nullptr, TRUE,
-                        EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW, nullptr,
+                        EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
+                        managed ? environment.data() : nullptr,
                         executable.parent_path().c_str(), &startup.StartupInfo, &process))
         return {{}, Tr(L"Could not start ") + executable.filename().wstring() + L"."};
     const Handle processHandle(process.hProcess), threadHandle(process.hThread);
@@ -501,8 +505,9 @@ FormatResult FormatDocument(Language language, const Path& path, std::string tex
         }
         const auto executable = FormatterExecutable(tool);
         if (executable.empty())
-            return {{}, Tr(L"Install ") + std::wstring(tool) +
-                        Tr(L" and place it on PATH or alongside FEditor.exe.")};
+            return {{}, tool == L"clang-format.exe" ?
+                Tr(L"Restore clang-format.exe from the portable package.") :
+                TrFormat(L"Download {} in Help → About FEditor → Formatting tools.", tool)};
         auto result = RunFormatter(executable, arguments, text, stop);
         if (result.error.empty())
             result.text = NormalizeLineEndings(std::move(result.text), eol);
