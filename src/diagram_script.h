@@ -19,6 +19,12 @@ function load(url) {
     }));
     return loaded.get(url);
 }
+// Both clients run serially. Share the WebAssembly heap instead of
+// instantiating Graphviz for every dot fence.
+let viz;
+function graphviz() {
+    return viz ??= Viz.instance().catch(error => { viz = undefined; throw error; });
+}
 async function render(kind, text) {
     if (kind === 'm') {
         await load('/mermaid.min.js');
@@ -29,9 +35,10 @@ async function render(kind, text) {
     }
     await load('/viz-global.js');
     if (kind === 'd') {
-        const engine = await Viz.instance();
+        const engine = await graphviz();
         return engine.renderString(text, {format: 'svg'});
     }
+    globalThis.PLANTUML_VIZ ??= {instance:graphviz};
     const plant = await import('/plantuml.js');
     const lines = text.replace(/\r/g, '').trim().split('\n');
     if (!/^@start/i.test(lines[0])) {
@@ -73,7 +80,9 @@ async function raster(svg) {
     ctx.fillStyle = '#ffffff';
     ctx.fillRect(0,0,canvas.width,canvas.height);
     ctx.drawImage(img,0,0);
-    return canvas.toDataURL('image/png').split(',')[1];
+    const png = canvas.toDataURL('image/png').split(',')[1];
+    canvas.width = canvas.height = 0;
+    return png;
 }
 chrome.webview.addEventListener('message', async event => {
     try {
@@ -89,9 +98,18 @@ window.addEventListener('load', async () => {
     if (!document.body?.hasAttribute('data-print')) return send('ready');
     try {
         let fallback = false;
+        // Reference decoded images already on this page, without retaining
+        // another copy of the SVG. Bound the keys even for long, unique input.
+        const images = new Map();
         for (const block of document.querySelectorAll('pre[data-diagram]')) {
             try {
-                const svg = await render(block.dataset.diagram, block.textContent);
+                const kind = block.dataset.diagram, source = block.textContent;
+                const key = source.length <= 4096 ? kind + source : null;
+                if (key && images.has(key)) {
+                    block.replaceWith(images.get(key).cloneNode(false));
+                    continue;
+                }
+                const svg = await render(kind, source);
                 const vector = parse(svg);
                 // A CSS shadow filter can flatten each node to a bitmap in
                 // Chromium's PDF output. Keep outlines, fills and text native.
@@ -102,6 +120,7 @@ window.addEventListener('load', async () => {
                 img.style.width = Math.min(1200, vector.w * 1.25) + 'px';
                 img.className = 'diagram';
                 block.replaceWith(img);
+                if (key && images.size < 32) images.set(key, img);
             } catch {
                 fallback = true;
             }

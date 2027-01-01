@@ -20,19 +20,47 @@ struct Handle {
 // Anonymous handles are explicitly inherited by one copy of this executable.
 class Host {
     std::optional<formatter::Scratch> temp_;
-    Handle process_, request_, response_, close_;
+    Handle job_, process_, request_, response_, close_;
     Mapping frame_;
     std::stop_token shutdown_;
+
+    bool DrainedBy(ULONGLONG deadline) const {
+        for (;;) {
+            JOBOBJECT_BASIC_ACCOUNTING_INFORMATION info{};
+            if (!QueryInformationJobObject(job_.value, JobObjectBasicAccountingInformation, &info, sizeof(info), nullptr))
+                return false;
+            if (!info.ActiveProcesses)
+                return true;
+            if (GetTickCount64() >= deadline)
+                return false;
+            Sleep(10);
+        }
+    }
 public:
     explicit Host(std::stop_token shutdown) : shutdown_(shutdown) {}
     ~Host() {
-        if (process_.value) {
-            SetEvent(close_.value);
-            if (WaitForSingleObject(process_.value, 3500) == WAIT_TIMEOUT)
-                TerminateProcess(process_.value, 1);
+        if (!process_.value)
+            return;
+        // During controller startup a browser can already hold profile files,
+        // before WebView2 can supply its PID. Drain the entire private job
+        // before the caller releases the portable working directory.
+        SetEvent(close_.value);
+        const DWORD grace = shutdown_.stop_requested() ? 200 : 3500;
+        const auto deadline = GetTickCount64() + grace;
+        WaitForSingleObject(process_.value, grace);
+        if (!DrainedBy(deadline)) {
+            TerminateJobObject(job_.value, 1);
+            DrainedBy(GetTickCount64() + 1000);
         }
     }
     bool Start(const formatter::Scratch* print = nullptr) {
+        if (shutdown_.stop_requested())
+            return false;
+        job_.value = CreateJobObjectW(nullptr, nullptr);
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if (!job_.value || !SetInformationJobObject(job_.value, JobObjectExtendedLimitInformation, &limits, sizeof(limits)))
+            return false;
         SECURITY_ATTRIBUTES attributes{sizeof(attributes), nullptr, TRUE};
         Handle mapping{CreateFileMappingW(INVALID_HANDLE_VALUE, &attributes, PAGE_READWRITE, 0, sizeof(Frame), nullptr)};
         Handle parent{OpenProcess(SYNCHRONIZE, TRUE, GetCurrentProcessId())};
@@ -44,19 +72,21 @@ public:
             return false;
         HANDLE handles[]{mapping.value, request_.value, response_.value, parent.value, close_.value};
         SIZE_T size{};
-        InitializeProcThreadAttributeList(nullptr, 1, 0, &size);
+        InitializeProcThreadAttributeList(nullptr, 2, 0, &size);
         std::vector<BYTE> storage(size);
         STARTUPINFOEXW startup{};
         startup.StartupInfo.cb = sizeof(startup);
         startup.lpAttributeList = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(storage.data());
-        if (!InitializeProcThreadAttributeList(startup.lpAttributeList, 1, 0, &size))
+        if (!InitializeProcThreadAttributeList(startup.lpAttributeList, 2, 0, &size))
             return false;
         struct Attributes {
             LPPROC_THREAD_ATTRIBUTE_LIST list;
             ~Attributes() { DeleteProcThreadAttributeList(list); }
         } guard{startup.lpAttributeList};
         if (!UpdateProcThreadAttribute(guard.list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, handles,
-                                      sizeof(handles), nullptr, nullptr))
+                                      sizeof(handles), nullptr, nullptr) ||
+            !UpdateProcThreadAttribute(guard.list, 0, PROC_THREAD_ATTRIBUTE_JOB_LIST, &job_.value,
+                                      sizeof(job_.value), nullptr, nullptr))
             return false;
         const auto exe = ExecutablePath();
         auto cmd = L"\"" + exe.native() + L"\" " + hostFlag;
@@ -82,15 +112,10 @@ public:
         std::memcpy(frame_->data, &size, sizeof(size));
         if (!SetEvent(request_.value))
             return PrintStatus::failed;
-        const HANDLE events[]{response_.value, process_.value};
-        const auto deadline = GetTickCount64() + 120000;
-        while (!shutdown_.stop_requested() && GetTickCount64() < deadline) {
-            const auto result = WaitForMultipleObjects(2, events, FALSE, 40);
-            if (result == WAIT_OBJECT_0)
-                return static_cast<PrintStatus>(frame_->type);
-            if (result != WAIT_TIMEOUT)
-                break;
-        }
+        std::stop_callback cancel(shutdown_, [this] { SetEvent(close_.value); });
+        const HANDLE events[]{close_.value, response_.value, process_.value};
+        if (WaitForMultipleObjects(3, events, FALSE, 120000) == WAIT_OBJECT_0 + 1)
+            return static_cast<PrintStatus>(frame_->type);
         return PrintStatus::failed;
     }
 
@@ -127,6 +152,7 @@ struct Task {
     Batch batch;
     std::stop_token stop;
     std::promise<Batch> result;
+    std::packaged_task<PrintStatus()> print;
 };
 
 class Worker {
@@ -158,6 +184,13 @@ class Worker {
                     task = std::move(tasks_.front());
                     tasks_.pop_front();
                 }
+            }
+            // Do not overlap two WebView2 trees. The printing thread waits
+            // for this worker, never the UI thread.
+            if (task.print.valid()) {
+                browser.reset();
+                task.print();
+                continue;
             }
             if (task.batch.empty()) {
                 const auto now = GetTickCount64();
@@ -217,22 +250,50 @@ public:
         SetEvent(wake_.value);
     }
 
+    PrintStatus Print(const formatter::Scratch& scratch, PrintSize size, std::stop_token stop) {
+        if (!wake_.value || stop.stop_requested())
+            return PrintStatus::unavailable;
+        Task task;
+        task.stop = stop;
+        task.print = std::packaged_task<PrintStatus()>([&scratch, size, stop] {
+            if (stop.stop_requested())
+                return PrintStatus::failed;
+            Host host(stop);
+            return host.Start(&scratch) ? host.Print(size) : PrintStatus::unavailable;
+        });
+        auto result = task.print.get_future();
+        {
+            std::lock_guard lock(mutex_);
+            tasks_.push_front(std::move(task));
+            SetEvent(wake_.value);
+        }
+        // A queued export can be cancelled without waiting for a slow
+        // preview. Once dequeued, only the worker can complete the promise.
+        std::stop_callback cancel(stop, [&] {
+            std::lock_guard lock(mutex_);
+            for (auto it = tasks_.begin(); it != tasks_.end();) {
+                if (it->print.valid() && it->stop == stop) {
+                    it->print(); // observes the stop before starting a host
+                    it = tasks_.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        });
+        return result.get(); // keeps scratch alive until the job has drained
+    }
+
     std::future<Batch> Queue(Batch batch, std::stop_token stop) {
         std::lock_guard lock(mutex_);
         if (!wake_.value || batch.empty() || batch.size() > 12)
             throw std::runtime_error("Invalid diagram task");
         release_ = false;
-        std::erase_if(tasks_, [](const Task& t) { return t.stop.stop_requested(); });
+        std::erase_if(tasks_, [](const Task& t) { return !t.print.valid() && t.stop.stop_requested(); });
         tasks_.push_back({std::move(batch), stop});
         SetEvent(wake_.value);
         return tasks_.back().result.get_future();
     }
 };
-}
-
-PrintStatus PrintHtml(const formatter::Scratch& scratch, unsigned width, unsigned height, std::stop_token stop) {
-    Host host(stop);
-    return host.Start(&scratch) ? host.Print({width, height}) : PrintStatus::unavailable;
 }
 
 Kind Language(std::string_view token) {
@@ -270,6 +331,10 @@ bool Allowed(Kind kind, std::string_view text) {
 static Worker& Service() {
     static Worker worker;
     return worker;
+}
+
+PrintStatus PrintHtml(const formatter::Scratch& scratch, unsigned width, unsigned height, std::stop_token stop) {
+    return Service().Print(scratch, {width, height}, stop);
 }
 
 void ReleaseIdle() { Service().ReleaseIdle(); }

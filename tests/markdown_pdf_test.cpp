@@ -6,6 +6,8 @@
 #include <cstring>
 #include <algorithm>
 #include <iostream>
+#include <thread>
+#include <future>
 
 #define CHECK(test) do { if (!(test)) { std::cerr << "Line " << __LINE__ << ": " #test "\n"; return 1; } } while (0)
 
@@ -51,6 +53,71 @@ int Sections() {
         stop.request_stop();
         return PdfResult::written;
     }) == PdfResult::cancelled);
+    return 0;
+}
+
+// Cancel while the WebView2 environment is creating its profile, before
+// the controller can report a browser PID. Keep an unrelated workspace live.
+int CancelStartup() {
+    namespace fs = std::filesystem;
+    formatter::Scratch other;
+    const auto marker = other.path / "keep";
+    std::ofstream(marker) << "other job";
+    fs::path path;
+    {
+        formatter::Scratch scratch;
+        path = scratch.path;
+        std::ofstream(path / "print.html") << R"(<script src="/bridge.js"></script><body data-print>Test)";
+        std::stop_source cancel;
+        std::jthread observer([&](std::stop_token stop) {
+            const auto profile = path / L"WebView";
+            std::error_code error;
+            while (!stop.stop_requested()) {
+                if (fs::exists(profile, error)) {
+                    cancel.request_stop();
+                    return;
+                }
+                Sleep(1);
+            }
+        });
+        const auto status = diagrams::PrintHtml(scratch, 1670, 2140, cancel.get_token());
+        observer.request_stop();
+        observer.join();
+        CHECK(cancel.stop_requested());
+        CHECK(status != diagrams::PrintStatus::complete);
+    }
+    CHECK(!fs::exists(path));
+    Sleep(150);
+    CHECK(!fs::exists(path) && fs::exists(marker));
+    return 0;
+}
+
+// A slow active renderer must not block cancellation of a queued export.
+int CancelQueued() {
+    using namespace std::chrono_literals;
+    formatter::Scratch active, queued;
+    // No bridge, so this page cannot report ready before cancellation.
+    std::ofstream(active.path / "print.html") << "<body>Waiting";
+    std::stop_source first, second;
+    auto run = [&](const formatter::Scratch& dir, std::stop_token token) {
+        return diagrams::PrintHtml(dir, 1670, 2140, token);
+    };
+    auto running = std::async(std::launch::async, run, std::cref(active), first.get_token());
+    const auto deadline = GetTickCount64() + 10000;
+    while (!std::filesystem::exists(active.path / L"WebView")) {
+        if (running.wait_for(5ms) == std::future_status::ready || GetTickCount64() >= deadline) {
+            first.request_stop();
+            return 1;
+        }
+    }
+    auto pending = std::async(std::launch::async, run, std::cref(queued), second.get_token());
+    const bool waiting = pending.wait_for(50ms) == std::future_status::timeout;
+    second.request_stop();
+    const bool cancelled = pending.wait_for(2s) == std::future_status::ready;
+    first.request_stop();
+    running.get();
+    CHECK(waiting && cancelled && pending.get() != diagrams::PrintStatus::complete);
+    CHECK(std::filesystem::is_empty(queued.path));
     return 0;
 }
 
@@ -149,6 +216,8 @@ int wmain(int argc, wchar_t** argv) {
         if (status == PdfResult::runtime)
             return 0;
         CHECK(status == PdfResult::written);
+        CHECK(!CancelStartup());
+        CHECK(!CancelQueued());
         {
             std::ifstream input(path, std::ios::binary);
             const std::string pdf(std::istreambuf_iterator<char>(input), {});

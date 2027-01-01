@@ -45,10 +45,12 @@ ComPtr<IStream> Script(std::wstring_view name) {
                                     FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN, nullptr)};
             if (file.value == INVALID_HANDLE_VALUE || !VerifyFile(path, asset, {}))
                 return {};
-            std::string bytes(asset.bytes, '\0');
-            DWORD read{};
-            if (ReadFile(file.value, bytes.data(), asset.bytes, &read, nullptr) && read == asset.bytes)
-                return Memory(bytes);
+            // Stream the verified file instead of copying it twice into the
+            // host heap. Keep the deny-write handle until the stream owns it.
+            ComPtr<IStream> stream;
+            if (SUCCEEDED(SHCreateStreamOnFileEx(path.c_str(), STGM_READ | STGM_SHARE_DENY_WRITE,
+                                                0, FALSE, nullptr, &stream)))
+                return stream;
         }
     }
     return {};
@@ -101,7 +103,6 @@ struct Reply {
 // WebView2 interfaces stay on a dedicated STA. The editor never waits for
 // browser startup, rendering, or profile cleanup while handling messages.
 class Browser {
-    formatter::Scratch scratch_;
     HWND window_{};
     std::shared_ptr<Reply> state_ = std::make_shared<Reply>();
     ComPtr<ICoreWebView2> view_;
@@ -122,20 +123,12 @@ class Browser {
 public:
     explicit Browser(HANDLE close) : close_(close) {}
     ~Browser() {
-        UINT32 pid{};
-        if (view_)
-            view_->get_BrowserProcessId(&pid);
-        Handle process{pid ? OpenProcess(SYNCHRONIZE, FALSE, pid) : nullptr};
         if (state_->controller)
             state_->controller->Close();
         view_.Reset();
         state_.reset();
         if (window_)
             DestroyWindow(window_);
-        const auto until = std::chrono::steady_clock::now() + 2s;
-        while (process.value && WaitForSingleObject(process.value, 20) == WAIT_TIMEOUT &&
-               std::chrono::steady_clock::now() < until)
-            Pump();
     }
 
     bool Start(bool print = false) {
@@ -147,8 +140,9 @@ public:
         auto options = Make<CoreWebView2EnvironmentOptions>();
         std::wstring args = L"--disable-background-networking --disable-sync --disable-extensions --no-first-run "
                             L"--disable-component-update --disk-cache-size=1048576 --host-resolver-rules=\"MAP * ~NOTFOUND\"";
+        args += L" --js-flags=--optimize-for-size";
         if (print)
-            args += L" --disable-gpu --disable-gpu-compositing --js-flags=--optimize-for-size";
+            args += L" --disable-gpu --disable-gpu-compositing";
         if (!options || FAILED(options->put_AdditionalBrowserArguments(args.c_str())))
             return false;
         const auto envReady = Callback<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler>(
@@ -162,8 +156,11 @@ public:
             });
         const auto& runtime = Runtime();
         const auto local = runtime.Version() == runtime.version ? runtime.Directory() : formatter::Path{};
-        if (FAILED(CreateCoreWebView2EnvironmentWithOptions(local.empty() ? nullptr : local.c_str(),
-                                                           scratch_.path.c_str(), options.Get(), envReady.Get())) ||
+        // The parent owns this unique workspace, even on interrupted startup.
+        const auto profile = std::filesystem::absolute(L"WebView");
+        if (WaitForSingleObject(close_, 0) != WAIT_TIMEOUT ||
+            FAILED(CreateCoreWebView2EnvironmentWithOptions(local.empty() ? nullptr : local.c_str(),
+                                                           profile.c_str(), options.Get(), envReady.Get())) ||
             !Wait() || !state_->environment)
             return false;
         const auto controllerReady = Callback<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler>(
@@ -190,7 +187,7 @@ public:
         if (FAILED(state_->controller->get_CoreWebView2(&view_)))
             return false;
         ComPtr<ICoreWebView2_19> memory;
-        if (print && SUCCEEDED(view_.As(&memory)))
+        if (SUCCEEDED(view_.As(&memory)))
             memory->put_MemoryUsageTargetLevel(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW);
         ComPtr<ICoreWebView2Settings> settings;
         if (FAILED(view_->get_Settings(&settings)))

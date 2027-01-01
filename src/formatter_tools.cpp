@@ -154,7 +154,16 @@ Scratch::~Scratch() {
     if (path.empty())
         return;
     std::error_code error;
-    std::filesystem::remove_all(path, error);
+    // A process may have just exited while Windows is still releasing its
+    // last file handles. Retry only this instance's private directory.
+    for (DWORD delay : {0u, 15u, 45u, 90u}) {
+        if (delay)
+            Sleep(delay);
+        std::filesystem::remove_all(path, error);
+        if (!error || (error.value() != ERROR_SHARING_VIOLATION && error.value() != ERROR_ACCESS_DENIED &&
+                       error.value() != ERROR_DIR_NOT_EMPTY))
+            break;
+    }
 }
 
 // A private Unicode environment block. No inherited user caches, toolchain

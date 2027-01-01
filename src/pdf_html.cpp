@@ -272,7 +272,6 @@ PdfResult WritePagedPdf(const std::filesystem::path& destination, const TextSour
     if (stop.stop_requested()) return PdfResult::cancelled;
     if (!out) return PdfResult::failed;
     if (result != PdfResult::written) return result;
-    diagrams::ReleaseIdle();
     const auto status = diagrams::PrintHtml(scratch, layout.width, layout.height, stop);
     if (stop.stop_requested()) return PdfResult::cancelled;
     if (status == diagrams::PrintStatus::unavailable) return PdfResult::runtime;

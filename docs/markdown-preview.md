@@ -38,7 +38,7 @@ digraph { rankdir=LR; Markdown -> Mermaid; Markdown -> PlantUML; }
 
 - 组件位于 `FEditorData\Tools`。下载时校验 SHA-256，版本随 FEditor 固定。可验证、重新下载或卸载。便携 WebView2 安装后优先使用，解压和下载合计需约 1.4 GiB 可用空间。请使用本机磁盘。[微软运行时分发说明](https://learn.microsoft.com/microsoft-edge/webview2/concepts/distribution)
 - [Mermaid](https://github.com/mermaid-js/mermaid) 和 [PlantUML](https://github.com/plantuml/plantuml/blob/master/PUBLISHING_NPM.md) 使用本地脚本。图表无需 Java、Node.js 或在线服务。禁止外部资源、PlantUML 预处理指令和 Mermaid 初始化指令。可用语法以浏览器版为准。高对比度、组件缺失、渲染失败或图表超限时保留源码。
-- 普通文本及无图表的预览不启动 WebView2。同一编辑器进程共享一个按需启动的绘图进程，只传递图表内容和 PNG。关闭图表预览或空闲约 6 秒后释放。临时配置和缓存位于便携目录，正常关闭时清理。
+- 普通文本及无图表的预览不启动 WebView2。同一编辑器进程共享一个按需启动的绘图进程，只传递图表内容和 PNG。关闭图表预览或空闲约 6 秒后释放。预览和 PDF 导出轮流使用渲染进程。完成或取消时，等本次任务的子进程退出后清理便携目录中的临时缓存。
 - 每个预览区最多处理 12 个图表块，单块最多 32 KiB。相同内容复用结果，PNG 缓存合计最多 2 MiB。图表与普通图片共享下方像素预算。大文件窗口裁断的图表可能只显示源码。
 
 ## 导出 PDF
@@ -49,7 +49,7 @@ digraph { rankdir=LR; Markdown -> Mermaid; Markdown -> PlantUML; }
 - 页码可关闭、居左、居中或居右。也可以关闭独立页码，在页眉或页脚输入“第 {page} 页”。有页眉或页脚时，对应页边距至少 10 mm。点“继续”后记住设置和页眉页脚文字，保存在 `FEditorData/pdf.ini`。
 - 表格和短代码块尽量保持整块。长表重复表头，表格行尽量不拆分。长代码按行分页。图片按版心等比缩放。正文可搜索、复制，链接保留颜色和下划线。
 - 标准纸张的普通正文沿用 Microsoft Print to PDF。含表格、围栏代码、图片、图表或非标准尺寸时，按需启动独立的 WebView2 排版进程（131 及以上），完成后退出。临时文件位于便携目录。可在 **帮助 → 组件管理** 下载运行时和图表组件。
-- Mermaid、PlantUML 和 Graphviz 从 SVG 直接排版，去掉可能触发栅格化的阴影滤镜。导出也支持本地 SVG（最多 1 MiB）。PNG、JPEG 等仍是位图。组件缺失、图表失败或图片不可读时保留源码或替代文字并提示。
+- Mermaid、PlantUML 和 Graphviz 从 SVG 直接排版，去掉可能触发栅格化的阴影滤镜。一次导出共用一个 Graphviz 实例，最多复用 32 种相同的短图表。导出也支持本地 SVG（最多 1 MiB）。PNG、JPEG 等仍是位图。组件缺失、图表失败或图片不可读时保留源码或替代文字并提示。
 - 每次读取最多 128 KiB。单个无法分段的区块最多 512 KiB。跨段引用、嵌套列表的排版可能与连续预览不同。增强排版每份最多 128 个图表、256 张本地图片（源文件合计 16 MiB，位图合计约 3,355 万像素），排版文件最多 32 MiB，并限制节点数。运行时不可用或排版文件超限时，标准纸张可回退到基础排版，图表可能为位图。取消、失败或目标文件在导出期间发生变化时保留已有文件。
 
 ## 刷新与内存
@@ -71,6 +71,6 @@ Windows x64 Release，隔离编辑器标签，连续开关 10 轮。耗时统计
 
 常规 CTest 不联网。需要验证真实图表时，在带有图表组件的独立测试目录中运行 `diagram_test.exe --live` 和 `markdown_test.exe --live`。在全新的测试目录中运行 `diagram_test.exe --download` 可验证下载、渲染、卸载和用户文件保留。
 
-CTest 的 markdown_pdf 验证分段、围栏、取消与读取失败。本机有 PDF 队列时额外验证实际写入、替代文字、覆盖保护与外部修改冲突。在装有图表组件的测试目录中运行 `markdown_pdf_test.exe 输入.md 输出.pdf` 可生成完整样张。
+CTest 的 markdown_pdf 验证分段、围栏、取消与读取失败。支持增强导出时还会验证启动期间取消和缓存清理。本机有 PDF 队列时额外验证实际写入、替代文字、覆盖保护与外部修改冲突。在装有图表组件的测试目录中运行 `markdown_pdf_test.exe 输入.md 输出.pdf` 可生成完整样张。
 
 CTest 的 markdown_live_preview 覆盖分栏重绘、实际位图嵌入、表格后的定位、代码样式、远距离跳转、围栏失效、撤销和取消刷新。
