@@ -58,7 +58,7 @@ int wmain(int argc, wchar_t** argv) {
     if (argc == 2 && std::wstring_view(argv[1]).starts_with(diagrams::hostFlag))
         return diagrams::RunHost(argv[1]);
     namespace fs = std::filesystem;
-    const bool live = argc == 3;
+    const bool live = argc >= 3;
     CHECK(!Sections());
     const auto path = live ? fs::absolute(argv[2]) :
         fs::current_path() / (L"markdown-" + std::to_wstring(GetCurrentProcessId()) + L".pdf");
@@ -85,13 +85,39 @@ int wmain(int argc, wchar_t** argv) {
     std::stop_source cancel;
     cancel.request_stop();
     CHECK(WriteMarkdownPdf(path, source, style, cancel.get_token()) == PdfResult::cancelled);
-    auto result = WriteMarkdownPdf(path, source, style);
+    PdfLayout layout;
+    CHECK(layout.Valid() && layout.Paper() == DMPAPER_A4);
+    CHECK((PdfLayout{2159, 2794}.Paper() == DMPAPER_LETTER));
+    CHECK((PdfLayout{2970, 4200}.Paper() == DMPAPER_A3));
+    CHECK((PdfLayout{1480, 2100}.Paper() == DMPAPER_A5));
+    CHECK((PdfLayout{2159, 3556}.Paper() == DMPAPER_LEGAL));
+    CHECK((!PdfLayout{1670, 2140}.Paper()));
+    CHECK((!PdfLayout{800, 800, 20, 21}.Valid()));
+    CHECK((!PdfLayout{800, 800, 0, 0, 6, 10, L"Header"}.Valid()));
+    CHECK((!PdfLayout{800, 800, 0, 0, 10, 6, L"", L"", 2}.Valid()));
+    if (argc == 4) {
+        layout = {1670, 2140, 14, 22, 20, 17, L"FEditor · Page {page}", L"中文页脚", 3};
+        if (std::wstring_view(argv[3]) == L"--standard") {
+            layout.width = 2100;
+            layout.height = 2970;
+        }
+    }
+    auto result = WriteMarkdownPdf(path, source, style, {}, layout);
     std::cerr << "PDF result " << static_cast<int>(result) << "\n";
     if (!live && result == PdfResult::unavailable)
         return 0;
-    CHECK(result == PdfResult::written && fs::file_size(path) > 100);
+    CHECK((result == PdfResult::written || (!live && result == PdfResult::basic)) && fs::file_size(path) > 100);
     if (!live) {
+        auto preset = layout;
+        preset.number = 1;
+        preset.header = L"中文 {page}";
+        preset.footer = L"Footer";
+        const auto plain = WriteMarkdownPdf(path, Source("Simple page"), style, {}, preset);
+        CHECK(plain == PdfResult::written || plain == PdfResult::unavailable);
         const auto before = SnapshotFile(path);
+        preset.bottom = 0;
+        CHECK(WriteMarkdownPdf(path, source, style, {}, preset) == PdfResult::failed);
+        CHECK(before.Matches(SnapshotFile(path)));
         CHECK(before.status == FileStatus::present);
         CHECK(WriteMarkdownPdf(path, {1, [](auto, auto) { return false; }}, style) == PdfResult::failed);
         CHECK(before.Matches(SnapshotFile(path)));
@@ -112,6 +138,27 @@ int wmain(int argc, wchar_t** argv) {
         CHECK(WriteMarkdownPdf(path, conflict, style) == PdfResult::failed);
         std::string line;
         CHECK(std::getline(std::ifstream(path), line) && line == "Changed outside");
+        fs::remove(path);
+        // Exercise custom paper independently of the Windows PDF driver.
+        const auto svg = path.parent_path() / (path.stem().wstring() + L".svg");
+        std::ofstream(svg) << R"(<svg xmlns="http://www.w3.org/2000/svg" width="64" height="48"><circle cx="20" cy="20" r="14"/></svg>)";
+        const std::string vector = "![local](" + svg.filename().string() + ")\n\n" + text;
+        PdfLayout custom{1670, 2140, 14, 22, 20, 17, L"中文 {page}", L"Footer", 3};
+        const auto status = WriteMarkdownPdf(path, Source(vector), style, {}, custom);
+        fs::remove(svg);
+        if (status == PdfResult::runtime)
+            return 0;
+        CHECK(status == PdfResult::written);
+        {
+            std::ifstream input(path, std::ios::binary);
+            const std::string pdf(std::istreambuf_iterator<char>(input), {});
+            const auto box = pdf.find("/MediaBox");
+            CHECK(box != pdf.npos && pdf.find("/Subtype /Image") == pdf.npos);
+            float width{}, height{};
+            CHECK(sscanf_s(pdf.data() + box, "/MediaBox [0 0 %f %f", &width, &height) == 2);
+            CHECK(width > 472 && width < 475 && height > 605 && height < 608);
+            CHECK(pdf.find("/MediaBox", box + 1) != pdf.npos);
+        }
         fs::remove(path);
     }
     return 0;

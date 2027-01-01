@@ -1,4 +1,5 @@
 #include "markdown_pdf.h"
+#include "pdf_html.h"
 #include "markdown_preview.h"
 #include "background_writer.h"
 #include "localization.h"
@@ -17,7 +18,7 @@ using namespace std::chrono_literals;
 using Path = std::filesystem::path;
 
 // Never fall back to the default printer, even if a queue was renamed.
-HDC OpenPdfDevice() {
+HDC OpenPdfDevice(int paper) {
     wchar_t name[] = L"Microsoft Print to PDF";
     HANDLE printer{};
     if (!OpenPrinterW(name, &printer, nullptr))
@@ -35,7 +36,7 @@ HDC OpenPdfDevice() {
     auto& mode = *info->pDevMode;
     mode.dmFields &= ~(DM_PAPERLENGTH | DM_PAPERWIDTH);
     mode.dmFields |= DM_PAPERSIZE | DM_ORIENTATION | DM_COLOR | DM_COPIES;
-    mode.dmPaperSize = DMPAPER_A4;
+    mode.dmPaperSize = static_cast<short>(paper);
     mode.dmOrientation = DMORIENT_PORTRAIT;
     mode.dmColor = DMCOLOR_COLOR;
     mode.dmCopies = 1;
@@ -70,7 +71,9 @@ struct Output {
 };
 
 struct Printer {
-    HDC dc = OpenPdfDevice();
+    const PdfLayout& layout;
+    HDC dc = OpenPdfDevice(layout.Paper());
+    int pageNumber = 0;
     bool ole = SUCCEEDED(OleInitialize(nullptr));
     HMODULE module = LoadLibraryExW(L"Msftedit.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     HWND pane{};
@@ -97,8 +100,8 @@ struct Printer {
         const int x = GetDeviceCaps(dc, LOGPIXELSX), y = GetDeviceCaps(dc, LOGPIXELSY);
         paper.right = MulDiv(GetDeviceCaps(dc, PHYSICALWIDTH), 1440, x);
         paper.bottom = MulDiv(GetDeviceCaps(dc, PHYSICALHEIGHT), 1440, y);
-        constexpr int margin = 1020; // 18 mm
-        body = {margin, margin, paper.right - margin, paper.bottom - margin};
+        auto mm = [](int value) { return MulDiv(value, 14400, 254); };
+        body = {mm(layout.left), mm(layout.top), paper.right - mm(layout.right), paper.bottom - mm(layout.bottom)};
         OffsetRect(&body, -MulDiv(GetDeviceCaps(dc, PHYSICALOFFSETX), 1440, x),
                    -MulDiv(GetDeviceCaps(dc, PHYSICALOFFSETY), 1440, y));
         if (body.right <= body.left || body.bottom <= body.top)
@@ -111,8 +114,41 @@ struct Printer {
         return printing;
     }
 
+    bool Margins() {
+        if (layout.header.empty() && layout.footer.empty() && !layout.number)
+            return true;
+        const auto number = std::to_wstring(++pageNumber);
+        const int x = GetDeviceCaps(dc, LOGPIXELSX), y = GetDeviceCaps(dc, LOGPIXELSY);
+        const int left = MulDiv(body.left, x, 1440), right = MulDiv(body.right, x, 1440);
+        const auto font = CreateFontW(-MulDiv(9, y, 72), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, DEFAULT_QUALITY, DEFAULT_PITCH, L"Microsoft YaHei");
+        if (!font) return false;
+        const auto saved = SaveDC(dc);
+        SelectObject(dc, font);
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, RGB(87,96,106));
+        auto draw = [&](std::wstring text, bool header, int a, int b, UINT align) {
+            if (text.empty()) return true;
+            for (std::size_t i = 0; (i = text.find(L"{page}", i)) != text.npos; i += number.size())
+                text.replace(i, 6, number);
+            const auto height = MulDiv(header ? layout.top : layout.bottom, y * 10, 254);
+            const auto start = header ? MulDiv(body.top, y, 1440) - height : MulDiv(body.bottom, y, 1440);
+            RECT area{a, start, b, start + height};
+            return DrawTextW(dc, text.c_str(), -1, &area, align | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS) != 0;
+        };
+        const auto space = (right - left) / 6;
+        const int end = layout.number == 2 ? left + 2 * space : layout.number == 3 ? right - space : right;
+        const bool ok = draw(layout.header, true, left, right, DT_LEFT) &&
+            draw(layout.footer, false, layout.number == 1 ? left + space : left, end, layout.number == 1 ? DT_RIGHT : DT_LEFT) &&
+            (!layout.number || draw(number, false, left, right, layout.number == 1 ? DT_LEFT :
+                layout.number == 2 ? DT_CENTER : DT_RIGHT));
+        RestoreDC(dc, saved);
+        DeleteObject(font);
+        return ok;
+    }
+
     bool FinishPage() {
-        if (inPage && EndPage(dc) <= 0)
+        if (inPage && (!Margins() || EndPage(dc) <= 0))
             return false;
         top = body.top;
         inPage = false;
@@ -234,19 +270,13 @@ PdfResult StreamMarkdownSections(const TextSource& source, std::stop_token stop,
     return PdfResult::written;
 }
 
-PdfResult WriteMarkdownPdf(const Path& destination, const TextSource& source, MarkdownStyle style, std::stop_token stop) {
-    if (stop.stop_requested())
-        return PdfResult::cancelled;
-    if (!source.size || _wcsicmp(destination.extension().c_str(), L".pdf"))
-        return PdfResult::failed;
-    const auto expected = SnapshotFile(destination);
-    if (expected.status == FileStatus::unavailable)
-        return PdfResult::failed;
-    Output output;
-    Printer printer;
+namespace {
+PdfResult NativePdf(const Path& path, const TextSource& source, MarkdownStyle& style, std::stop_token stop,
+                    const PdfLayout& layout) {
+    Printer printer{layout};
     if (!printer.dc)
         return PdfResult::unavailable;
-    if (!output.Reserve(destination) || !printer.Start(output.path, style))
+    if (!printer.Start(path, style))
         return PdfResult::failed;
     auto result = StreamMarkdownSections(source, stop, [&](std::string_view text) {
         return printer.Write(text, style, stop);
@@ -258,6 +288,53 @@ PdfResult WriteMarkdownPdf(const Path& destination, const TextSource& source, Ma
     if (!printer.hasContent || !printer.FinishPage() || EndDoc(printer.dc) <= 0)
         return PdfResult::failed;
     printer.printing = false;
+    return printer.fallback ? PdfResult::withFallback : PdfResult::written;
+}
+
+// Probe with bounded reads. A marker can straddle two reads.
+std::optional<bool> NeedsPagination(const TextSource& source, std::stop_token stop) {
+    std::string block(128 * 1024, '\0');
+    for (std::size_t pos = 0; pos < source.size;) {
+        const auto size = std::min(block.size(), source.size - pos);
+        if (stop.stop_requested() || !source.read(pos, {block.data(), size}))
+            return std::nullopt;
+        const std::string_view part(block.data(), size);
+        if (part.find("```") != part.npos || part.find("~~~") != part.npos || part.find("![") != part.npos ||
+            (part.find('|') != part.npos && part.find("--") != part.npos))
+            return true;
+        if (pos + size == source.size) break;
+        pos += size - 4;
+    }
+    return false;
+}
+}
+
+PdfResult WriteMarkdownPdf(const Path& destination, const TextSource& source, MarkdownStyle style,
+                           std::stop_token stop, const PdfLayout& layout) {
+    if (stop.stop_requested())
+        return PdfResult::cancelled;
+    if (!source.size || _wcsicmp(destination.extension().c_str(), L".pdf"))
+        return PdfResult::failed;
+    const auto expected = SnapshotFile(destination);
+    if (expected.status == FileStatus::unavailable)
+        return PdfResult::failed;
+    Output output;
+    if (!layout.Valid() || !output.Reserve(destination))
+        return PdfResult::failed;
+    const auto paged = layout.Paper() ? NeedsPagination(source, stop) : std::optional{true};
+    if (stop.stop_requested()) return PdfResult::cancelled;
+    if (!paged) return PdfResult::failed;
+    auto result = *paged ? WritePagedPdf(output.path, source, style, layout, stop) :
+                           NativePdf(output.path, source, style, stop, layout);
+    // Large documents can exceed the browser layout budget. Keep the
+    // streaming exporter available on standard paper and disclose any fallback.
+    if (layout.Paper() && *paged && (result == PdfResult::runtime || result == PdfResult::tooLarge)) {
+        result = NativePdf(output.path, source, style, stop, layout);
+        if (result == PdfResult::written)
+            result = PdfResult::basic;
+    }
+    if (result != PdfResult::written && result != PdfResult::basic && result != PdfResult::withFallback)
+        return result;
     // The spooler may release the file after EndDoc returns.
     for (int attempt = 0; attempt < 200; ++attempt) {
         if (stop.stop_requested())
@@ -270,7 +347,7 @@ PdfResult WriteMarkdownPdf(const Path& destination, const TextSource& source, Ma
                 flags |= MOVEFILE_REPLACE_EXISTING;
             if (MoveFileExW(output.path.c_str(), destination.c_str(), flags)) {
                 output.path.clear();
-                return printer.fallback ? PdfResult::withFallback : PdfResult::written;
+                return result;
             }
             if (GetLastError() != ERROR_SHARING_VIOLATION)
                 return PdfResult::failed;
@@ -285,6 +362,7 @@ struct ExportJob {
     Path destination;
     const TextSource& source;
     MarkdownStyle style;
+    PdfLayout layout;
     std::stop_source cancel;
     BackgroundWriter<PdfResult> writer;
     PdfResult result = PdfResult::failed;
@@ -313,7 +391,7 @@ struct ExportJob {
                         TextSource stream{job.source.size, [&job](std::size_t pos, std::span<char> bytes) {
                             return job.writer.Read(job.source, pos, bytes);
                         }};
-                        return WriteMarkdownPdf(job.destination, stream, std::move(job.style), job.cancel.get_token());
+                        return WriteMarkdownPdf(job.destination, stream, std::move(job.style), job.cancel.get_token(), job.layout);
                     });
                 }
             } catch (...) {}
@@ -333,6 +411,9 @@ struct ExportJob {
 }
 
 void ExportMarkdownPdf(HWND owner, Path suggestion, const TextSource& source, MarkdownStyle style) try {
+    PdfLayout layout;
+    if (!ConfigurePdf(owner, layout))
+        return;
     auto name = suggestion;
     name.replace_extension(L".pdf");
     std::wstring file(32768, L'\0');
@@ -351,7 +432,7 @@ void ExportMarkdownPdf(HWND owner, Path suggestion, const TextSource& source, Ma
             MessageBoxW(owner, Tr(L"Could not open the file dialog."), L"FEditor", MB_OK | MB_ICONERROR);
         return;
     }
-    ExportJob job{Path(file.c_str()), source, std::move(style)};
+    ExportJob job{Path(file.c_str()), source, std::move(style), std::move(layout)};
     std::error_code error;
     if (_wcsicmp(job.destination.extension().c_str(), L".pdf") == 0 &&
         !(suggestion.is_absolute() && std::filesystem::equivalent(suggestion, job.destination, error))) {
@@ -370,9 +451,13 @@ void ExportMarkdownPdf(HWND owner, Path suggestion, const TextSource& source, Ma
     switch (job.result) {
     case PdfResult::written:
     case PdfResult::cancelled: return;
+    case PdfResult::basic:
+        MessageBoxW(owner, Tr(L"PDF saved with basic layout. Diagrams may be rasterized."), L"FEditor", MB_OK | MB_ICONINFORMATION);
+        return;
     case PdfResult::withFallback:
         MessageBoxW(owner, Tr(L"PDF saved. Some images or diagrams are shown as text."), L"FEditor", MB_OK | MB_ICONINFORMATION);
         return;
+    case PdfResult::runtime: message = Tr(L"Install WebView2 in Help → Components for custom paper."); break;
     case PdfResult::unavailable: message = Tr(L"Enable Microsoft Print to PDF in Windows."); break;
     case PdfResult::tooLarge: message = Tr(L"Markdown block too large or complex to export."); break;
     default: message = Tr(L"Could not export PDF."); break;

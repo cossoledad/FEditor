@@ -6,6 +6,7 @@
 #include <cstring>
 #include <deque>
 #include <mutex>
+#include <optional>
 #include <thread>
 
 namespace diagrams {
@@ -18,7 +19,7 @@ struct Handle {
 // Keep the WebView2 client DLL and its heaps out of the editing process.
 // Anonymous handles are explicitly inherited by one copy of this executable.
 class Host {
-    formatter::Scratch temp_;
+    std::optional<formatter::Scratch> temp_;
     Handle process_, request_, response_, close_;
     Mapping frame_;
     std::stop_token shutdown_;
@@ -31,7 +32,7 @@ public:
                 TerminateProcess(process_.value, 1);
         }
     }
-    bool Start() {
+    bool Start(const formatter::Scratch* print = nullptr) {
         SECURITY_ATTRIBUTES attributes{sizeof(attributes), nullptr, TRUE};
         Handle mapping{CreateFileMappingW(INVALID_HANDLE_VALUE, &attributes, PAGE_READWRITE, 0, sizeof(Frame), nullptr)};
         Handle parent{OpenProcess(SYNCHRONIZE, TRUE, GetCurrentProcessId())};
@@ -64,16 +65,35 @@ public:
                 cmd += L',';
             cmd += std::to_wstring(reinterpret_cast<std::uintptr_t>(handle));
         }
-        auto env = temp_.Environment();
+        const auto& directory = print ? *print : temp_.emplace();
+        auto env = directory.Environment();
         PROCESS_INFORMATION child{};
         if (!CreateProcessW(exe.c_str(), cmd.data(), nullptr, nullptr, TRUE,
                             CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW,
-                            env.data(), temp_.path.c_str(), &startup.StartupInfo, &child))
+                            env.data(), directory.path.c_str(), &startup.StartupInfo, &child))
             return false;
         CloseHandle(child.hThread);
         process_.value = child.hProcess;
         return true;
     }
+    PrintStatus Print(PrintSize size) {
+        frame_->type = 0;
+        frame_->length = sizeof(size);
+        std::memcpy(frame_->data, &size, sizeof(size));
+        if (!SetEvent(request_.value))
+            return PrintStatus::failed;
+        const HANDLE events[]{response_.value, process_.value};
+        const auto deadline = GetTickCount64() + 120000;
+        while (!shutdown_.stop_requested() && GetTickCount64() < deadline) {
+            const auto result = WaitForMultipleObjects(2, events, FALSE, 40);
+            if (result == WAIT_OBJECT_0)
+                return static_cast<PrintStatus>(frame_->type);
+            if (result != WAIT_TIMEOUT)
+                break;
+        }
+        return PrintStatus::failed;
+    }
+
     bool Render(Diagram& item, std::stop_token stop) {
         if (!Allowed(item.kind, item.source) || !Installed(item.kind)) {
             item.status = Status::invalid;
@@ -208,6 +228,11 @@ public:
         return tasks_.back().result.get_future();
     }
 };
+}
+
+PrintStatus PrintHtml(const formatter::Scratch& scratch, unsigned width, unsigned height, std::stop_token stop) {
+    Host host(stop);
+    return host.Start(&scratch) ? host.Print({width, height}) : PrintStatus::unavailable;
 }
 
 Kind Language(std::string_view token) {

@@ -54,7 +54,7 @@ ComPtr<IStream> Script(std::wstring_view name) {
     return {};
 }
 
-HRESULT Respond(ICoreWebView2Environment* env, ICoreWebView2WebResourceRequestedEventArgs* args) noexcept {
+HRESULT Respond(ICoreWebView2Environment* env, ICoreWebView2WebResourceRequestedEventArgs* args, bool print) noexcept {
     ComPtr<IStream> stream;
     bool html = false;
     try {
@@ -64,7 +64,10 @@ HRESULT Respond(ICoreWebView2Environment* env, ICoreWebView2WebResourceRequested
             const std::wstring_view url(uri.value);
             if (url == origin) {
                 html = true;
-                stream = Memory(hostPage);
+                if (print)
+                    SHCreateStreamOnFileEx(std::filesystem::absolute(L"print.html").c_str(), STGM_READ | STGM_SHARE_DENY_WRITE, 0, FALSE, nullptr, &stream);
+                else
+                    stream = Memory(hostPage);
             } else if (url.starts_with(origin)) {
                 const auto name = url.substr(origin.size());
                 stream = name == L"bridge.js" ? Memory(bridge) : Script(name);
@@ -104,8 +107,8 @@ class Browser {
     ComPtr<ICoreWebView2> view_;
     HANDLE close_;
 
-    bool Wait() {
-        const auto until = std::chrono::steady_clock::now() + 10s;
+    bool Wait(std::chrono::seconds timeout = 10s) {
+        const auto until = std::chrono::steady_clock::now() + timeout;
         while (!state_->done) {
             if (WaitForSingleObject(close_, 0) != WAIT_TIMEOUT || std::chrono::steady_clock::now() >= until)
                 return false;
@@ -135,16 +138,18 @@ public:
             Pump();
     }
 
-    bool Start() {
+    bool Start(bool print = false) {
         window_ = CreateWindowExW(WS_EX_TOOLWINDOW, L"STATIC", L"", WS_POPUP, 0, 0, 1024, 768,
                                   nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
         if (!window_)
             return false;
         std::weak_ptr<Reply> weak = state_;
         auto options = Make<CoreWebView2EnvironmentOptions>();
-        if (!options || FAILED(options->put_AdditionalBrowserArguments(
-                L"--disable-background-networking --disable-sync --disable-extensions --no-first-run "
-                L"--disable-component-update --disk-cache-size=1048576 --host-resolver-rules=\"MAP * ~NOTFOUND\"")))
+        std::wstring args = L"--disable-background-networking --disable-sync --disable-extensions --no-first-run "
+                            L"--disable-component-update --disk-cache-size=1048576 --host-resolver-rules=\"MAP * ~NOTFOUND\"";
+        if (print)
+            args += L" --disable-gpu --disable-gpu-compositing --js-flags=--optimize-for-size";
+        if (!options || FAILED(options->put_AdditionalBrowserArguments(args.c_str())))
             return false;
         const auto envReady = Callback<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler>(
             [weak](HRESULT result, ICoreWebView2Environment* env) -> HRESULT {
@@ -173,10 +178,20 @@ public:
         if (FAILED(state_->environment->CreateCoreWebView2Controller(window_, controllerReady.Get())) ||
             !Wait() || !state_->controller)
             return false;
+        if (print) {
+            Wide version;
+            // Older runtimes silently omit page margin boxes and counters.
+            if (FAILED(state_->environment->get_BrowserVersionString(&version.value)) ||
+                !version.value || _wtoi(version.value) < 131)
+                return false;
+        }
         state_->controller->put_IsVisible(FALSE);
         state_->controller->put_Bounds({0,0,1024,768});
         if (FAILED(state_->controller->get_CoreWebView2(&view_)))
             return false;
+        ComPtr<ICoreWebView2_19> memory;
+        if (print && SUCCEEDED(view_.As(&memory)))
+            memory->put_MemoryUsageTargetLevel(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW);
         ComPtr<ICoreWebView2Settings> settings;
         if (FAILED(view_->get_Settings(&settings)))
             return false;
@@ -185,8 +200,8 @@ public:
         settings->put_AreHostObjectsAllowed(FALSE);
         EventRegistrationToken token{};
         auto requests = Callback<ICoreWebView2WebResourceRequestedEventHandler>(
-            [env = state_->environment](ICoreWebView2*, ICoreWebView2WebResourceRequestedEventArgs* args) {
-                return Respond(env.Get(), args);
+            [env = state_->environment, print](ICoreWebView2*, ICoreWebView2WebResourceRequestedEventArgs* args) {
+                return Respond(env.Get(), args, print);
             });
         auto navigation = Callback<ICoreWebView2NavigationStartingEventHandler>(
             [](ICoreWebView2*, ICoreWebView2NavigationStartingEventArgs* args) {
@@ -225,7 +240,39 @@ public:
                SUCCEEDED(view_->add_PermissionRequested(permissions.Get(), &token)) &&
                SUCCEEDED(view_.As(&downloads)) && SUCCEEDED(downloads->add_DownloadStarting(download.Get(), &token)) &&
                SUCCEEDED(view_->add_WebMessageReceived(messages.Get(), &token)) &&
-               SUCCEEDED(view_->Navigate(origin.data())) && Wait() && state_->text == L"ready";
+               SUCCEEDED(view_->Navigate(origin.data())) && Wait(print ? 90s : 10s) && (state_->text == L"ready" || (print && state_->text == L"fallback"));
+    }
+
+    PrintStatus Print(PrintSize size) {
+        if (!Start(true))
+            return PrintStatus::unavailable;
+        const bool fallback = state_->text == L"fallback";
+        ComPtr<ICoreWebView2Environment6> environment;
+        ComPtr<ICoreWebView2_7> printer;
+        ComPtr<ICoreWebView2PrintSettings> settings;
+        if (FAILED(view_.As(&printer)) || FAILED(state_->environment.As(&environment)) ||
+            FAILED(environment->CreatePrintSettings(&settings)))
+            return PrintStatus::unavailable;
+        if (FAILED(settings->put_PageWidth(size.width / 254.0)) || FAILED(settings->put_PageHeight(size.height / 254.0)) ||
+            FAILED(settings->put_MarginTop(0)) || FAILED(settings->put_MarginBottom(0)) ||
+            FAILED(settings->put_MarginLeft(0)) || FAILED(settings->put_MarginRight(0)) ||
+            FAILED(settings->put_ShouldPrintBackgrounds(TRUE)) || FAILED(settings->put_ShouldPrintHeaderAndFooter(FALSE)))
+            return PrintStatus::failed;
+        std::weak_ptr<Reply> weak = state_;
+        auto finished = Callback<ICoreWebView2PrintToPdfCompletedHandler>(
+            [weak](HRESULT result, BOOL success) {
+                if (auto reply = weak.lock()) {
+                    if (SUCCEEDED(result) && success)
+                        reply->text = L"printed";
+                    reply->done = true;
+                }
+                return S_OK;
+            });
+        const auto output = std::filesystem::absolute(L"output.pdf");
+        if (FAILED(printer->PrintToPdf(output.c_str(), settings.Get(), finished.Get())) ||
+            !Wait(60s) || state_->text != L"printed")
+            return PrintStatus::failed;
+        return fallback ? PrintStatus::fallback : PrintStatus::complete;
     }
 
     bool Render(Diagram& item) {
@@ -271,6 +318,13 @@ int RunHost(const wchar_t* command) try {
         }
         if (result != WAIT_OBJECT_0 + 1 || !frame->length || frame->length > 32768)
             break;
+        if (!started && !frame->type && frame->length == sizeof(PrintSize)) {
+            PrintSize size{};
+            std::memcpy(&size, frame->data, sizeof(size));
+            frame->type = static_cast<unsigned>(browser.Print(size));
+            SetEvent(reinterpret_cast<HANDLE>(response));
+            break;
+        }
         Diagram item{static_cast<Kind>(frame->type),
             std::string(reinterpret_cast<const char*>(frame->data), frame->length)};
         if (item.kind < Kind::mermaid || item.kind > Kind::dot || !Allowed(item.kind, item.source))

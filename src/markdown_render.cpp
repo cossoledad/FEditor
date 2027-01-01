@@ -31,10 +31,12 @@ std::uint32_t Map(const std::vector<MarkdownAnchor>& anchors, std::uint32_t pos)
     return before.*to + static_cast<std::uint32_t>(distance / ((*next).*from - before.*from));
 }
 
-Language FenceLanguage(const MD_ATTRIBUTE& language) {
-    if (!language.size || language.size > 32)
+}
+
+Language MarkdownCodeLanguage(std::string_view language) {
+    if (language.empty() || language.size() > 32)
         return Language::plain;
-    std::string token(language.text, language.size);
+    std::string token(language);
     for (auto& ch : token) {
         if (ch >= 'A' && ch <= 'Z')
             ch += 'a' - 'A';
@@ -52,6 +54,7 @@ Language FenceLanguage(const MD_ATTRIBUTE& language) {
     return DetectLanguage("code." + token);
 }
 
+namespace {
 class Renderer {
     std::string_view source_;
     const MarkdownStyle& style_;
@@ -260,6 +263,8 @@ class Renderer {
         cells_ = 0;
         ++row_;
         out_ += "\\trowd\\trgaph75\\trleft0";
+        if (style_.pageHeightTwips)
+            out_ += row_ == 1 ? "\\trkeep\\trhdr" : "\\trkeep";
         for (unsigned cell = 1; cell <= columns_; ++cell) {
             if (row_ == 1)
                 out_ += "\\clbrdrt\\brdrs\\brdrw23\\brdrcf7";
@@ -380,6 +385,8 @@ class Renderer {
                 diagrams::Language({language.text, language.size}) : diagrams::Kind::none;
             syntheticFence_ = false;
             Paragraph(130);
+            if (style_.pageHeightTwips)
+                out_ += "\\keep";
             if (!style_.highContrast)
                 out_ += "\\cbpat12";
             out_ += "\\box\\brdrs\\brdrw10\\brdrcf6\\brsp100\\ri140\\li";
@@ -387,7 +394,7 @@ class Renderer {
             out_ += "\\f1\\sl285\\slmult1\\fs";
             Number(style_.halfPoints * 90 / 100);
             out_ += ' ';
-            codeLanguage_ = kind_ == diagrams::Kind::none ? FenceLanguage(language) : Language::plain;
+            codeLanguage_ = kind_ == diagrams::Kind::none ? MarkdownCodeLanguage({language.text, language.size}) : Language::plain;
             code_ = true;
             break;
         }

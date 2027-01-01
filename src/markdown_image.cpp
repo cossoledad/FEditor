@@ -3,6 +3,7 @@
 
 #include <windows.h>
 #include <wincodec.h>
+#include <wincrypt.h>
 #include <wrl/client.h>
 #include <algorithm>
 #include <charconv>
@@ -75,18 +76,16 @@ struct Apartment {
 };
 }
 
-bool MarkdownImages::Append(std::string& rtf, const Path& directory, std::string_view url,
-                            int widthTwips, int dpi, int minLineTwips) {
-    if (++attempts_ > 32 || !remainingPixels_ || widthTwips < 60)
-        return false;
+static bool ReadImage(const Path& directory, std::string_view url, const GUID*& container, std::vector<BYTE>& encoded,
+                      bool allowSvg = false) {
     Path path;
     try {
         path = LocalImage(directory, url);
     } catch (const std::exception&) {
         return false;
     }
-    const auto container = Container(path);
-    if (!container)
+    container = Container(path);
+    if (!container && (!allowSvg || path.empty() || _wcsicmp(path.extension().c_str(), L".svg")))
         return false;
     const auto file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr,
                                   OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
@@ -96,12 +95,61 @@ bool MarkdownImages::Append(std::string& rtf, const Path& directory, std::string
     std::unique_ptr<void, decltype(close)> owner(file, close);
     LARGE_INTEGER length{};
     if (GetFileType(file) != FILE_TYPE_DISK || !GetFileSizeEx(file, &length) ||
-        length.QuadPart < 8 || length.QuadPart > 8 * 1024 * 1024)
+        length.QuadPart < 8 || length.QuadPart > (container ? 8 : 1) * 1024 * 1024)
         return false;
 
-    std::vector<BYTE> encoded(length.LowPart);
+    encoded.resize(length.LowPart);
     DWORD read = 0;
     if (!ReadFile(file, encoded.data(), length.LowPart, &read, nullptr) || read != length.LowPart)
+        return false;
+    return true;
+}
+
+std::string PdfImage(const Path& directory, std::string_view url, unsigned& pixels, std::size_t& bytes) {
+    std::vector<BYTE> encoded;
+    const GUID* container{};
+    if (!bytes || !pixels || !ReadImage(directory, url, container, encoded, true) || encoded.size() > bytes)
+        return {};
+    const auto size = static_cast<DWORD>(encoded.size());
+    UINT w{}, h{};
+    // SVG is decoded only as a non-interactive image. The document never
+    // sees its markup. Bitmap dimensions are checked before browser decode.
+    if (container) {
+        Apartment com;
+        ComPtr<IWICImagingFactory> factory;
+        ComPtr<IWICStream> stream;
+        ComPtr<IWICBitmapDecoder> decoder;
+        ComPtr<IWICBitmapFrameDecode> frame;
+        if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory))) ||
+            FAILED(factory->CreateStream(&stream)) || FAILED(stream->InitializeFromMemory(encoded.data(), size)) ||
+            FAILED(factory->CreateDecoder(*container, &GUID_VendorMicrosoft, &decoder)) ||
+            FAILED(decoder->Initialize(stream.Get(), WICDecodeMetadataCacheOnDemand)) ||
+            FAILED(decoder->GetFrame(0, &frame)) || FAILED(frame->GetSize(&w, &h)) || !w || !h ||
+            w > 16384 || h > 16384 || w*h > 16 * 1024 * 1024 || w*h > pixels)
+            return {};
+    }
+    const char* type = !container ? "svg+xml" : container == &GUID_ContainerFormatPng ? "png" : container == &GUID_ContainerFormatJpeg ?
+        "jpeg" : container == &GUID_ContainerFormatGif ? "gif" : "bmp";
+    std::string uri = std::string("data:image/") + type + ";base64,";
+    const auto start = uri.size();
+    DWORD length = ((size + 2) / 3) * 4 + 1;
+    uri.resize(start + length);
+    if (!CryptBinaryToStringA(encoded.data(), size, CRYPT_STRING_BASE64 | CRYPT_STRING_NOCRLF,
+                              uri.data() + start, &length))
+        return {};
+    uri.resize(start + length);
+    pixels -= w*h;
+    bytes -= size;
+    return uri;
+}
+
+bool MarkdownImages::Append(std::string& rtf, const Path& directory, std::string_view url,
+                            int widthTwips, int dpi, int minLineTwips) {
+    if (++attempts_ > 32 || !remainingPixels_ || widthTwips < 60)
+        return false;
+    std::vector<BYTE> encoded;
+    const GUID* container{};
+    if (!ReadImage(directory, url, container, encoded))
         return false;
     return Decode(rtf, container, encoded, widthTwips, dpi, minLineTwips);
 }

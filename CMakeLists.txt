@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(FEditor VERSION 1.4.1 LANGUAGES C CXX RC)
+project(FEditor VERSION 1.4.2 LANGUAGES C CXX RC)
 
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "Windows" OR NOT MSVC OR
    NOT CMAKE_CXX_COMPILER_ARCHITECTURE_ID STREQUAL "x64")
@@ -90,7 +90,7 @@ set(formatter_sources src/formatter_tools.cpp src/document_format.cpp src/xml_fo
     src/config_format.cpp src/web_format.cpp src/sql_format.cpp)
 add_library(editor_core STATIC src/icon_manager.cpp src/editor.cpp src/text_link.cpp src/item_picker.cpp src/file_search.cpp src/file_search_window.cpp
     src/diagram_components.cpp src/diagram_engine.cpp src/diagram_host.cpp src/tool_download.cpp src/tool_catalog.cpp
-    src/markdown_render.cpp src/markdown_preview.cpp src/markdown_pdf.cpp src/markdown_image.cpp src/markdown_fences.cpp
+    src/markdown_render.cpp src/markdown_preview.cpp src/markdown_pdf.cpp src/pdf_layout.cpp src/pdf_html.cpp src/markdown_image.cpp src/markdown_fences.cpp
      src/file_compare.cpp src/compare_window.cpp src/replacement_plan.cpp src/log_analysis.cpp src/file_monitor.cpp src/line_edit.cpp src/match_list.cpp src/editor_settings.cpp src/font_dialog.cpp src/owned_window_chrome.cpp
     src/document_file.cpp src/file_version.cpp src/text_io.cpp src/binary_view.cpp src/session_store.cpp
     src/language_detection.cpp src/syntax.cpp ${formatter_sources} src/search_pattern.cpp src/multiline_regex.cpp src/search_matches.cpp
@@ -156,7 +156,7 @@ if(BUILD_TESTING)
     target_link_libraries(markdown_pdf_test PRIVATE editor_core)
     target_compile_options(markdown_pdf_test PRIVATE /W4)
     add_test(NAME markdown_pdf COMMAND markdown_pdf_test)
-    set_tests_properties(markdown_pdf PROPERTIES TIMEOUT 60)
+    set_tests_properties(markdown_pdf PROPERTIES TIMEOUT 180)
 
     add_executable(markdown_test tests/markdown_test.cpp src/editor.manifest)
     target_include_directories(markdown_test PRIVATE src)

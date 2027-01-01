@@ -18,4 +18,5 @@ struct SnippetStyles {
     std::array<COLORREF, 256> palette;
 };
 
+Language MarkdownCodeLanguage(std::string_view language);
 SnippetStyles HighlightSnippet(Language language, std::string_view text);

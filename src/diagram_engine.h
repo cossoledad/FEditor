@@ -15,6 +15,8 @@ struct Diagram {
 };
 using Batch = std::vector<Diagram>;
 Kind Language(std::string_view token);
+enum class PrintStatus { failed, complete, fallback, unavailable };
+PrintStatus PrintHtml(const formatter::Scratch& scratch, unsigned width, unsigned height, std::stop_token stop);
 bool Allowed(Kind kind, std::string_view source);
 void ReleaseIdle();
 std::future<Batch> Submit(Batch batch, std::stop_token stop);

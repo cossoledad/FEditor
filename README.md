@@ -118,7 +118,7 @@ svn diff --diff-cmd "C:\Tools\FEditor\FEditor.exe" working.txt
 
 默认采用 [Folio Research](https://github.com/cossoledad/FolioResearch) 排版，支持本地图片、三线表和带语言标记的代码块高亮。大文档按阅读位置分段预览，跨区保留代码围栏状态。不下载网络图片。[实现与限制](docs/markdown-preview.md)
 
-**导出 PDF** 选择 **文件 → 导出 Markdown 为 PDF…**，或右击预览区。使用 Windows 自带的 Microsoft Print to PDF，将当前全文（含未保存修改）按 A4 分页。保留本地图片、表格、代码配色和已渲染的图表。
+**导出 PDF** 选择 **文件 → 导出 Markdown 为 PDF…**，或右击预览区。可设置纸张、四边页边距、页眉页脚及页码。长表重复表头，代码按行分页，图表采用矢量输出。普通正文使用 Microsoft Print to PDF，增强排版和自定义尺寸按需使用 WebView2。
 
 **图表**可在**帮助 → 组件管理**按需下载 Mermaid 或 PlantUML（含 Graphviz），然后用 `Ctrl+Shift+V` 打开预览。代码围栏使用 `mermaid`、`plantuml` 或 `dot`。在**视图 → 渲染 Markdown 图表**切换源码与图像。已有系统 WebView2 时无需额外下载运行时。图表在本机生成。
 

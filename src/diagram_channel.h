@@ -8,7 +8,9 @@ namespace diagrams {
 inline constexpr wchar_t hostFlag[] = L"--feditor-diagrams=";
 
 // One in-flight request, a single producer on each side. The request and
-// reply events transfer ownership. Only the diagram body and PNG cross over.
+// reply events transfer ownership. Type zero starts a one-shot print host
+// with a fixed input and output in its private working directory.
+struct PrintSize { unsigned width, height; }; // tenths of a millimetre
 struct Frame {
     std::uint32_t type;
     std::uint32_t length;

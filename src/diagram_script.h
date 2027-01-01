@@ -41,7 +41,7 @@ async function render(kind, text) {
     return new Promise((resolve, reject) => plant.renderToString(lines, resolve, reject, {maxSvgSize:4096}));
 }
 
-async function raster(svg) {
+function parse(svg) {
     if (typeof svg !== 'string' || svg.length > 3000000) throw Error('SVG');
     const root = new DOMParser().parseFromString(svg, 'image/svg+xml').documentElement;
     if (root.localName !== 'svg') throw Error('Parse');
@@ -49,19 +49,26 @@ async function raster(svg) {
     const w = box.width || parseFloat(root.getAttribute('width'));
     const h = box.height || parseFloat(root.getAttribute('height'));
     if (!(w > 0 && h > 0 && w <= 16000 && h <= 16000)) throw Error('Bounds');
-    const scale = Math.min(1.25, 1200/w, 1500/h, Math.sqrt(480000/(w*h)));
-    const canvas = document.createElement('canvas');
-    canvas.width = Math.max(1, Math.floor(w*scale));
-    canvas.height = Math.max(1, Math.floor(h*scale));
     root.style.removeProperty('max-width');
-    root.setAttribute('width', canvas.width);
-    root.setAttribute('height', canvas.height);
     if (!box.width) root.setAttribute('viewBox', '0 0 '+w+' '+h);
-    // Only decode as an image. Never insert the SVG into the active page.
+    return {root,w,h};
+}
+async function image({root,w,h}) {
+    root.setAttribute('width',w);
+    root.setAttribute('height',h);
     const img = new Image();
     img.src = 'data:image/svg+xml;charset=utf-8,' +
         encodeURIComponent(new XMLSerializer().serializeToString(root));
     await img.decode();
+    return img;
+}
+async function raster(svg) {
+    const {root,w,h} = parse(svg);
+    const scale = Math.min(1.25, 1200/w, 1500/h, Math.sqrt(480000/(w*h)));
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.floor(w*scale));
+    canvas.height = Math.max(1, Math.floor(h*scale));
+    const img = await image({root,w:canvas.width,h:canvas.height});
     const ctx = canvas.getContext('2d');
     ctx.fillStyle = '#ffffff';
     ctx.fillRect(0,0,canvas.width,canvas.height);
@@ -76,6 +83,46 @@ chrome.webview.addEventListener('message', async event => {
         send('!error');
     }
 });
-window.addEventListener('load', () => send('ready'));
+// SVG remains an isolated image. Do not insert diagram markup in the
+// page or use the preview's low-resolution canvas for printing.
+window.addEventListener('load', async () => {
+    if (!document.body?.hasAttribute('data-print')) return send('ready');
+    try {
+        let fallback = false;
+        for (const block of document.querySelectorAll('pre[data-diagram]')) {
+            try {
+                const svg = await render(block.dataset.diagram, block.textContent);
+                const vector = parse(svg);
+                // A CSS shadow filter can flatten each node to a bitmap in
+                // Chromium's PDF output. Keep outlines, fills and text native.
+                const style = vector.root.ownerDocument.createElementNS(vector.root.namespaceURI, 'style');
+                style.textContent = '*{filter:none!important}';
+                vector.root.appendChild(style);
+                const img = await image(vector);
+                img.style.width = Math.min(1200, vector.w * 1.25) + 'px';
+                img.className = 'diagram';
+                block.replaceWith(img);
+            } catch {
+                fallback = true;
+            }
+        }
+        for (const img of document.querySelectorAll('img:not(.diagram)')) {
+            if (!img.complete || !img.naturalWidth) fallback = true;
+        }
+        document.body.getBoundingClientRect();
+        await document.fonts.ready;
+        // Keep short blocks with their headings. Oversized blocks must be
+        // allowed to use the remaining space instead of forcing a page break.
+        const height = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--print-height'));
+        const split = [];
+        for (const el of document.querySelectorAll('pre,table,tr')) {
+            const title = el.previousElementSibling;
+            const lead = title?.matches('h1,h2,h3,h4,h5,h6') ? title.offsetHeight + 24 : 0;
+            if (el.offsetHeight + lead >= height - 4) split.push(el);
+        }
+        for (const el of split) el.classList.add('split');
+        send(fallback ? 'fallback' : 'ready');
+    } catch { send('!error'); }
+});
 )JS";
 }

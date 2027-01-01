@@ -6,6 +6,8 @@
 #include <string>
 #include <string_view>
 
+std::string PdfImage(const std::filesystem::path& directory, std::string_view url, unsigned& pixels, std::size_t& bytes);
+
 class MarkdownImages {
 public:
     int maxHeight = 1600;
