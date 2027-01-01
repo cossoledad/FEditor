@@ -1,3 +1,4 @@
+#include "icon_manager.h"
 #include "match_list.h"
 
 #include <commctrl.h>
@@ -222,8 +223,10 @@ void MatchListWindow::Render() {
             const auto line = LineMode() ? LineText(row) : excerpt_(row);
             SIZE size{};
             if (dc && GetTextExtentPoint32W(dc, line.data(), static_cast<int>(line.size()), &size))
-                extent_ = std::max(extent_, size.cx + (LineMode() ? MulDiv(88, GetDpiForWindow(dialog_), 96) : 12));
-            SendMessageW(list_, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(line.c_str()));
+                extent_ = std::max(extent_, size.cx + (LineMode() ? MulDiv(100, GetDpiForWindow(dialog_), 96) : 12));
+            const auto index = SendMessageW(list_, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(line.c_str()));
+            if (index >= 0 && !filtering_ && LineMode() && marked_.Contains(lines_.Line(row)))
+                SendMessageW(list_, LB_SETITEMDATA, index, 1);
         }
         if (dc) {
             SelectObject(dc, old);
@@ -356,8 +359,7 @@ INT_PTR CALLBACK MatchListWindow::DialogProc(HWND dialog, UINT message, WPARAM w
                 SetDlgItemInt(dialog, id, 0, FALSE);
             }
         }
-        const int gutter = 44;
-        SendMessageW(self->list_, LB_SETTABSTOPS, 1, reinterpret_cast<LPARAM>(&gutter));
+        SendMessageW(self->list_, LB_SETITEMHEIGHT, 0, MulDiv(19, GetDpiForWindow(dialog), 96));
         self->UpdateButtons();
         SetDlgItemTextW(dialog, IDC_MATCH_SUMMARY, self->status_.c_str());
         self->Layout();
@@ -369,6 +371,47 @@ INT_PTR CALLBACK MatchListWindow::DialogProc(HWND dialog, UINT message, WPARAM w
 
 INT_PTR MatchListWindow::Dispatch(UINT message, WPARAM wParam, LPARAM lParam) {
     switch (message) {
+    case WM_DRAWITEM: {
+        const auto& item = *reinterpret_cast<DRAWITEMSTRUCT*>(lParam);
+        if (item.hwndItem != list_ || item.itemID == UINT(-1))
+            return FALSE;
+        const auto length = SendMessageW(list_, LB_GETTEXTLEN, item.itemID, 0);
+        if (length < 0)
+            return FALSE;
+        std::wstring text(length + 1, 0);
+        SendMessageW(list_, LB_GETTEXT, item.itemID, reinterpret_cast<LPARAM>(text.data()));
+        const bool selected = item.itemState & ODS_SELECTED;
+        const auto ink = GetSysColor(selected ? COLOR_HIGHLIGHTTEXT : COLOR_WINDOWTEXT);
+        const int dpi = GetDpiForWindow(dialog_);
+        const auto dc = item.hDC;
+        const auto saved = SaveDC(dc);
+        RECT row = item.rcItem;
+        FillRect(dc, &row, GetSysColorBrush(selected ? COLOR_HIGHLIGHT : COLOR_WINDOW));
+        SetTextColor(dc, ink);
+        SetBkMode(dc, TRANSPARENT);
+        if (LineMode() && !filtering_) {
+            RECT mark = row;
+            row.left = mark.right = row.left + MulDiv(18, dpi, 96);
+            if (item.itemData)
+                IconManager::Draw(dc, mark, IconId::match, MulDiv(14, dpi, 96), ink);
+        }
+        row.left += 2;
+        constexpr UINT flags = DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX;
+        const auto split = text.find(L'\t');
+        if (LineMode() && split != text.npos) {
+            RECT number = row;
+            number.right = row.left + MulDiv(68, dpi, 96);
+            DrawTextW(dc, text.data(), static_cast<int>(split), &number, flags | DT_RIGHT);
+            row.left = number.right + MulDiv(10, dpi, 96);
+            DrawTextW(dc, text.data() + split + 1, static_cast<int>(length - split - 1), &row, flags);
+        } else {
+            DrawTextW(dc, text.data(), static_cast<int>(length), &row, flags);
+        }
+        if ((item.itemState & ODS_FOCUS) && !(item.itemState & ODS_NOFOCUSRECT))
+            DrawFocusRect(dc, &item.rcItem);
+        RestoreDC(dc, saved);
+        return TRUE;
+    }
     case WM_GETMINMAXINFO: {
         auto& info = *reinterpret_cast<MINMAXINFO*>(lParam);
         const auto dpi = GetDpiForWindow(dialog_);
@@ -584,8 +627,7 @@ std::wstring MatchListWindow::LineText(std::size_t row) const {
     const auto line = lines_.Line(row);
     const auto start = SendMessageW(document_, SCI_POSITIONFROMLINE, line, 0);
     const auto length = std::min<LRESULT>(4096, SendMessageW(document_, SCI_GETLINEENDPOSITION, line, 0) - start);
-    std::wstring label = (!filtering_ && marked_.Contains(line) ? L"▶  " : L"    ") +
-        std::to_wstring(line + 1) + L"\t";
+    std::wstring label = std::to_wstring(line + 1) + L"\t";
     if (length > 0) {
         const auto data = reinterpret_cast<const char*>(SendMessageW(document_, SCI_GETRANGEPOINTER, start, length));
         if (data) {

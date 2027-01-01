@@ -166,7 +166,7 @@ int main() {
     // Force unstyled storage with one huge line. The string continues across
     // visual rows, while the two edits are separated by an untouched 20 MiB.
     command(hideFind);
-    const std::string prefix = "const char *s = \"left";
+    const std::string prefix = "const char *s = \"left https://example.org/" + std::string(320, 'x') + " ";
     const std::string suffix = "right\";";
     constexpr std::size_t padding = 20 * 1024 * 1024;
     {
@@ -183,6 +183,15 @@ int main() {
     CHECK(Wait([&] { return SendMessageW(page, SCI_GETLINECOUNT, 0, 0) > 1; }));
     const auto second = SendMessageW(page, SCI_POSITIONFROMLINE, 1, 0);
     CHECK(style(static_cast<int>(second)) == SCE_C_STRING);
+    // Decoration crosses soft wraps without touching the 20 MiB backing document.
+    SetWindowPos(parent, nullptr, -20000, -20000, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    ShowWindow(tab, SW_HIDE);
+    ShowWindow(parent, SW_SHOWNOACTIVATE);
+    ShowWindow(tab, SW_SHOWNOACTIVATE);
+    CHECK(Wait([&] { return SendMessageW(page, SCI_INDICATORVALUEAT, 10, second + 2); }));
+    CHECK(SendMessageW(page, SCI_INDICATORVALUEAT, 9, second + 2));
+    CHECK(!doc(SCI_CANUNDO) && !SendMessageW(storage, SCI_INDICATORVALUEAT, 9, second + 2));
+    ShowWindow(parent, SW_HIDE);
     command(showReplace);
     query(SearchMode::regex, L"left|right", L"中");
     command(replaceAll);

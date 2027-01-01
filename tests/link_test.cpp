@@ -11,6 +11,15 @@ int main() {
     CHECK(LinkAt(L"[说明](<docs/中文 a.md>)", 9) == L"docs/中文 a.md");
     CHECK(LinkAt(L"abc www.site.org", 1).empty() && LinkAt(L"www.site.org,", 12).empty());
     CHECK(LinkAt(L"mail: contact@example.org.", 9) == L"contact@example.org");
+    constexpr std::wstring_view sample = L"[示例](https://a.co) <https://b.co>，c@d.org。";
+    const auto ranges = LinkRanges(sample);
+    CHECK(ranges.size() == 4 && ranges[0].first == 1 && ranges[0].end == 3);
+    for (const auto& range : ranges) {
+        CHECK(LinkAt(sample, range.end).empty());
+        CHECK(LinkAt(sample, range.first) == range.target);
+        CHECK(LinkAt(sample, range.end - 1) == range.target);
+    }
+    CHECK(LinkRanges(L"孤立](  普通文字").empty());
     const auto site = ResolveLink(L"WWW.Example.org", {});
     CHECK(site && site->destination == L"https://WWW.Example.org");
     const auto email = ResolveLink(L"contact@example.org", {});
@@ -26,5 +35,8 @@ int main() {
     const auto ref = RenderMarkdown("**[Test][1]**\n\n[1]: https://a.com/?x=1&amp;y=2", {L"Arial", L"Consolas"});
     CHECK(ref.Link(2) == "https://a.com/?x=1&y=2" && ref.Link(4).empty());
     CHECK(ref.rtf.find("https://") == ref.rtf.npos);
+    const auto unsafe = RenderMarkdown("[text](javascript:alert%281%29)", {L"Arial", L"Consolas"});
+    CHECK(unsafe.links.empty() && unsafe.rtf.find("\\ul\\cf1") == unsafe.rtf.npos);
+    CHECK(ref.rtf.find("\\ul\\cf1") != ref.rtf.npos);
     return 0;
 }

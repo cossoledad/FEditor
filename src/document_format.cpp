@@ -507,7 +507,7 @@ FormatResult FormatDocument(Language language, const Path& path, std::string tex
         if (executable.empty())
             return {{}, tool == L"clang-format.exe" ?
                 Tr(L"Restore clang-format.exe from the portable package.") :
-                TrFormat(L"Download {} in Help → About FEditor → Formatting tools.", tool)};
+                TrFormat(L"Download {} in Help → Components.", tool)};
         auto result = RunFormatter(executable, arguments, text, stop);
         if (result.error.empty())
             result.text = NormalizeLineEndings(std::move(result.text), eol);

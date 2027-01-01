@@ -1,3 +1,4 @@
+#include "icon_manager.h"
 #include "syntax.h"
 #include "localization.h"
 #include "snippet_lexer.h"
@@ -389,11 +390,14 @@ void ConfigureFolding(HWND editor, Language language) {
     const auto color = HighContrast() ? GetSysColor(COLOR_WINDOWTEXT) : RGB(82, 100, 121);
     SendMessageW(editor, SCI_STYLESETFORE, STYLE_FOLDDISPLAYTEXT, color);
     for (int id = SC_MARKNUM_FOLDEREND; id <= SC_MARKNUM_FOLDEROPEN; ++id) {
-        const int shape = id == SC_MARKNUM_FOLDER || id == SC_MARKNUM_FOLDEREND ? SC_MARK_ARROW :
-            id == SC_MARKNUM_FOLDEROPEN || id == SC_MARKNUM_FOLDEROPENMID ? SC_MARK_ARROWDOWN : SC_MARK_EMPTY;
-        SendMessageW(editor, SCI_MARKERDEFINE, id, shape);
-        SendMessageW(editor, SCI_MARKERSETFORE, id, color);
-        SendMessageW(editor, SCI_MARKERSETBACK, id, color);
+        if (id == SC_MARKNUM_FOLDER || id == SC_MARKNUM_FOLDEREND ||
+            id == SC_MARKNUM_FOLDEROPEN || id == SC_MARKNUM_FOLDEROPENMID) {
+            const bool open = id == SC_MARKNUM_FOLDEROPEN || id == SC_MARKNUM_FOLDEROPENMID;
+            IconManager::Marker(editor, id, open ? IconId::fold : IconId::expand,
+                                MulDiv(14, GetDpiForWindow(editor), 96), color);
+        } else {
+            SendMessageW(editor, SCI_MARKERDEFINE, id, SC_MARK_EMPTY);
+        }
     }
 }
 

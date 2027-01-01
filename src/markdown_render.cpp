@@ -1,4 +1,6 @@
 #include "markdown_render.h"
+#include "text_io.h"
+#include "text_link.h"
 #include "utf8_unit.h"
 #include "markdown_image.h"
 #include "syntax.h"
@@ -71,9 +73,9 @@ class Renderer {
     std::string codeText_;
     std::vector<Fragment> fragments_;
     std::vector<COLORREF> palette_{
-        RGB(21,89,153), RGB(37,37,37), RGB(101,99,95), RGB(247,246,243), RGB(29,29,29),
-        RGB(217,214,209), RGB(81,77,71), RGB(142,135,126), RGB(233,230,225), RGB(60,122,152),
-        RGB(234,241,247), RGB(245,247,250), RGB(26,64,92), RGB(147,52,46)};
+        RGB(0,102,204), RGB(36,41,47), RGB(87,96,106), RGB(240,243,247), RGB(29,35,42),
+        RGB(207,216,225), RGB(71,84,98), RGB(148,166,184), RGB(225,231,237), RGB(65,133,192),
+        RGB(226,237,248), RGB(246,248,250), RGB(24,58,91), RGB(152,49,64)};
 
     bool paragraph_ = false, marker_ = false, code_ = false, codeBreak_ = false;
     std::uint32_t position_ = 0, linePosition_ = 0;
@@ -231,7 +233,7 @@ class Renderer {
         out_ += "\\pard\\plain ";
     }
 
-    void Paragraph(int spacing = 145) {
+    void Paragraph(int spacing = 120) {
         if (paragraph_)
             NewLine(true);
         paragraph_ = true;
@@ -242,10 +244,10 @@ class Renderer {
         Number(spacing);
         if (quotes_ || !lists_.empty()) {
             out_ += "\\li";
-            Number(240 * static_cast<int>(std::min<std::size_t>(lists_.size() + quotes_, 12)));
+            Number(300 * static_cast<int>(std::min<std::size_t>(lists_.size() + quotes_, 10)));
         }
         if (quotes_)
-            out_ += "\\brdrl\\brdrs\\brdrw40\\brdrcf10\\brsp100\\cf7";
+            out_ += "\\brdrl\\brdrs\\brdrw45\\brdrcf10\\brsp125\\ri120\\cf7";
         out_ += ' ';
     }
 
@@ -255,11 +257,13 @@ class Renderer {
         case MD_BLOCK_UL: lists_.push_back({false, 0}); break;
         case MD_BLOCK_OL: lists_.push_back({true, static_cast<MD_BLOCK_OL_DETAIL*>(detail)->start}); break;
         case MD_BLOCK_LI: {
-            Paragraph(40);
-            out_ += "\\fi-200 ";
+            Paragraph(55);
+            out_ += "\\fi-240 ";
             const auto item = static_cast<MD_BLOCK_LI_DETAIL*>(detail);
             if (item->is_task) {
+                out_ += item->task_mark == ' ' ? "{\\cf3 " : "{\\cf1 ";
                 Scalar(item->task_mark == ' ' ? 0x2610 : 0x2611);
+                out_ += '}';
             } else if (lists_.back().ordered) {
                 for (char c : std::to_string(lists_.back().number++))
                     Scalar(c);
@@ -278,12 +282,12 @@ class Renderer {
             break;
         case MD_BLOCK_H: {
             Paragraph(120);
-            constexpr int scale[]{185, 130, 110, 100, 94, 90};
+            constexpr int scale[]{160, 138, 119, 109, 100, 97};
             const auto level = static_cast<MD_BLOCK_H_DETAIL*>(detail)->level;
             const bool title = level == 1 && firstHeading_ && style_.firstPage && !quotes_ && lists_.empty();
             if (level == 1)
                 firstHeading_ = false;
-            out_ += title ? "\\qc\\sb130\\sa210" : "\\sb195\\sa110";
+            out_ += title ? "\\qc\\sb100\\sa205" : "\\keepn\\sb210\\sa95";
             if (!title && level <= 2)
                 out_ += "\\brdrb\\brdrs\\brdrw12\\brdrcf6\\brsp45";
             out_ += level == 6 ? "\\cf3" : level <= 2 ? "\\cf13" : "\\cf5";
@@ -293,17 +297,18 @@ class Renderer {
             break;
         }
         case MD_BLOCK_HR:
-            Paragraph();
-            out_ += "\\cf3 ";
-            for (int i = 0; i < 24; ++i)
-                Scalar(0x2500);
+            Paragraph(110);
+            out_ += "\\brdrb\\brdrs\\brdrw15\\brdrcf6\\fs8 ";
+            Scalar(0xa0);
             break;
         case MD_BLOCK_CODE:
             Paragraph(130);
             if (!style_.highContrast)
                 out_ += "\\cbpat12";
-            out_ += "\\box\\brdrs\\brdrw12\\brdrcf6\\brsp75\\li140\\ri140\\f1\\sl270\\slmult1\\fs";
-            Number(style_.halfPoints * 84 / 100);
+            out_ += "\\box\\brdrs\\brdrw10\\brdrcf6\\brsp100\\ri140\\li";
+            Number(140 + 300 * static_cast<int>(std::min<std::size_t>(lists_.size() + quotes_, 10)));
+            out_ += "\\f1\\sl285\\slmult1\\fs";
+            Number(style_.halfPoints * 90 / 100);
             out_ += ' ';
             codeLanguage_ = FenceLanguage(static_cast<MD_BLOCK_CODE_DETAIL*>(detail)->lang);
             code_ = true;
@@ -336,7 +341,7 @@ class Renderer {
                 Scalar('\t');
             }
             if (type == MD_BLOCK_TH)
-                out_ += "\\b ";
+                out_ += "\\b\\cf13 ";
             break;
         default: break;
         }
@@ -396,7 +401,12 @@ class Renderer {
         case MD_SPAN_EM: out_ += "\\i "; break;
         case MD_SPAN_STRONG: out_ += "\\b "; break;
         case MD_SPAN_DEL: out_ += "\\strike "; break;
-        case MD_SPAN_CODE: out_ += "\\f1\\cf14 "; break;
+        case MD_SPAN_CODE:
+            out_ += "\\f1";
+            if (!style_.highContrast)
+                out_ += "\\highlight4";
+            out_ += linkDepth_ ? "\\cf1 " : "\\cf14 ";
+            break;
         case MD_SPAN_A: {
             const auto& url = static_cast<MD_SPAN_A_DETAIL*>(detail)->href;
             // Keep untrusted destinations out of RTF. Repeated references
@@ -412,10 +422,12 @@ class Renderer {
                         target += part;
                 }
                 linkBytes_ += url.size;
-                linkDepth_ = depth_;
-                page_.links.push_back({position_, position_, std::move(target)});
+                if (ResolveLink(ToWide(target), style_.directory)) {
+                    linkDepth_ = depth_;
+                    page_.links.push_back({position_, position_, std::move(target)});
+                    out_ += "\\ul\\cf1 ";
+                }
             }
-            out_ += "\\ul\\cf1 ";
             break;
         }
         case MD_SPAN_IMG: out_ += "\\i\\cf3 "; Scalar('['); break;

@@ -4,6 +4,7 @@
 #include "Scintilla.h"
 #include "SciLexer.h"
 #include "syntax.h"
+#include "icon_manager.h"
 #include "editor_fonts.h"
 #include "editor_settings.h"
 #include <dwrite.h>
@@ -34,7 +35,34 @@ bool CheckChineseLayout() {
     return true;
 }
 
+bool CheckIcons() {
+    for (const int size : {12, 16, 20, 24, 32}) {
+        for (const auto id : {IconId::pin, IconId::close, IconId::add, IconId::match, IconId::bookmark,
+                              IconId::expand, IconId::fold, IconId::search, IconId::file, IconId::folder,
+                              IconId::save, IconId::undo, IconId::redo, IconId::download}) {
+            const auto image = IconManager::Bitmap(id, size, RGB(0, 128, 255));
+            BITMAP info{};
+            if (!image || image != IconManager::Bitmap(id, size, RGB(0, 128, 255)) ||
+                !GetObjectW(image, sizeof(info), &info) || info.bmWidth != size || info.bmHeight != size)
+                return false;
+            const auto data = static_cast<const unsigned char*>(info.bmBits);
+            bool ink = false, clear = false;
+            for (int i = 0; i < size * size * 4; i += 4) {
+                if (data[i] != data[i + 3] || data[i + 1] > data[i] || data[i + 2])
+                    return false;
+                ink |= data[i] > 127;
+                clear |= data[i] == 0;
+            }
+            if (!ink || !clear)
+                return false;
+        }
+    }
+    return true;
+}
+
 int main() {
+    if (!CheckIcons())
+        return 1;
     const auto instance = GetModuleHandleW(nullptr);
     if (!Scintilla_RegisterClasses(instance))
         return 1;

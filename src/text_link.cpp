@@ -96,18 +96,75 @@ std::optional<TextLink> ResolveLink(View text, const std::filesystem::path& dire
     return TextLink{LinkKind::file, path.lexically_normal().wstring()};
 }
 
-View LinkAt(View line, std::size_t at) {
-    if (at >= line.size())
+namespace {
+constexpr View delimiters = L" \t\r\n<>\"'\x60，。；：！？、（）【】《》“”‘’";
+
+View PlainLink(View token) {
+    if (token.find_first_of(L":@./") == token.npos)
         return {};
-    // A Markdown label and its destination share the same action.
-    for (auto p = line.find('['); p <= at; p = line.find('[', p + 1)) {
-        const auto mid = line.find(L"](", p + 1);
+    for (std::size_t i = 0; i < token.size(); ++i) {
+        if (i && (iswalnum(token[i-1]) || token[i-1] == '_'))
+            continue;
+        if (View(L"hHwWfFmM.").find(token[i]) == token.npos && !Drive(token.substr(i)))
+            continue;
+        if (Prefix(token.substr(i))) {
+            token.remove_prefix(i);
+            break;
+        }
+    }
+    while (!token.empty() && View(L"([{").find(token.front()) != token.npos)
+        token.remove_prefix(1);
+    int round = 0, square = 0, curly = 0;
+    for (auto c : token) {
+        round += (c == '(') - (c == ')');
+        square += (c == '[') - (c == ']');
+        curly += (c == '{') - (c == '}');
+    }
+    while (!token.empty()) {
+        const auto ch = token.back();
+        if (View(L".,;:!?").find(ch) != token.npos || (ch == ')' && round++ < 0) ||
+            (ch == ']' && square++ < 0) || (ch == '}' && curly++ < 0))
+            token.remove_suffix(1);
+        else
+            break;
+    }
+    return Prefix(token) || Email(token) ? token : View{};
+}
+}
+
+std::vector<LinkRange> LinkRanges(View line) {
+    std::vector<LinkRange> ranges;
+    if (line.find_first_of(L":@./[") == line.npos)
+        return ranges;
+    std::size_t cursor = 0;
+    auto plain = [&](std::size_t until) {
+        const auto segment = line.substr(0, until);
+        while (cursor < until) {
+            cursor = segment.find_first_not_of(delimiters, cursor);
+            if (cursor == line.npos)
+                break;
+            const auto end = std::min(segment.find_first_of(delimiters, cursor), until);
+            const auto token = PlainLink(line.substr(cursor, end - cursor));
+            if (!token.empty()) {
+                const auto start = static_cast<std::size_t>(token.data() - line.data());
+                ranges.push_back({start, start + token.size(), token});
+            }
+            cursor = end;
+        }
+    };
+    // Parse inline Markdown once, tokenizing only the intervening plain text.
+    for (std::size_t p = 0; p < line.size();) {
+        const auto mid = line.find(L"](", p);
         if (mid == line.npos)
             break;
-        const auto label = line.rfind('[', mid);
-        if (at < label)
-            break;
-        auto start = line.find_first_not_of(L" \t", mid + 2);
+        const auto label = line.substr(p, mid - p).rfind('[');
+        if (label == line.npos) {
+            p = mid + 2;
+            continue;
+        }
+        const auto startLabel = p + label;
+        p = mid + 2;
+        auto start = line.find_first_not_of(L" \t", p);
         if (start == line.npos)
             break;
         const bool angle = line[start] == '<';
@@ -128,47 +185,26 @@ View LinkAt(View line, std::size_t at) {
             }
         }
         const auto close = line.find(')', end);
-        if (close != line.npos && at <= close)
-            return line.substr(start, end - start);
-        p = close == line.npos ? mid : close;
-    }
-    constexpr View delimiters = L" \t\r\n<>\"'\x60，。；：！？、（）【】《》“”‘’";
-    const auto left = line.find_last_of(delimiters, at);
-    const auto right = line.find_first_of(delimiters, at);
-    if (right == at)
-        return {};
-    auto start = left == line.npos ? 0 : left + 1;
-    auto token = line.substr(start, right - start);
-    for (std::size_t i = 0; i <= at - start; ++i) {
-        if (i && (iswalnum(token[i-1]) || token[i-1] == '_'))
-            continue;
-        if (Prefix(token.substr(i))) {
-            token.remove_prefix(i);
-            start += i;
+        if (close == line.npos)
             break;
+        plain(startLabel);
+        const auto target = line.substr(start, end - start);
+        if (!target.empty()) {
+            if (startLabel + 1 < mid)
+                ranges.push_back({startLabel + 1, mid, target});
+            ranges.push_back({start, end, target});
         }
+        p = cursor = close + 1;
     }
-    while (!token.empty() && View(L"([{").find(token.front()) != token.npos) {
-        token.remove_prefix(1);
-        ++start;
-    }
-    int round = 0, square = 0, curly = 0;
-    for (auto c : token) {
-        round += (c == '(') - (c == ')');
-        square += (c == '[') - (c == ']');
-        curly += (c == '{') - (c == '}');
-    }
-    while (!token.empty()) {
-        const auto ch = token.back();
-        if (View(L".,;:!?").find(ch) != token.npos || (ch == ')' && round++ < 0) ||
-            (ch == ']' && square++ < 0) || (ch == '}' && curly++ < 0))
-            token.remove_suffix(1);
-        else
-            break;
-    }
-    if (at < start || at >= start + token.size())
-        return {};
-    return Prefix(token) || Email(token) ? token : View{};
+    plain(line.size());
+    return ranges;
+}
+
+View LinkAt(View line, std::size_t at) {
+    for (const auto& range : LinkRanges(line))
+        if (range.first <= at && at < range.end)
+            return range.target;
+    return {};
 }
 
 std::wstring HeadingKey(View value) {

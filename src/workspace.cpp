@@ -1,9 +1,10 @@
+#include "icon_manager.h"
 #include "editor_tab.h"
 #include "compare_window.h"
 #include "background_writer.h"
 #include "editor_fonts.h"
 #include "font_dialog.h"
-#include "formatter_dialog.h"
+#include "component_dialog.h"
 #include "item_picker.h"
 #include "file_search_window.h"
 
@@ -239,7 +240,7 @@ HMENU WorkspaceMenu(HMENU& recent) {
     AddPopup(preferences, uiLanguages, Tr(L"Interface &Language"));
     AddPopup(menu, preferences, Tr(L"Se&ttings"));
     const auto help = CreatePopupMenu();
-    AddItems(help, {{checkForUpdates, Tr(L"Check for &Updates…")}, {aboutApp, Tr(L"&About FEditor…")}});
+    AddItems(help, {{manageComponents, Tr(L"Components…")}, {checkForUpdates, Tr(L"Check for &Updates…")}, {aboutApp, Tr(L"&About FEditor…")}});
     AddPopup(menu, help, Tr(L"&Help"));
     return menu;
 }
@@ -331,21 +332,7 @@ void DrawTabButton(const DRAWITEMSTRUCT& item) {
         }
     }
     const auto foreground = GetSysColor(highContrast && (hot || pressed) ? COLOR_HIGHLIGHTTEXT : COLOR_BTNTEXT);
-    const auto pen = CreatePen(PS_SOLID, std::max(1, MulDiv(1, dpi, 96)), foreground);
-    if (pen) {
-        const auto previous = SelectObject(item.hDC, pen);
-        const LONG x = (rect.left + rect.right) / 2;
-        const LONG y = (rect.top + rect.bottom) / 2;
-        const LONG radius = MulDiv(add ? 5 : 4, dpi, 96);
-        const POINT first[]{add ? POINT{x - radius, y} : POINT{x - radius, y - radius},
-                            add ? POINT{x + radius + 1, y} : POINT{x + radius + 1, y + radius + 1}};
-        const POINT second[]{add ? POINT{x, y - radius} : POINT{x - radius, y + radius},
-                             add ? POINT{x, y + radius + 1} : POINT{x + radius + 1, y - radius - 1}};
-        Polyline(item.hDC, first, 2);
-        Polyline(item.hDC, second, 2);
-        SelectObject(item.hDC, previous);
-        DeleteObject(pen);
-    }
+    IconManager::Draw(item.hDC, rect, add ? IconId::add : IconId::close, MulDiv(16, dpi, 96), foreground);
     if (item.itemState & ODS_FOCUS && !(item.itemState & ODS_NOFOCUSRECT)) {
         RECT focus = rect;
         InflateRect(&focus, -2, -2);
@@ -382,7 +369,6 @@ private:
     HWND tabBar_ = nullptr;
     HWND addButton_ = nullptr;
     HFONT font_ = nullptr;
-    HFONT pinFont_ = nullptr;
     HWND active_ = nullptr;
     std::vector<HWND> tabs_;
     std::vector<SessionTab> closed_;
@@ -684,11 +670,6 @@ void Workspace::UpdateDpi() {
             DeleteObject(font_);
         font_ = font;
     }
-    if (pinFont_)
-        DeleteObject(pinFont_);
-    pinFont_ = CreateFontW(-MulDiv(14, dpi, 96), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
-                           DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                           ANTIALIASED_QUALITY, DEFAULT_PITCH, L"Segoe MDL2 Assets");
     TabCtrl_SetPadding(tabBar_, MulDiv(tabPadding, dpi, 96), MulDiv(4, dpi, 96));
     for (const auto tab : tabs_)
         UpdateTab(tab);
@@ -942,15 +923,13 @@ void Workspace::MoveTabMarker(int x) {
 void Workspace::PaintTabPins(HDC dc, const RECT& dirty) {
     const auto area = TabArea();
     RECT clip{};
-    if (!pinFont_ || !IntersectRect(&clip, &dirty, &area))
+    if (!IntersectRect(&clip, &dirty, &area))
         return;
     const auto saved = SaveDC(dc);
     if (!saved)
         return;
     IntersectClipRect(dc, clip.left, clip.top, clip.right, clip.bottom);
-    SelectObject(dc, pinFont_);
-    SetBkMode(dc, TRANSPARENT);
-    SetTextColor(dc, HighContrast() ? GetSysColor(COLOR_BTNTEXT) : RGB(0, 103, 192));
+    const auto ink = HighContrast() ? GetSysColor(COLOR_BTNTEXT) : RGB(0, 103, 192);
     // Pinned tabs form a prefix. Use the existing left padding so pinning
     // never changes a tab's width or moves its close button.
     const int padding = MulDiv(tabPadding, GetDpiForWindow(window), 96);
@@ -960,7 +939,7 @@ void Workspace::PaintTabPins(HDC dc, const RECT& dirty) {
             break;
         item.right = item.left + padding;
         if (RectVisible(dc, &item))
-            DrawTextW(dc, L"\uE840", 1, &item, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            IconManager::Draw(dc, item, IconId::pin, MulDiv(16, GetDpiForWindow(window), 96), ink);
     }
     RestoreDC(dc, saved);
 }
@@ -1260,6 +1239,7 @@ void Workspace::CommandReceived(WORD command) {
     case findFiles: ShowFileSearch(); return;
     case nextFileHit: case previousFileHit: fileSearch_.Step(command == previousFileHit); return;
     case manageSearch: ShowSearchHistory(); return;
+    case manageComponents: ShowComponents(window); return;
     case checkForUpdates: CheckForUpdates(); return;
     case uiSystem:
     case uiEnglish:
@@ -1286,7 +1266,7 @@ void Workspace::CommandReceived(WORD command) {
         dialog.hInstance = instance;
         dialog.dwFlags = TDF_ENABLE_HYPERLINKS | TDF_POSITION_RELATIVE_TO_WINDOW | TDF_ALLOW_DIALOG_CANCELLATION;
         dialog.dwCommonButtons = TDCBF_CLOSE_BUTTON;
-        const TASKDIALOG_BUTTON tools{100, Tr(L"Formatting tools…")};
+        const TASKDIALOG_BUTTON tools{100, Tr(L"Components…")};
         dialog.cButtons = 1;
         dialog.pButtons = &tools;
         dialog.nDefaultButton = IDCLOSE;
@@ -1298,7 +1278,7 @@ void Workspace::CommandReceived(WORD command) {
         dialog.lpCallbackData = reinterpret_cast<LONG_PTR>(folder.c_str());
         int choice = 0;
         if (SUCCEEDED(TaskDialogIndirect(&dialog, &choice, nullptr, nullptr)) && choice == tools.nButtonID)
-            ShowFormattingTools(window);
+            ShowComponents(window);
         return;
     }
     case newFile: AddTab(); return;
@@ -1949,6 +1929,27 @@ LRESULT Workspace::Dispatch(UINT message, WPARAM wParam, LPARAM lParam) {
                       (ExplorerMenuInstalled() ? MF_CHECKED : MF_UNCHECKED));
         break;
     case WM_INITMENUPOPUP:
+        if (!HIWORD(lParam)) {
+            static constexpr std::pair<UINT, IconId> icons[]{
+                {newFile, IconId::file}, {openFile, IconId::folder}, {saveFile, IconId::save},
+                {undo, IconId::undo}, {redo, IconId::redo}, {showFind, IconId::search},
+                {toggleBookmark, IconId::bookmark}, {manageComponents, IconId::download},
+                {foldCurrent, IconId::fold}, {expandCurrent, IconId::expand}, {closeTab, IconId::close}};
+            const auto popup = reinterpret_cast<HMENU>(wParam);
+            const auto color = HighContrast() ? GetSysColor(COLOR_MENUTEXT) : RGB(45, 84, 125);
+            for (int pos = 0; pos < GetMenuItemCount(popup); ++pos) {
+                const auto command = GetMenuItemID(popup, pos);
+                for (const auto& [id, icon] : icons) {
+                    if (id != command)
+                        continue;
+                    MENUITEMINFOW info{sizeof(info)};
+                    info.fMask = MIIM_BITMAP;
+                    info.hbmpItem = IconManager::Bitmap(icon, MulDiv(16, GetDpiForWindow(window), 96), color);
+                    SetMenuItemInfoW(popup, pos, TRUE, &info);
+                    break;
+                }
+            }
+        }
         if (reinterpret_cast<HMENU>(wParam) == recentMenu_) {
             recent_ = session_.ReadRecent();
             FillRecentMenu();
@@ -2085,8 +2086,6 @@ LRESULT Workspace::Dispatch(UINT message, WPARAM wParam, LPARAM lParam) {
         shuttingDown_ = true;
         FinishDrafts(true);
         CancelTabDrag();
-        if (pinFont_)
-            DeleteObject(pinFont_);
         if (font_)
             DeleteObject(font_);
         return 0;

@@ -1,3 +1,4 @@
+#include "icon_manager.h"
 #include <windows.h>
 #include <commctrl.h>
 #include <commdlg.h>
@@ -90,7 +91,8 @@ constexpr UINT_PTR formatTimer = 5;
 constexpr UINT_PTR replaceTimer = 7, binarySearchTimer = 8;
 constexpr UINT_PTR viewportTimer = 9, binaryIndexTimer = 10, bookmarkTimer = 11;
 constexpr UINT_PTR fileTimer = 12, logStyleTimer = 13, headingTimer = 15, linkHintTimer = 16;
-constexpr int matchIndicator = 8;
+constexpr UINT_PTR linkPaintTimer = 17;
+constexpr int matchIndicator = 8, linkColor = 9, linkUnderline = 10;
 constexpr int viewportEolStyle = 254;
 constexpr int viewportChineseStyle = 255;
 constexpr int eolHistoryToken = 0x100;
@@ -353,6 +355,12 @@ private:
     }
     void StatusClick(int part);
     bool FollowLink(bool preview, bool click, LPARAM point);
+    using LinkSpan = std::pair<Position, Position>;
+    std::vector<LinkSpan> linkSpans_;
+    bool linksQueued_ = false, linksDirty_ = true;
+    void QueueLinks(bool reset = false);
+    void PaintLinks();
+    std::wstring LinkText(Position from, Position to) const;
     struct HeadingSearch {
         std::wstring key;
         TextSource source;
@@ -665,34 +673,148 @@ void Editor::LinkHint(HWND control, std::wstring text) {
     SendMessageW(status_, SB_SETTIPTEXTW, 0, reinterpret_cast<LPARAM>(label));
 }
 
+std::wstring Editor::LinkText(Position from, Position to) const {
+    if (to <= from)
+        return {};
+    std::string bytes(to - from + 1, '\0');
+    Sci_TextRangeFull range{{from, to}, bytes.data()};
+    if (Doc(SCI_GETTEXTRANGEFULL, 0, reinterpret_cast<LPARAM>(&range)) != to - from)
+        return {};
+    bytes.pop_back();
+    return ToWide(bytes);
+}
+
+void Editor::QueueLinks(bool reset) {
+    linksDirty_ |= reset;
+    if (!linksQueued_ && !binarySize_ && editor_)
+        linksQueued_ = SetTimer(window, linkPaintTimer, 24, nullptr) != 0;
+}
+
+void Editor::PaintLinks() try {
+    KillTimer(window, linkPaintTimer);
+    linksQueued_ = false;
+    if (!IsWindowVisible(window) || binarySize_ || loading_.valid())
+        return;
+    const auto directory = (recovered_ ? recoveredSource_ : FilePath()).parent_path();
+    std::vector<LinkSpan> spans;
+    Position budget = 256 * 1024;
+    const auto scan = [&](Position begin, Position end) {
+        if (budget <= 0 || begin >= end || spans.size() >= 2048)
+            return;
+        const auto line = Doc(SCI_LINEFROMPOSITION, begin);
+        const auto first = Doc(SCI_POSITIONFROMLINE, line);
+        const auto last = Doc(SCI_GETLINEENDPOSITION, line);
+        const auto from = begin - first > 8192 ? Doc(SCI_POSITIONAFTER, begin - 8193) : first;
+        const auto to = last - end > 8192 ? Doc(SCI_POSITIONBEFORE, end + 8193) : last;
+        if (to <= from || to - from > 65536)
+            return;
+        budget -= to - from;
+        const auto text = LinkText(from, to);
+        // Convert sorted UTF-16 spans to Scintilla's UTF-8 byte offsets once.
+        std::size_t index = 0;
+        auto byte = from;
+        const auto advance = [&](std::size_t pos) {
+            if (pos > index)
+                byte += WideCharToMultiByte(CP_UTF8, 0, text.data() + index,
+                    static_cast<int>(pos - index), nullptr, 0, nullptr, nullptr);
+            index = pos;
+            return byte;
+        };
+        for (const auto& link : LinkRanges(text)) {
+            if (spans.size() >= 2048)
+                break;
+            if ((!link.first && from != first) || (link.end == text.size() && to != last) ||
+                !ResolveLink(link.target, directory))
+                continue;
+            auto a = std::max(begin, advance(link.first));
+            auto b = std::min(end, advance(link.end));
+            if (a < b) {
+                if (viewport_) {
+                    a = LocalPosition(a);
+                    b = LocalPosition(b - 1) + 1;
+                }
+                spans.emplace_back(a, b);
+            }
+        }
+    };
+    if (viewport_) {
+        for (size_t i = 0; i < displayed_.size();) {
+            const auto start = displayed_[i].begin;
+            auto end = displayed_[i++].end;
+            while (i < displayed_.size() && displayed_[i].begin == end && displayed_[i].end - start < 32768)
+                end = displayed_[i++].end;
+            scan(start, end);
+        }
+    } else {
+        const auto top = Sci(SCI_GETFIRSTVISIBLELINE);
+        const auto rows = Sci(SCI_LINESONSCREEN);
+        const auto height = Sci(SCI_TEXTHEIGHT, 0);
+        RECT client{};
+        GetClientRect(editor_, &client);
+        const auto left = Sci(SCI_GETMARGINWIDTHN, 0) + Sci(SCI_GETMARGINWIDTHN, 1) +
+                          Sci(SCI_GETMARGINWIDTHN, 2) + Sci(SCI_GETMARGINLEFT);
+        for (Position row = 0; row <= rows && budget > 0; ++row) {
+            const auto line = Sci(SCI_DOCLINEFROMVISIBLE, top + row);
+            if (line < 0 || line >= Sci(SCI_GETLINECOUNT))
+                break;
+            auto start = Sci(SCI_POSITIONFROMLINE, line);
+            auto end = Sci(SCI_GETLINEENDPOSITION, line);
+            const auto lastRow = std::min(top + rows, Sci(SCI_VISIBLEFROMDOCLINE, line) + Sci(SCI_WRAPCOUNT, line) - 1);
+            if (end - start > 16384) {
+                start = Sci(SCI_POSITIONFROMPOINT, left, row * height);
+                end = Sci(SCI_POSITIONFROMPOINT, client.right - 1, (lastRow - top) * height);
+                if (start < 0 || end < start)
+                    continue;
+            }
+            scan(start, end);
+            row = std::max(row, lastRow - top);
+        }
+    }
+    // Indicator changes themselves generate UI notifications. Do not redraw
+    // unchanged ranges or interfere with the search indicator.
+    if (!linksDirty_ && linkSpans_ == spans)
+        return;
+    const auto previous = Sci(SCI_GETINDICATORCURRENT);
+    for (const auto indicator : {linkColor, linkUnderline}) {
+        Sci(SCI_SETINDICATORCURRENT, indicator);
+        if (!linkSpans_.empty())
+            Sci(SCI_INDICATORCLEARRANGE, 0, Sci(SCI_GETLENGTH));
+        for (const auto& [from, end] : spans)
+            Sci(SCI_INDICATORFILLRANGE, from, end - from);
+    }
+    Sci(SCI_SETINDICATORCURRENT, previous);
+    linkSpans_ = std::move(spans);
+    linksDirty_ = false;
+} catch (const std::exception&) {
+    linksDirty_ = true;
+}
+
 bool Editor::FollowLink(bool preview, bool click, LPARAM point) try {
     const POINT pt{GET_X_LPARAM(point), GET_Y_LPARAM(point)};
     std::wstring destination;
     if (preview && preview_) {
         destination = preview_->LinkAt(pt);
     } else if (!preview) {
-        const Position at = Sci(SCI_CHARPOSITIONFROMPOINTCLOSE, pt.x, pt.y);
-        if (at < 0)
+        const auto local = Sci(SCI_CHARPOSITIONFROMPOINTCLOSE, pt.x, pt.y);
+        if (local < 0)
             return false;
-        // Only read a bounded piece of the displayed line, even in the
-        // sliding viewport. Never request a contiguous document pointer.
-        const auto line = Sci(SCI_LINEFROMPOSITION, at);
-        const Position from = std::max<Position>(Sci(SCI_POSITIONFROMLINE, line),
-            at > 8192 ? Sci(SCI_POSITIONAFTER, at - 8193) : 0);
-        const Position end = Sci(SCI_GETLINEENDPOSITION, line);
-        const Position to = end > at + 8192 ? Sci(SCI_POSITIONBEFORE, at + 8193) : end;
-        if (at >= to || from > at)
+        const auto at = SourcePosition(local);
+        const auto line = Doc(SCI_LINEFROMPOSITION, at);
+        const auto begin = Doc(SCI_POSITIONFROMLINE, line);
+        const auto end = Doc(SCI_GETLINEENDPOSITION, line);
+        if (at >= end)
             return false;
-        std::string bytes(to - from + 1, '\0');
-        Sci_TextRangeFull range{{from, to}, bytes.data()};
-        if (Sci(SCI_GETTEXTRANGEFULL, 0, reinterpret_cast<LPARAM>(&range)) != to - from)
-            return false;
-        bytes.pop_back();
-        const auto view = std::string_view(bytes);
-        auto text = ToWide(view.substr(0, at - from));
-        const auto offset = text.size();
-        text += ToWide(view.substr(at - from));
-        destination = LinkAt(text, offset);
+        const auto from = at - begin > 8192 ? Doc(SCI_POSITIONAFTER, at - 8193) : begin;
+        const auto to = end - at > 8192 ? Doc(SCI_POSITIONBEFORE, at + 8193) : end;
+        const auto text = LinkText(from, to);
+        const auto offset = LinkText(from, at).size();
+        for (const auto& range : LinkRanges(text)) {
+            if (range.first <= offset && offset < range.end &&
+                (from == begin || range.first) && (to == end || range.end < text.size())) {
+                destination = range.target;
+                break;
+            }
+        }
     }
     if (destination.empty())
         return false;
@@ -982,9 +1104,6 @@ bool Editor::CreateControls() {
     Sci(SCI_STYLESETFONT, STYLE_DEFAULT, reinterpret_cast<LPARAM>("Consolas"));
     Sci(SCI_STYLESETSIZE, STYLE_DEFAULT, 11);
     Sci(SCI_SETMARGINTYPEN, 0, SC_MARGIN_NUMBER);
-    Sci(SCI_MARKERDEFINE, 0, SC_MARK_BOOKMARK);
-    Sci(SCI_MARKERSETFORE, 0, RGB(0, 88, 168));
-    Sci(SCI_MARKERSETBACK, 0, RGB(32, 128, 232));
     Sci(SCI_SETMARGINMASKN, 1, 1);
     Sci(SCI_SETMARGINSENSITIVEN, 1, 1);
     Sci(SCI_SETMARGINCURSORN, 1, SC_CURSORARROW);
@@ -1024,6 +1143,13 @@ void Editor::UpdateDpi() {
             DeleteObject(uiFont_);
         uiFont_ = font;
     }
+    HIGHCONTRASTW hc{sizeof(hc)};
+    const bool high = SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(hc), &hc, 0) &&
+                      (hc.dwFlags & HCF_HIGHCONTRASTON);
+    IconManager::Marker(editor_, 0, IconId::bookmark, MulDiv(12, GetDpiForWindow(window), 96),
+                        high ? GetSysColor(COLOR_WINDOWTEXT) : RGB(0, 103, 192));
+    if (folding_ != Language::plain)
+        ConfigureFolding(editor_, folding_);
     marginDigits_ = -1;
     UpdateMargin();
     Layout();
@@ -1741,6 +1867,7 @@ void Editor::Relocalize() {
 }
 
 void Editor::Activate() {
+    QueueLinks();
     if (filter_.Visible())
         filter_.Focus();
     else
@@ -1867,6 +1994,7 @@ SessionTab Editor::Session() const {
 }
 
 void Editor::Changed(const SCNotification& change) {
+    QueueLinks(true);
     ++*revision_;
     if (!appending_ && change.length > 0) {
         const auto line = change.linesAdded ? Doc(SCI_LINEFROMPOSITION, change.position) : 0;
@@ -2285,6 +2413,15 @@ void Editor::ConfigureSyntax() {
     folding_ = next;
     ApplySyntax(editor_, syntax, keep);
     ConfigureFolding(editor_, folding_);
+    HIGHCONTRASTW contrast{sizeof(contrast)};
+    const bool highContrast = SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(contrast), &contrast, 0) &&
+                              (contrast.dwFlags & HCF_HIGHCONTRASTON);
+    for (const auto id : {linkColor, linkUnderline}) {
+        Sci(SCI_INDICSETSTYLE, id, id == linkColor ? INDIC_TEXTFORE : INDIC_PLAIN);
+        Sci(SCI_INDICSETFORE, id, highContrast ? GetSysColor(COLOR_HOTLIGHT) : RGB(0, 102, 204));
+        Sci(SCI_INDICSETHOVERFORE, id, highContrast ? GetSysColor(COLOR_HOTLIGHT) : RGB(0, 74, 153));
+    }
+    QueueLinks(true);
     if (syntaxEnabled_ && !viewport_ && Sci(SCI_GETLENGTH) <= languageSampleSize)
         Sci(SCI_COLOURISE, 0, -1);
     if (syntaxBuffer_)
@@ -4612,6 +4749,7 @@ void Editor::RenderViewport() {
     Sci(SCI_SETFIRSTVISIBLELINE, 0);
     Sci(SCI_SETXOFFSET, 0);
     paintingViewport_ = false;
+    QueueLinks(true);
     UpdateStatus();
     QueueHighlight();
     UpdateScrollbars();
@@ -5280,6 +5418,8 @@ LRESULT Editor::Dispatch(UINT message, WPARAM wParam, LPARAM lParam) {
             ScrollFromPreview();
         return 0;
     case WM_SHOWWINDOW:
+        if (wParam)
+            QueueLinks();
         if (!wParam)
             preview_.reset();
         else if (previewEnabled_ && !preview_)
@@ -5380,8 +5520,10 @@ LRESULT Editor::Dispatch(UINT message, WPARAM wParam, LPARAM lParam) {
             if (notification.updated & (SC_UPDATE_CONTENT | SC_UPDATE_SELECTION | SC_UPDATE_V_SCROLL |
                                         SC_UPDATE_H_SCROLL))
                 UpdateStatus();
-            if (notification.updated & (SC_UPDATE_CONTENT | SC_UPDATE_V_SCROLL | SC_UPDATE_H_SCROLL))
+            if (notification.updated & (SC_UPDATE_CONTENT | SC_UPDATE_V_SCROLL | SC_UPDATE_H_SCROLL)) {
+                QueueLinks();
                 QueueHighlight();
+            }
             break;
         case SCN_MODIFIED:
             if ((notification.modificationType & SC_MOD_CONTAINER) && (notification.token & eolHistoryToken)) {
@@ -5428,6 +5570,8 @@ LRESULT Editor::Dispatch(UINT message, WPARAM wParam, LPARAM lParam) {
             HeadingStep();
         else if (wParam == fileTimer)
             PollFile();
+        else if (wParam == linkPaintTimer)
+            PaintLinks();
         else if (wParam == logStyleTimer)
             PaintVisibleLog();
         else if (wParam == loadTimer && loading_.valid())

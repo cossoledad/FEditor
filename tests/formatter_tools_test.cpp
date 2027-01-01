@@ -1,4 +1,4 @@
-#include "formatter_tools.h"
+#include "component_manager.h"
 #include "portable.h"
 #include "document_format.h"
 
@@ -48,6 +48,17 @@ void TestCatalog() {
 
 void TestPortableTools(bool download, bool latest = false) {
     TestCatalog();
+    auto catalog = components::Catalog();
+    Check(catalog.size() == Tools().size() + 2 && catalog[0].Bundled() && catalog[1].Bundled() &&
+          !catalog[0].installed.label.empty() && !catalog[1].remove, "Invalid bundled components");
+    Check(components::Pending(catalog).empty(), "Clean package should not trigger downloads");
+    catalog[2].installed.number = "?";
+    catalog[3].installed.number = "0.0.1";
+    catalog[4].installed.number = catalog[4].available.number;
+    catalog[5].installed.number = "99.0.0";
+    const auto pending = components::Pending(catalog);
+    Check(pending.size() == 1 && pending.front() == &catalog[3], "Incorrect update selection");
+    Check(catalog[5].bytes == Tools().back().DownloadBytes(), "Missing runtime dependency");
     const auto tools = Tools();
     Check(tools.size() == 4, "Incomplete catalog");
     for (auto tool : tools) {

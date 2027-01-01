@@ -122,6 +122,12 @@ int main() {
     std::stop_source stop;
     stop.request_stop();
     CHECK(RenderMarkdown(sample, style, stop.get_token()).rtf.empty());
+    const auto styled = RenderMarkdown("## Note\n\n> `code`\n\n---\n\nnext", style);
+    CHECK(styled.rtf.find("\\highlight4") != std::string::npos && styled.rtf.find("\\brdrl") != std::string::npos);
+    CHECK(styled.rtf.find("\\brdrb") != std::string::npos && styled.rtf.find("\\keepn") != std::string::npos);
+    auto contrast = style;
+    contrast.highContrast = true;
+    CHECK(RenderMarkdown("`code`", contrast).rtf.find("\\highlight") == std::string::npos);
     const auto result = RenderMarkdown(sample, style);
     CHECK(result.rtf.find("example.org") == std::string::npos && result.rtf.find("file:") == std::string::npos);
     CHECK(result.rtf.find("\\strike ") != std::string::npos);

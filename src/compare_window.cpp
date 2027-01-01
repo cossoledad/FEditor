@@ -92,7 +92,7 @@ class CompareWindow {
         RECT area{};
         GetClientRect(window_, &area);
         const int w = area.right, h = area.bottom;
-        const int pad = Px(6), button = Px(132), head = Px(36), label = Px(26);
+        const int pad = Px(6), button = Px(148), head = Px(36), label = Px(26);
         MoveWindow(back_, pad, pad, button, head - 2 * pad, TRUE);
         MoveWindow(forward_, 2 * pad + button, pad, button, head - 2 * pad, TRUE);
         MoveWindow(status_, 4 * pad + 2 * button, pad, std::max(0, w - 5 * pad - 2 * button), head - 2 * pad, TRUE);
@@ -262,7 +262,7 @@ class CompareWindow {
             return CreateWindowW(type, caption, WS_CHILD | WS_VISIBLE | style, 0, 0, 0, 0, window_,
                 reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), GetModuleHandleW(nullptr), nullptr);
         };
-        back_ = control(L"BUTTON", Tr(L"Previous  ⇧ F7"), WS_TABSTOP | WS_DISABLED, previous);
+        back_ = control(L"BUTTON", Tr(L"Previous  Shift+F7"), WS_TABSTOP | WS_DISABLED, previous);
         forward_ = control(L"BUTTON", Tr(L"Next  F7"), WS_TABSTOP | WS_DISABLED, next);
         status_ = control(L"STATIC", Tr(L"Comparing…"), SS_CENTERIMAGE | SS_NOPREFIX);
         left_ = control(L"STATIC", L"", SS_CENTERIMAGE | SS_PATHELLIPSIS | SS_NOPREFIX);

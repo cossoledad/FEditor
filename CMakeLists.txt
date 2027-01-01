@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(FEditor VERSION 1.3.4 LANGUAGES C CXX RC)
+project(FEditor VERSION 1.3.5 LANGUAGES C CXX RC)
 
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "Windows" OR NOT MSVC OR
    NOT CMAKE_CXX_COMPILER_ARCHITECTURE_ID STREQUAL "x64")
@@ -27,11 +27,12 @@ FetchContent_Declare(scintilla
 FetchContent_Declare(lexilla
     URL "${dependency_url}/lexilla555.zip"
     URL_HASH SHA256=713ADA097B7DA0594638E2C5723D8DEA486653C23EC2E0C12631DF7E5B7F0991)
+set(md4c_version 0.6.0)
 if(FEDITOR_DEPENDENCY_ARCHIVES)
-    set(md4c_archive "${FEDITOR_DEPENDENCY_ARCHIVES}/md4c-0.6.0.zip")
+    set(md4c_archive "${FEDITOR_DEPENDENCY_ARCHIVES}/md4c-${md4c_version}.zip")
     set(pcre2_archive "${FEDITOR_DEPENDENCY_ARCHIVES}/pcre2-10.49.zip")
 else()
-    set(md4c_archive "https://codeload.github.com/mity/md4c/zip/refs/tags/v0.6.0")
+    set(md4c_archive "https://codeload.github.com/mity/md4c/zip/refs/tags/v${md4c_version}")
     set(pcre2_archive "https://github.com/PCRE2Project/pcre2/releases/download/pcre2-10.49/pcre2-10.49.zip")
 endif()
 set(PCRE2_BUILD_PCRE2GREP OFF)
@@ -73,7 +74,7 @@ target_include_directories(editor_lexers PUBLIC "${lexilla_SOURCE_DIR}/include"
 add_library(editor_localization STATIC src/localization.cpp)
 set(formatter_sources src/formatter_tools.cpp src/document_format.cpp src/xml_format.cpp src/layout_format.cpp
     src/config_format.cpp src/web_format.cpp src/sql_format.cpp)
-add_library(editor_core STATIC src/editor.cpp src/text_link.cpp src/item_picker.cpp src/file_search.cpp src/file_search_window.cpp
+add_library(editor_core STATIC src/icon_manager.cpp src/editor.cpp src/text_link.cpp src/item_picker.cpp src/file_search.cpp src/file_search_window.cpp
     src/markdown_render.cpp src/markdown_preview.cpp src/markdown_image.cpp src/markdown_fences.cpp
      src/file_compare.cpp src/compare_window.cpp src/replacement_plan.cpp src/log_analysis.cpp src/file_monitor.cpp src/line_edit.cpp src/match_list.cpp src/editor_settings.cpp src/font_dialog.cpp src/owned_window_chrome.cpp
     src/document_file.cpp src/file_version.cpp src/text_io.cpp src/binary_view.cpp src/session_store.cpp
@@ -81,7 +82,7 @@ add_library(editor_core STATIC src/editor.cpp src/text_link.cpp src/item_picker.
     src/portable.cpp src/print_document.cpp src/system_print.cpp src/shell_integration.cpp src/text_viewport.cpp)
 target_include_directories(editor_core PRIVATE "${lexilla_SOURCE_DIR}/lexlib" assets)
 target_compile_options(editor_core PRIVATE /W4)
-add_executable(FEditor WIN32 src/workspace.cpp src/portable_update.cpp src/tool_download.cpp src/tool_catalog.cpp src/formatter_dialog.cpp
+add_executable(FEditor WIN32 src/workspace.cpp src/portable_update.cpp src/tool_download.cpp src/tool_catalog.cpp src/component_manager.cpp src/component_dialog.cpp
     src/editor.rc src/editor.manifest assets/feditor.ico)
 set_source_files_properties(src/editor.rc PROPERTIES OBJECT_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/assets/feditor.ico;${CMAKE_CURRENT_SOURCE_DIR}/src/portable_update.ps1")
@@ -91,9 +92,11 @@ target_compile_definitions(FEditor PRIVATE FEDITOR_VERSION="${PROJECT_VERSION}"
     FEDITOR_VERSION_MAJOR=${PROJECT_VERSION_MAJOR} FEDITOR_VERSION_MINOR=${PROJECT_VERSION_MINOR}
     FEDITOR_VERSION_PATCH=${PROJECT_VERSION_PATCH})
 target_link_libraries(FEditor PRIVATE editor_core bcrypt)
-target_link_libraries(editor_core PUBLIC markdown_parser scintilla_win editor_lexers editor_localization pcre2-8-static
+target_link_libraries(editor_core PUBLIC msimg32 markdown_parser scintilla_win editor_lexers editor_localization pcre2-8-static
     comdlg32 comctl32 shell32 xmllite shlwapi uxtheme d2d1 d3d11 dwrite windowscodecs runtimeobject crypt32)
 include(cmake/BundleClangFormat.cmake)
+set_source_files_properties(src/component_manager.cpp PROPERTIES COMPILE_DEFINITIONS
+    "MD4C_VERSION=\"${md4c_version}\";CLANG_FORMAT_VERSION=\"${clang_format_version}\"")
 
 include(CTest)
 if(BUILD_TESTING)
@@ -187,13 +190,13 @@ if(BUILD_TESTING)
     target_link_libraries(search_editing_test PRIVATE pcre2-8-static)
     add_test(NAME search_patterns_and_undo_grouping COMMAND search_editing_test)
 
-    add_executable(syntax_test tests/syntax_test.cpp src/syntax.cpp)
+    add_executable(syntax_test tests/syntax_test.cpp src/syntax.cpp src/icon_manager.cpp)
     target_include_directories(syntax_test PRIVATE src "${lexilla_SOURCE_DIR}/lexlib")
     target_compile_options(syntax_test PRIVATE /W4)
-    target_link_libraries(syntax_test PRIVATE scintilla_win editor_lexers editor_localization d2d1 dwrite)
+    target_link_libraries(syntax_test PRIVATE msimg32 scintilla_win editor_lexers editor_localization d2d1 dwrite)
     add_test(NAME syntax_highlighting COMMAND syntax_test)
 
-    add_executable(formatter_tools_test tests/formatter_tools_test.cpp src/tool_download.cpp src/tool_catalog.cpp)
+    add_executable(formatter_tools_test tests/formatter_tools_test.cpp src/tool_download.cpp src/tool_catalog.cpp src/component_manager.cpp)
     target_include_directories(formatter_tools_test PRIVATE src)
     target_compile_options(formatter_tools_test PRIVATE /W4)
     target_link_libraries(formatter_tools_test PRIVATE editor_core bcrypt)

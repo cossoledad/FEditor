@@ -247,6 +247,20 @@ int main() {
         CHECK(!sci(SCI_GETLINEVISIBLE, 1));
         command(expandAll);
     }
+    CHECK(sci(SCI_MARKERSYMBOLDEFINED, SC_MARKNUM_FOLDER) == SC_MARK_RGBAIMAGE);
+    CHECK(sci(SCI_MARKERSYMBOLDEFINED, 0) == SC_MARK_RGBAIMAGE);
+    SetEditorTabLanguage(tab, Language::plain);
+    paste("前 https://example.org, [文](https://site.org) a@b.com [bad](javascript:alert(1))");
+    sci(SCI_EMPTYUNDOBUFFER);
+    CHECK(Wait([&] { return sci(SCI_INDICATORVALUEAT, 9, 4) && sci(SCI_INDICATORVALUEAT, 10, 4); }));
+    for (int id : {9, 10}) {
+        CHECK(!sci(SCI_INDICATORVALUEAT, id, 3) && !sci(SCI_INDICATORVALUEAT, id, 23));
+        CHECK(sci(SCI_INDICATORVALUEAT, id, 26) && sci(SCI_INDICATORVALUEAT, id, 35));
+        CHECK(sci(SCI_INDICATORVALUEAT, id, 52) && !sci(SCI_INDICATORVALUEAT, id, 60));
+    }
+    CHECK(!sci(SCI_CANUNDO));
+    sci(SCI_DELETERANGE, 4, 8);
+    CHECK(Wait([&] { return !sci(SCI_INDICATORVALUEAT, 10, 4); }));
     DestroyWindow(parent);
     Scintilla_ReleaseResources();
     return 0;
