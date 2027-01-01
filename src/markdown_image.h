@@ -8,6 +8,7 @@
 
 class MarkdownImages {
 public:
+    int maxHeight = 1600;
     bool Append(std::string& rtf, const std::filesystem::path& directory, std::string_view url,
                 int widthTwips, int dpi, int minLineTwips);
     bool AppendPng(std::string& rtf, std::span<const unsigned char> png, int widthTwips, int dpi, int minLineTwips);

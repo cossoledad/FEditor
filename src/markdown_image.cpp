@@ -134,7 +134,7 @@ bool MarkdownImages::Decode(std::string& rtf, const GUID* container, std::span<c
         originalWidth * originalHeight > 16 * 1024 * 1024)
         return false;
     const auto scale = std::min({1.0, widthTwips * dpi / (1440.0 * originalWidth),
-        1600.0 / originalHeight, std::sqrt(524288.0 / (originalWidth * originalHeight))});
+        static_cast<double>(maxHeight) / originalHeight, std::sqrt(524288.0 / (originalWidth * originalHeight))});
     const auto w = std::max(1u, static_cast<UINT>(originalWidth * scale));
     const auto h = std::max(1u, static_cast<UINT>(originalHeight * scale));
     const auto stride = (3 * w + 3) & ~3u;

@@ -10,6 +10,7 @@ class MarkdownFence {
 public:
     void Scan(std::string_view bytes);
     std::string Prefix() const;
+    std::string_view Language() const { return language_; }
     bool Active() const { return active_ != 0; }
 private:
     enum class Phase { indent, marker, space, language, rest, skip } phase_ = Phase::indent;

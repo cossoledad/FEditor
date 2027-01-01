@@ -12,6 +12,11 @@ inline constexpr UINT markdownLink = WM_APP + 92;
 inline constexpr UINT markdownScroll = WM_APP + 91;
 inline constexpr UINT_PTR markdownTimer = 14;
 
+MarkdownStyle MarkdownPreviewStyle(const EditorSettings& settings, const std::filesystem::path& directory,
+                                   int width, int dpi, bool pictures);
+bool ConfigureMarkdownPane(HWND pane, bool ole);
+bool LoadMarkdownRtf(HWND pane, std::string_view stream);
+
 struct MarkdownLocation {
     std::size_t byte;
     bool bottom;
@@ -24,6 +29,7 @@ public:
     MarkdownPreview(const MarkdownPreview&) = delete;
     MarkdownPreview& operator=(const MarkdownPreview&) = delete;
 
+    auto DiagramCache() const { return cache_; }
     HWND Pane() const { return pane_; }
     int SplitAt(int x, int width) const;
     int Place(HWND editor, int width, int top, int height, int split, int verticalBar, int horizontalBar);

@@ -18,6 +18,7 @@ struct MarkdownStyle {
     std::wstring chineseFont = L"Microsoft YaHei";
     bool enhanced = false, clippedEnd = false;
     std::size_t prefix = 0;
+    int pageHeightTwips = 0;
     std::shared_ptr<const diagrams::Batch> cache;
 };
 
@@ -37,7 +38,7 @@ struct MarkdownPage {
     std::string_view Link(std::uint32_t character) const;
     std::string rtf;
     std::vector<MarkdownAnchor> anchors;
-    bool widthDependent = false;
+    bool widthDependent = false, fallback = false;
     std::uint32_t Character(std::uint32_t byte) const;
     std::uint32_t Byte(std::uint32_t character) const;
 };

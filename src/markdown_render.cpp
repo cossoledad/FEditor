@@ -131,6 +131,8 @@ class Renderer {
     }
 
     void Anchor(std::size_t byte, std::uint32_t character) {
+        if (style_.pageHeightTwips)
+            return;
         if (page_.anchors.empty() || (byte > page_.anchors.back().byte && character >= page_.anchors.back().character))
             page_.anchors.push_back({static_cast<std::uint32_t>(byte), character});
     }
@@ -197,6 +199,7 @@ class Renderer {
             out_.resize(begin);
             state = Status::limited;
         }
+        page_.fallback = true;
         auto message = state == Status::missing ? Tr(L"Install in Help → Components") :
                        state == Status::pending ? Tr(L"Rendering diagram…") :
                        state == Status::unavailable ? Tr(L"WebView2 unavailable") :
@@ -470,6 +473,7 @@ class Renderer {
                 ++position_;
                 return;
             }
+            page_.fallback = true;
         }
         out_ += '{';
         switch (type) {
@@ -557,8 +561,8 @@ class Renderer {
             NewLine(false);
             codeBreak_ = false;
         }
-        const bool original = offset < source_.size() && text.size() <= source_.size() - offset;
-        if (original) {
+        const bool mapSource = !style_.pageHeightTwips && offset < source_.size() && text.size() <= source_.size() - offset;
+        if (mapSource) {
             while (scanned_ < offset) {
                 const auto c = source_[scanned_++];
                 if (c == '\n' || c == '\r')
@@ -570,7 +574,7 @@ class Renderer {
             return;
         bool song = false;
         for (std::size_t i = 0; i < text.size();) {
-            if (original && offset + i >= page_.anchors.back().byte + 256)
+            if (mapSource && offset + i >= page_.anchors.back().byte + 256)
                 Anchor(offset + i, position_);
             const auto size = Utf8Unit(text, i);
             unsigned value = static_cast<unsigned char>(text[i]);
@@ -629,6 +633,8 @@ public:
         : source_(source), style_(style), stop_(stop) {}
 
     MarkdownPage Render() {
+        if (style_.pageHeightTwips)
+            images_.maxHeight = MulDiv(style_.pageHeightTwips - 720, style_.dpi, 1440);
         syntheticFence_ = style_.prefix != 0;
         out_.reserve(source_.size() + 512);
         out_ = R"({\rtf1\ansi\ansicpg1252\deff0\uc1{\fonttbl{\f0\fnil )";
@@ -682,6 +688,9 @@ public:
             colors += ';';
         }
         colors += '}';
+        // Commit final paragraph formatting even when a section ends in an OLE picture.
+        if (style_.pageHeightTwips && paragraph_)
+            NewLine(true);
         out_.insert(colorOffset, colors);
         Anchor(source_.size(), position_);
         out_ += '}';

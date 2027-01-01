@@ -99,6 +99,26 @@ LRESULT CALLBACK DividerProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l, UINT_PTR, 
 }
 
 LRESULT CALLBACK PreviewProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l, UINT_PTR, DWORD_PTR) {
+    if (msg == WM_CONTEXTMENU) {
+        POINT point{GET_X_LPARAM(l), GET_Y_LPARAM(l)};
+        if (point.x == -1 && point.y == -1) {
+            point = {12, 12};
+            ClientToScreen(hwnd, &point);
+        }
+        CHARRANGE selection{};
+        SendMessageW(hwnd, EM_EXGETSEL, 0, reinterpret_cast<LPARAM>(&selection));
+        auto menu = CreatePopupMenu();
+        AppendMenuW(menu, selection.cpMin == selection.cpMax ? MF_GRAYED : MF_STRING, copy, Tr(L"&Copy\tCtrl+C"));
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(menu, MF_STRING, exportMarkdownPdf, Tr(L"Export Markdown as PDF…"));
+        const auto command = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, point.x, point.y, 0, hwnd, nullptr);
+        DestroyMenu(menu);
+        if (command == copy)
+            SendMessageW(hwnd, WM_COPY, 0, 0);
+        else if (command == exportMarkdownPdf)
+            PostMessageW(GetParent(hwnd), WM_COMMAND, command, 0);
+        return 0;
+    }
     if ((msg == WM_LBUTTONDOWN || msg == WM_MOUSEMOVE) && (w & MK_CONTROL) &&
         SendMessageW(GetParent(hwnd), markdownLink, msg, l))
         return 0;
@@ -123,6 +143,40 @@ DWORD CALLBACK ReadStream(DWORD_PTR context, LPBYTE target, LONG requested, LONG
 }
 }
 
+MarkdownStyle MarkdownPreviewStyle(const EditorSettings& settings, const std::filesystem::path& directory,
+                                   int width, int dpi, bool pictures) {
+    HIGHCONTRASTW contrast{sizeof(contrast)};
+    const bool high = SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(contrast), &contrast, 0) &&
+                      (contrast.dwFlags & HCF_HIGHCONTRASTON);
+    MarkdownStyle style{L"Times New Roman", settings.fontFace,
+        MulDiv(settings.fontSize * 27, settings.zoomPercent, 1100), high,
+        width, dpi, directory, true, pictures, settings.chineseFontFace};
+    style.enhanced = settings.enhancedPreview && pictures;
+    return style;
+}
+
+bool ConfigureMarkdownPane(HWND pane, bool ole) {
+    bool pictures = false;
+    if (ole) {
+        auto callback = new PictureStorage;
+        pictures = SendMessageW(pane, EM_SETOLECALLBACK, 0, reinterpret_cast<LPARAM>(callback)) != 0;
+        callback->Release();
+    }
+    SendMessageW(pane, EM_SETEDITSTYLE, SES_HIDEGRIDLINES, SES_HIDEGRIDLINES);
+    SendMessageW(pane, EM_SETUNDOLIMIT, 0, 0);
+    SendMessageW(pane, EM_EXLIMITTEXT, 0, 4 * 1024 * 1024);
+    SendMessageW(pane, EM_AUTOURLDETECT, 0, 0);
+    return pictures;
+}
+
+bool LoadMarkdownRtf(HWND pane, std::string_view stream) {
+    if (stream.empty())
+        return false;
+    EDITSTREAM input{reinterpret_cast<DWORD_PTR>(&stream), 0, ReadStream};
+    SendMessageW(pane, EM_STREAMIN, SF_RTF, reinterpret_cast<LPARAM>(&input));
+    return !input.dwError && stream.empty();
+}
+
 MarkdownPreview::MarkdownPreview(HWND owner) : owner_(owner) {
     module_ = LoadLibraryExW(L"Msftedit.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!module_)
@@ -143,15 +197,7 @@ MarkdownPreview::MarkdownPreview(HWND owner) : owner_(owner) {
         pane_ = nullptr;
         return;
     }
-    if (ole_) {
-        auto callback = new PictureStorage;
-        pictures_ = Rich(EM_SETOLECALLBACK, 0, reinterpret_cast<LPARAM>(callback)) != 0;
-        callback->Release();
-    }
-    Rich(EM_SETEDITSTYLE, SES_HIDEGRIDLINES, SES_HIDEGRIDLINES);
-    Rich(EM_SETUNDOLIMIT, 0);
-    Rich(EM_EXLIMITTEXT, 0, 4 * 1024 * 1024);
-    Rich(EM_AUTOURLDETECT, 0);
+    pictures_ = ConfigureMarkdownPane(pane_, ole_);
     Rich(EM_SETEVENTMASK, 0, ENM_SCROLL);
     Changed(1);
 }
@@ -282,13 +328,8 @@ void MarkdownPreview::Start(HWND source, MarkdownLocation top, const EditorSetti
     if (doc(SCI_GETTEXTRANGEFULL, 0, reinterpret_cast<LPARAM>(&range)) != end_ - begin_)
         throw std::runtime_error("Markdown source unavailable");
     text.pop_back();
-    HIGHCONTRASTW contrast{sizeof(contrast)};
-    const bool high = SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(contrast), &contrast, 0) &&
-                      (contrast.dwFlags & HCF_HIGHCONTRASTON);
-    MarkdownStyle style{L"Times New Roman", settings.fontFace,
-        MulDiv(settings.fontSize * 27, settings.zoomPercent, 1100), high,
-        widthTwips_, static_cast<int>(GetDpiForWindow(owner_)), directory, begin_ == 0, pictures_, settings.chineseFontFace};
-    style.enhanced = settings.enhancedPreview && pictures_;
+    auto style = MarkdownPreviewStyle(settings, directory, widthTwips_, GetDpiForWindow(owner_), pictures_);
+    style.firstPage = begin_ == 0;
     style.clippedEnd = end_ < length_;
     style.prefix = prefix;
     style.cache = cache_;
@@ -352,11 +393,7 @@ void MarkdownPreview::Tick(HWND source, MarkdownLocation top, const EditorSettin
 void MarkdownPreview::Display(MarkdownPage page, MarkdownLocation top) {
     applying_ = true;
     Rich(WM_SETREDRAW, FALSE);
-    std::string_view stream(page.rtf);
-    EDITSTREAM input{reinterpret_cast<DWORD_PTR>(&stream), 0, ReadStream};
-    if (!stream.empty())
-        Rich(EM_STREAMIN, SF_RTF, reinterpret_cast<LPARAM>(&input));
-    if (page.rtf.empty() || input.dwError) {
+    if (!LoadMarkdownRtf(pane_, page.rtf)) {
         Rich(WM_SETTEXT, 0, reinterpret_cast<LPARAM>(Tr(L"Markdown preview unavailable.")));
         page.anchors.clear();
         page.links.clear();

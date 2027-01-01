@@ -29,7 +29,7 @@ enum Command : WORD {
     firstRecentFile = 1200, firstEditorZoom = 1300, editorZoomIn = 1320, editorZoomOut, resetEditorZoom, printSelectedText,
     compareDisk, quickTabs, navigateBack, navigateForward, temporaryReadOnly, manageSearch,
     pauseRecent, pauseSearch, preferSpaces, manualPreview, findFiles, nextFileHit, previousFileHit,
-    defaultCrLf, defaultCr, defaultLf, foldCurrent, expandCurrent, foldAll, expandAll, manageComponents, enhancedPreview,
+    defaultCrLf, defaultCr, defaultLf, foldCurrent, expandCurrent, foldAll, expandAll, manageComponents, enhancedPreview, exportMarkdownPdf,
     firstDefaultIndent = 1360, firstDefaultEncoding = 1380
 };
 

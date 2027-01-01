@@ -33,6 +33,7 @@
 #include "text_link.h"
 #include "navigation_history.h"
 #include "markdown_preview.h"
+#include "markdown_pdf.h"
 #include "bookmarks.h"
 #include "line_edit.h"
 #include "log_analysis.h"
@@ -504,6 +505,10 @@ private:
     bool previewManual_ = false;
     std::optional<std::uint64_t> previewScrollRow_;
     void ShowPreview(bool show);
+    bool CanExportPdf() const {
+        return !loading_.valid() && !saving_.Running() && !binarySize_ && (preview_ || language_ == Language::markdown) &&
+               document_.TextEncoding() != Encoding::mixedUtf8 && Doc(SCI_GETLENGTH);
+    }
     MarkdownLocation MarkdownTop() const;
     void ScrollFromPreview();
     void FollowEditor();
@@ -1719,6 +1724,7 @@ void Editor::UpdateMenu() {
     };
     const bool ready = !loading_.valid() && !saving_.Running();
     enable(printDocument, ready);
+    enable(exportMarkdownPdf, CanExportPdf());
     enable(compareDisk, ready && !binarySize_ && !FilePath().empty());
     enable(reloadFile, ready && !FilePath().empty());
     const bool monitor = ready && !binarySize_ && !FilePath().empty() &&
@@ -5214,6 +5220,15 @@ void Editor::CommandReceived(WORD command) {
         break;
     case saveFile: Save(false); break;
     case saveFileAs: Save(true); break;
+    case exportMarkdownPdf:
+        if (CanExportPdf()) {
+            const auto path = recovered_ ? recoveredSource_ : FilePath();
+            auto style = MarkdownPreviewStyle(settings_, path.parent_path(), 0, 96, true);
+            if (preview_)
+                style.cache = preview_->DiagramCache();
+            ExportMarkdownPdf(Owner(), path.empty() ? Path(UntitledName()) : path, Source(), std::move(style));
+        }
+        break;
     case printDocument:
     case printSelectedText:
         if (!loading_.valid()) {
