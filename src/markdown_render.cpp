@@ -297,9 +297,12 @@ class Renderer {
             break;
         }
         case MD_BLOCK_HR:
+            // Rich Edit ignores paragraph borders on some Windows builds.
+            // Underline em spaces so the rule survives there and stays centered.
             Paragraph(110);
-            out_ += "\\brdrb\\brdrs\\brdrw15\\brdrcf6\\fs8 ";
-            Scalar(0xa0);
+            out_ += "\\qc\\cf8\\ul\\fs14 ";
+            for (int i = 0; i < 16; ++i)
+                Scalar(0x2003);
             break;
         case MD_BLOCK_CODE:
             Paragraph(130);
