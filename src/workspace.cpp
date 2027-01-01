@@ -1,4 +1,5 @@
 #include "icon_manager.h"
+#include "diagram_channel.h"
 #include "editor_tab.h"
 #include "compare_window.h"
 #include "background_writer.h"
@@ -183,7 +184,8 @@ HMENU WorkspaceMenu(HMENU& recent) {
     AddItems(view, {{temporaryReadOnly, Tr(L"Read Only")}, {toggleWrap, Tr(L"&Wrap to Window")}, {toggleLineNumbers, Tr(L"&Line Numbers")},
                     {toggleEol, Tr(L"Show Line &Endings")}, {toggleWhitespace, Tr(L"Show Spaces and &Tabs")},
                     {toggleSyntax, Tr(L"&Syntax Highlighting")},
-                    {toggleMarkdown, Tr(L"Markdown Preview\tCtrl+Shift+V")}, {0, nullptr},
+                    {toggleMarkdown, Tr(L"Markdown Preview\tCtrl+Shift+V")},
+                    {enhancedPreview, Tr(L"Render Markdown Diagrams")}, {0, nullptr},
                     {previousSection, Tr(L"Scroll Up\tCtrl+Page Up")},
                     {nextSection, Tr(L"Scroll Down\tCtrl+Page Down")}});
     const auto folds = CreatePopupMenu();
@@ -728,6 +730,7 @@ void Workspace::UpdateMenu() {
     check(pauseSearch, settings_.pauseSearches);
     check(preferSpaces, settings_.spaces);
     check(manualPreview, settings_.manualPreview);
+    check(enhancedPreview, settings_.enhancedPreview);
     check(defaultCrLf, settings_.newEol == 0);
     check(defaultCr, settings_.newEol == 1);
     check(defaultLf, settings_.newEol == 2);
@@ -1175,6 +1178,7 @@ void Workspace::CommandReceived(WORD command) {
     case pauseRecent: settings_.pauseFiles = !settings_.pauseFiles; preferences = true; break;
     case pauseSearch: settings_.pauseSearches = !settings_.pauseSearches; preferences = true; break;
     case preferSpaces: settings_.spaces = !settings_.spaces; preferences = true; break;
+    case enhancedPreview: settings_.enhancedPreview = !settings_.enhancedPreview; preferences = true; break;
     case manualPreview: settings_.manualPreview = !settings_.manualPreview; preferences = true; break;
     case defaultCrLf: case defaultCr: case defaultLf:
         settings_.newEol = command - defaultCrLf;
@@ -1239,7 +1243,12 @@ void Workspace::CommandReceived(WORD command) {
     case findFiles: ShowFileSearch(); return;
     case nextFileHit: case previousFileHit: fileSearch_.Step(command == previousFileHit); return;
     case manageSearch: ShowSearchHistory(); return;
-    case manageComponents: ShowComponents(window); return;
+    case manageComponents:
+        ShowComponents(window);
+        for (auto* workspace : workspaces)
+            if (workspace->active_)
+                SendMessageW(workspace->active_, WM_COMMAND, manageComponents, 0);
+        return;
     case checkForUpdates: CheckForUpdates(); return;
     case uiSystem:
     case uiEnglish:
@@ -1278,7 +1287,7 @@ void Workspace::CommandReceived(WORD command) {
         dialog.lpCallbackData = reinterpret_cast<LONG_PTR>(folder.c_str());
         int choice = 0;
         if (SUCCEEDED(TaskDialogIndirect(&dialog, &choice, nullptr, nullptr)) && choice == tools.nButtonID)
-            ShowComponents(window);
+            SendMessageW(window, WM_COMMAND, manageComponents, 0);
         return;
     }
     case newFile: AddTab(); return;
@@ -2131,7 +2140,9 @@ Workspace* Workspace::New(HINSTANCE instance, POINT position, SIZE size, const W
 }
 }
 
-int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
+int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR commandLine, int show) {
+    if (std::wstring_view(commandLine).starts_with(diagrams::hostFlag))
+        return diagrams::RunHost(commandLine);
     const INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_BAR_CLASSES | ICC_STANDARD_CLASSES | ICC_TAB_CLASSES | ICC_LISTVIEW_CLASSES};
     if (!InitCommonControlsEx(&controls) || !Scintilla_RegisterClasses(instance) || !RegisterEditorTab(instance))
         return 1;

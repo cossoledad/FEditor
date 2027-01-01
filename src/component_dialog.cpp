@@ -95,6 +95,8 @@ int Choose(HWND owner, const wchar_t* title, const wchar_t* text,
     dialog.pszMainInstruction = title;
     dialog.pszContent = text;
     dialog.pszFooter = included;
+    if (main)
+        dialog.cxWidth = 285;
     dialog.cButtons = static_cast<UINT>(buttons.size());
     dialog.pButtons = buttons.data();
     dialog.nDefaultButton = main ? IDCLOSE : IDCANCEL;
@@ -117,21 +119,26 @@ std::wstring Status(const Component& entry) {
     if (entry.CanUpdate())
         status += L" → " + entry.available.label;
     else if (entry.checked == Result::complete && !entry.installed.number.empty())
-        status += std::wstring(L" · ") + Tr(L"Up to date");
+        status += std::wstring(L" · ") + (entry.pinned ? Tr(L"Verified") : Tr(L"Up to date"));
     if (entry.checked != Result::complete && entry.checked != Result::busy)
         status += std::wstring(L" · ") + Tr(L"Check failed");
     return status;
 }
 
 int Action(HWND owner, const Component& entry) {
-    if (entry.installed.number.empty())
+    if (entry.installed.number.empty()) {
+        if (entry.runtime &&
+            MessageBoxW(owner, Tr(L"Use the system WebView2 if available. Download a portable copy (417 MiB)?"),
+                        entry.title, MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION) != IDYES)
+            return IDCANCEL;
         return apply;
+    }
     if (entry.installed.number == "?") {
         MessageBoxW(owner, Tr(L"Unrecognized files. Manage them manually in FEditorData\\Tools."),
                     entry.title, MB_OK | MB_ICONINFORMATION);
         return IDCANCEL;
     }
-    std::vector<TASKDIALOG_BUTTON> buttons{{check, Tr(L"Check for updates")}};
+    std::vector<TASKDIALOG_BUTTON> buttons{{check, entry.pinned ? Tr(L"Verify component") : Tr(L"Check for updates")}};
     const auto action = std::wstring(entry.CanUpdate() ? Tr(L"Update") : Tr(L"Download again")) + L" " + Target(entry);
     if (!formatter::Newer(entry.installed.number, entry.available.number))
         buttons.push_back({apply, action.c_str()});
@@ -152,7 +159,7 @@ void ShowComponents(HWND owner) {
     std::vector<Component*> optional;
     for (auto& entry : entries) {
         if (entry.Bundled())
-            included += std::wstring(L"\n") + entry.title + L"  " + entry.installed.label;
+            included += std::wstring(L" · ") + entry.title + L" " + entry.installed.label;
         else
             optional.push_back(&entry);
     }
@@ -202,7 +209,9 @@ void ShowComponents(HWND owner) {
         } else if (action == removeTool) {
             if (MessageBoxW(owner, TrFormat(L"Uninstall {}?", selected->title).c_str(),
                             Tr(L"Components"), MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION) == IDYES) {
-                result = selected->remove();
+                result = RunTask(owner, selected->title, 0, [&](auto&, std::stop_token stop) {
+                    return stop.stop_requested() ? Result::cancelled : selected->remove();
+                });
                 selected->refresh(*selected);
             }
         }

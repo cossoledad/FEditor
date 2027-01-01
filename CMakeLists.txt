@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(FEditor VERSION 1.3.5 LANGUAGES C CXX RC)
+project(FEditor VERSION 1.4.0 LANGUAGES C CXX RC)
 
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "Windows" OR NOT MSVC OR
    NOT CMAKE_CXX_COMPILER_ARCHITECTURE_ID STREQUAL "x64")
@@ -72,9 +72,24 @@ target_include_directories(editor_lexers PUBLIC "${lexilla_SOURCE_DIR}/include"
     PRIVATE "${lexilla_SOURCE_DIR}/lexlib" "${scintilla_SOURCE_DIR}/include")
 
 add_library(editor_localization STATIC src/localization.cpp)
+# Only link the SDK loader. The runtime and diagram libraries are not bundled.
+set(webview_sdk "1.0.3650.58")
+set(webview_url "https://api.nuget.org/v3-flatcontainer/microsoft.web.webview2/${webview_sdk}/microsoft.web.webview2.${webview_sdk}.nupkg")
+if(FEDITOR_DEPENDENCY_ARCHIVES)
+    set(webview_url "${FEDITOR_DEPENDENCY_ARCHIVES}/webview2-${webview_sdk}.zip")
+endif()
+FetchContent_Declare(webview_sdk_files URL "${webview_url}"
+    DOWNLOAD_NAME "webview2.zip"
+    URL_HASH SHA256=911A472128C82AC8BAA0C486C23342CC9DD6E7DC50D754E676726642CA065C60)
+FetchContent_MakeAvailable(webview_sdk_files)
+set(webview_native "${webview_sdk_files_SOURCE_DIR}/build/native")
+install(FILES "${webview_sdk_files_SOURCE_DIR}/LICENSE.txt" DESTINATION licenses RENAME WebView2.txt)
+install(FILES "${webview_sdk_files_SOURCE_DIR}/NOTICE.txt" DESTINATION licenses RENAME WebView2-NOTICE.txt)
+
 set(formatter_sources src/formatter_tools.cpp src/document_format.cpp src/xml_format.cpp src/layout_format.cpp
     src/config_format.cpp src/web_format.cpp src/sql_format.cpp)
 add_library(editor_core STATIC src/icon_manager.cpp src/editor.cpp src/text_link.cpp src/item_picker.cpp src/file_search.cpp src/file_search_window.cpp
+    src/diagram_components.cpp src/diagram_engine.cpp src/diagram_host.cpp src/tool_download.cpp src/tool_catalog.cpp
     src/markdown_render.cpp src/markdown_preview.cpp src/markdown_image.cpp src/markdown_fences.cpp
      src/file_compare.cpp src/compare_window.cpp src/replacement_plan.cpp src/log_analysis.cpp src/file_monitor.cpp src/line_edit.cpp src/match_list.cpp src/editor_settings.cpp src/font_dialog.cpp src/owned_window_chrome.cpp
     src/document_file.cpp src/file_version.cpp src/text_io.cpp src/binary_view.cpp src/session_store.cpp
@@ -82,7 +97,9 @@ add_library(editor_core STATIC src/icon_manager.cpp src/editor.cpp src/text_link
     src/portable.cpp src/print_document.cpp src/system_print.cpp src/shell_integration.cpp src/text_viewport.cpp)
 target_include_directories(editor_core PRIVATE "${lexilla_SOURCE_DIR}/lexlib" assets)
 target_compile_options(editor_core PRIVATE /W4)
-add_executable(FEditor WIN32 src/workspace.cpp src/portable_update.cpp src/tool_download.cpp src/tool_catalog.cpp src/component_manager.cpp src/component_dialog.cpp
+target_include_directories(editor_core SYSTEM PRIVATE "${webview_native}/include")
+target_link_libraries(editor_core PUBLIC "${webview_native}/x64/WebView2LoaderStatic.lib" bcrypt version)
+add_executable(FEditor WIN32 src/workspace.cpp src/portable_update.cpp src/component_manager.cpp src/component_dialog.cpp
     src/editor.rc src/editor.manifest assets/feditor.ico)
 set_source_files_properties(src/editor.rc PROPERTIES OBJECT_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/assets/feditor.ico;${CMAKE_CURRENT_SOURCE_DIR}/src/portable_update.ps1")
@@ -127,6 +144,11 @@ if(BUILD_TESTING)
     target_link_libraries(link_test PRIVATE editor_core)
     target_compile_options(link_test PRIVATE /W4)
     add_test(NAME link_navigation COMMAND link_test)
+
+    add_executable(diagram_test tests/diagram_test.cpp src/component_manager.cpp)
+    target_include_directories(diagram_test PRIVATE src)
+    target_link_libraries(diagram_test PRIVATE editor_core)
+    add_test(NAME markdown_diagrams COMMAND diagram_test)
 
     add_executable(markdown_test tests/markdown_test.cpp src/editor.manifest)
     target_include_directories(markdown_test PRIVATE src)
@@ -196,7 +218,7 @@ if(BUILD_TESTING)
     target_link_libraries(syntax_test PRIVATE msimg32 scintilla_win editor_lexers editor_localization d2d1 dwrite)
     add_test(NAME syntax_highlighting COMMAND syntax_test)
 
-    add_executable(formatter_tools_test tests/formatter_tools_test.cpp src/tool_download.cpp src/tool_catalog.cpp src/component_manager.cpp)
+    add_executable(formatter_tools_test tests/formatter_tools_test.cpp src/component_manager.cpp)
     target_include_directories(formatter_tools_test PRIVATE src)
     target_compile_options(formatter_tools_test PRIVATE /W4)
     target_link_libraries(formatter_tools_test PRIVATE editor_core bcrypt)

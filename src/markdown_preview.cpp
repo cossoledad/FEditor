@@ -159,6 +159,8 @@ MarkdownPreview::MarkdownPreview(HWND owner) : owner_(owner) {
 MarkdownPreview::~MarkdownPreview() {
     KillTimer(owner_, markdownTimer);
     stop_.request_stop();
+    if (cache_ || rendering_.valid())
+        diagrams::ReleaseIdle();
     if (pane_)
         DestroyWindow(pane_);
     if (divider_)
@@ -228,8 +230,17 @@ int MarkdownPreview::Place(HWND editor, int width, int top, int height, int spli
     return left;
 }
 
+void MarkdownPreview::ReloadComponents() {
+    if (cache_ || rendering_.valid())
+        diagrams::ReleaseIdle();
+    cache_.reset();
+    Changed(1);
+}
+
 void MarkdownPreview::Changed(UINT delay) {
     stop_.request_stop();
+    // A promise-backed future can be dropped without blocking the UI.
+    rendering_ = {};
     pending_ = true;
     SetTimer(owner_, markdownTimer, delay, nullptr);
 }
@@ -277,6 +288,10 @@ void MarkdownPreview::Start(HWND source, MarkdownLocation top, const EditorSetti
     MarkdownStyle style{L"Times New Roman", settings.fontFace,
         MulDiv(settings.fontSize * 27, settings.zoomPercent, 1100), high,
         widthTwips_, static_cast<int>(GetDpiForWindow(owner_)), directory, begin_ == 0, pictures_, settings.chineseFontFace};
+    style.enhanced = settings.enhancedPreview && pictures_;
+    style.clippedEnd = end_ < length_;
+    style.prefix = prefix;
+    style.cache = cache_;
     stop_ = std::stop_source{};
     parsing_ = std::async(std::launch::async,
         [text = std::move(text), prefix, style = std::move(style), token = stop_.get_token()] {
@@ -295,12 +310,31 @@ void MarkdownPreview::Tick(HWND source, MarkdownLocation top, const EditorSettin
                            const std::filesystem::path& directory) {
     using namespace std::chrono_literals;
     try {
+        if (rendering_.valid()) {
+            if (rendering_.wait_for(0ms) != std::future_status::ready)
+                return;
+            cache_ = std::make_shared<diagrams::Batch>(rendering_.get());
+            pending_ = true;
+        }
         if (parsing_.valid()) {
             if (parsing_.wait_for(0ms) != std::future_status::ready)
                 return;
             auto page = parsing_.get();
             if (!pending_ && !NeedsWindow(top.byte)) {
-                KillTimer(owner_, markdownTimer);
+                // Show the text immediately. A second pass replaces only complete
+                // diagram fences once the background renderer supplies their PNGs.
+                if (std::ranges::any_of(page.diagrams, [](const auto& item) {
+                        return item.status == diagrams::Status::pending;
+                    })) {
+                    rendering_ = diagrams::Submit(std::move(page.diagrams), stop_.get_token());
+                    SetTimer(owner_, markdownTimer, 50, nullptr);
+                } else {
+                    KillTimer(owner_, markdownTimer);
+                    if (cache_ && page.diagrams.empty())
+                        diagrams::ReleaseIdle();
+                    cache_ = page.diagrams.empty() ? nullptr :
+                        std::make_shared<diagrams::Batch>(std::move(page.diagrams));
+                }
                 Display(std::move(page), top);
                 return;
             }

@@ -61,6 +61,8 @@ Path ToolRoot(bool create) {
 }
 }
 
+Path PortableToolRoot() { return ToolRoot(false); }
+
 std::span<const Tool> Tools() { return tools; }
 
 unsigned Tool::DownloadBytes() const {

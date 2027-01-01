@@ -50,8 +50,12 @@ public:
     std::wstring Environment() const;
 };
 
+Path PortableToolRoot();
 bool VerifyFile(const Path& file, const Asset& asset, std::stop_token stop);
 enum class Result { busy, complete, cancelled, download, checksum, unpack, storage, systemTools };
+Result PrepareWebViewRuntime(const Scratch& scratch, const Path& directory, std::stop_token stop);
+Result FetchPackage(const Scratch& scratch, const Asset& asset, std::wstring_view members,
+                    std::atomic<unsigned>& progress, std::stop_token stop, unsigned offset = 0);
 const wchar_t* ReleaseFeed(const Tool& tool);
 bool ParseRelease(Tool& tool, std::string_view body);
 Result CheckLatest(Tool& tool, std::stop_token stop);

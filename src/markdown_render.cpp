@@ -1,4 +1,5 @@
 #include "markdown_render.h"
+#include "localization.h"
 #include "text_io.h"
 #include "text_link.h"
 #include "utf8_unit.h"
@@ -69,6 +70,9 @@ class Renderer {
     unsigned linkDepth_ = 0;
     MarkdownImages images_;
     Language codeLanguage_ = Language::plain;
+    diagrams::Kind kind_ = diagrams::Kind::none;
+    bool syntheticFence_ = false;
+    unsigned diagramCount_ = 0;
     struct Fragment { std::uint32_t start, offset; };
     std::string codeText_;
     std::vector<Fragment> fragments_;
@@ -144,10 +148,73 @@ class Renderer {
         codeText_ += text;
     }
 
+    bool InsertDiagram() {
+        using namespace diagrams;
+        if (kind_ == Kind::none || fragments_.empty() || codeText_.empty())
+            return false;
+        const auto offset = fragments_.front().offset;
+        if (offset < source_.size())
+            Anchor(offset, position_);
+        const auto matches = [&](const diagrams::Diagram& item) {
+            return item.kind == kind_ && item.source == codeText_;
+        };
+        Status state = Status::limited;
+        // Never render a fragment cut off by the large-document window.
+        const auto last = std::find_if(fragments_.rbegin(), fragments_.rend(),
+            [](auto f) { return f.offset != UINT32_MAX; });
+        const auto tail = last == fragments_.rend() ? source_.npos : source_.find_first_of("\r\n", last->offset);
+        const bool clipped = style_.clippedEnd && (tail == source_.npos ||
+            source_.find_first_of("~`", tail) == source_.npos);
+        Image png;
+        if (!clipped && ++diagramCount_ <= 12 && Allowed(kind_, codeText_)) {
+            if (!Installed(kind_)) {
+                state = Status::missing;
+            } else {
+                auto& batch = page_.diagrams;
+                auto found = std::ranges::find_if(batch, matches);
+                if (found == batch.end()) {
+                    diagrams::Diagram request{kind_, codeText_};
+                    if (style_.cache) {
+                        const auto old = std::ranges::find_if(*style_.cache, matches);
+                        if (old != style_.cache->end())
+                            request = *old;
+                    }
+                    found = batch.insert(batch.end(), std::move(request));
+                }
+                const auto& item = *found;
+                state = item.status;
+                png = item.png;
+            }
+        }
+        page_.widthDependent = true;
+        if (state == Status::ready && png) {
+            const auto begin = out_.size();
+            out_ += "\\qc ";
+            if (images_.AppendPng(out_, *png, style_.widthTwips - 300, style_.dpi, style_.halfPoints * 17)) {
+                ++position_;
+                return true;
+            }
+            out_.resize(begin);
+            state = Status::limited;
+        }
+        auto message = state == Status::missing ? Tr(L"Install in Help → Components") :
+                       state == Status::pending ? Tr(L"Rendering diagram…") :
+                       state == Status::unavailable ? Tr(L"WebView2 unavailable") :
+                       state == Status::limited ? Tr(L"Diagram limit reached") : Tr(L"Diagram unavailable");
+        out_ += "{\\cf3\\f0 ";
+        const auto title = kind_ == Kind::mermaid ? L"Mermaid" : kind_ == Kind::dot ? L"Graphviz" : L"PlantUML";
+        for (auto c : std::wstring(title) + L" · " + message)
+            Scalar(c);
+        out_ += '}';
+        NewLine(false);
+        return false;
+    }
+
     void FinishCode() {
+        const bool image = InsertDiagram();
         const auto styles = HighlightSnippet(codeLanguage_, codeText_);
         auto color = CLR_INVALID;
-        for (std::size_t n = 0; n < fragments_.size(); ++n) {
+        for (std::size_t n = 0; !image && n < fragments_.size(); ++n) {
             if (stop_.stop_requested())
                 return;
             const auto [start, offset] = fragments_[n];
@@ -304,7 +371,11 @@ class Renderer {
             for (int i = 0; i < 16; ++i)
                 Scalar(0x2003);
             break;
-        case MD_BLOCK_CODE:
+        case MD_BLOCK_CODE: {
+            const auto& language = static_cast<MD_BLOCK_CODE_DETAIL*>(detail)->lang;
+            kind_ = style_.enhanced && !style_.highContrast && !syntheticFence_ && language.size ?
+                diagrams::Language({language.text, language.size}) : diagrams::Kind::none;
+            syntheticFence_ = false;
             Paragraph(130);
             if (!style_.highContrast)
                 out_ += "\\cbpat12";
@@ -313,9 +384,10 @@ class Renderer {
             out_ += "\\f1\\sl285\\slmult1\\fs";
             Number(style_.halfPoints * 90 / 100);
             out_ += ' ';
-            codeLanguage_ = FenceLanguage(static_cast<MD_BLOCK_CODE_DETAIL*>(detail)->lang);
+            codeLanguage_ = kind_ == diagrams::Kind::none ? FenceLanguage(language) : Language::plain;
             code_ = true;
             break;
+        }
         case MD_BLOCK_TABLE: {
             const auto table = static_cast<MD_BLOCK_TABLE_DETAIL*>(detail);
             columns_ = table->col_count <= 63 ? table->col_count : 0;
@@ -533,7 +605,7 @@ class Renderer {
         // Synthetic whitespace is not necessarily part of the input buffer.
         const auto offset = reinterpret_cast<std::uintptr_t>(text.data()) -
                             reinterpret_cast<std::uintptr_t>(source_.data());
-        if (code_ && codeLanguage_ != Language::plain && !style_.highContrast)
+        if (code_ && (kind_ != diagrams::Kind::none || codeLanguage_ != Language::plain) && !style_.highContrast)
             CodeText(text, offset);
         else
             Emit(type, text, offset);
@@ -557,6 +629,7 @@ public:
         : source_(source), style_(style), stop_(stop) {}
 
     MarkdownPage Render() {
+        syntheticFence_ = style_.prefix != 0;
         out_.reserve(source_.size() + 512);
         out_ = R"({\rtf1\ansi\ansicpg1252\deff0\uc1{\fonttbl{\f0\fnil )";
         Font(style_.bodyFont);

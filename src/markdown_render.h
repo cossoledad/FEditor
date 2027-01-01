@@ -1,5 +1,6 @@
 #pragma once
 
+#include "diagram_engine.h"
 #include <cstdint>
 #include <filesystem>
 #include <stop_token>
@@ -15,6 +16,9 @@ struct MarkdownStyle {
     std::filesystem::path directory;
     bool firstPage = true, pictures = true;
     std::wstring chineseFont = L"Microsoft YaHei";
+    bool enhanced = false, clippedEnd = false;
+    std::size_t prefix = 0;
+    std::shared_ptr<const diagrams::Batch> cache;
 };
 
 struct MarkdownAnchor {
@@ -28,6 +32,7 @@ struct MarkdownLink {
 };
 
 struct MarkdownPage {
+    diagrams::Batch diagrams;
     std::vector<MarkdownLink> links;
     std::string_view Link(std::uint32_t character) const;
     std::string rtf;

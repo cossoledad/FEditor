@@ -1799,6 +1799,8 @@ void Editor::ApplySettings(const EditorSettings& settings) {
     const bool moveFind = settings_.floatingSearch != settings.floatingSearch;
     const bool fontChanged = settings_.fontFace != settings.fontFace || settings_.fontSize != settings.fontSize ||
                              settings_.chineseFontFace != settings.chineseFontFace;
+    if (preview_ && settings_.enhancedPreview != settings.enhancedPreview)
+        preview_->ReloadComponents();
     if (preview_ && (fontChanged || settings_.zoomPercent != settings.zoomPercent))
         preview_->Changed(1);
     settings_ = settings;
@@ -5280,6 +5282,10 @@ void Editor::CommandReceived(WORD command) {
         JumpDocument(command == documentEnd);
         break;
     case navigateBack: case navigateForward: NavigateHistory(command == navigateBack); break;
+    case manageComponents:
+        if (preview_)
+            preview_->ReloadComponents();
+        break;
     case toggleMarkdown:
         if (!loading_.valid() && !binarySize_ && document_.TextEncoding() != Encoding::mixedUtf8) {
             ShowPreview(!previewEnabled_);

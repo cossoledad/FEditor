@@ -21,6 +21,9 @@ struct Component {
     std::function<Result(std::atomic<unsigned>&, std::stop_token)> install;
     std::function<Result()> remove;
 
+    bool pinned = false;
+    bool runtime = false;
+
     bool Bundled() const { return !install; }
     bool CanUpdate() const;
 };

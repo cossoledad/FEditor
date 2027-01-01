@@ -3,6 +3,8 @@
 #include "Scintilla.h"
 #include "syntax.h"
 #include "markdown_preview.h"
+#include "diagram_channel.h"
+#include <algorithm>
 #include <richedit.h>
 #include <commctrl.h>
 #include <fstream>
@@ -65,7 +67,9 @@ struct TestFile {
 };
 }
 
-int main() {
+int wmain(int argc, wchar_t** argv) {
+    if (argc == 2 && std::wstring_view(argv[1]).starts_with(diagrams::hostFlag))
+        return diagrams::RunHost(argv[1]);
     const auto instance = GetModuleHandleW(nullptr);
     const INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_BAR_CLASSES | ICC_STANDARD_CLASSES};
     CHECK(InitCommonControlsEx(&controls) && Scintilla_RegisterClasses(instance) && RegisterEditorTab(instance));
@@ -101,6 +105,34 @@ int main() {
         result.resize(rich(EM_GETTEXTEX, reinterpret_cast<WPARAM>(&options), reinterpret_cast<LPARAM>(result.data())));
         return result;
     };
+    if (argc == 2 && std::wstring_view(argv[1]) == L"--live") {
+        CHECK(diagrams::Installed(diagrams::Kind::mermaid) && diagrams::Installed(diagrams::Kind::plantuml));
+        SetEditorTabLanguage(tab, Language::markdown);
+        const std::string diagrams = "~~~mermaid\ngraph LR\n A-->B\n~~~\n\n~~~puml\nAlice -> Bob: Hi\n~~~\n\n"
+            "~~~graphviz\ndigraph G { A -> B }\n~~~\n\n[after](https://example.org)";
+        set(diagrams);
+        sci(SCI_SETSAVEPOINT);
+        sci(SCI_EMPTYUNDOBUFFER);
+        if (!pane()) command(toggleMarkdown);
+        CHECK(Wait([&] { return std::ranges::count(raw(), L'\xfffc') == 3; }));
+        CHECK(raw().ends_with(L"after") && !sci(SCI_GETMODIFY) && !sci(SCI_CANUNDO));
+        settings.enhancedPreview = false;
+        ApplyEditorTabSettings(tab, settings);
+        CHECK(Wait([&] { return raw().find(L"A-->B") != std::wstring::npos; }));
+        settings.enhancedPreview = true;
+        ApplyEditorTabSettings(tab, settings);
+        CHECK(Wait([&] { return std::ranges::count(raw(), L'\xfffc') == 3; }));
+        set("~~~mermaid\ngraph TD\n Z-->Y\n~~~\n");
+        set("# Current");
+        CHECK(Wait([&] { return text() == L"Current"; }));
+        set(diagrams);
+        CHECK(Wait([&] { return std::ranges::count(raw(), L'\xfffc') == 3; }));
+        command(toggleMarkdown);
+        CHECK(!pane());
+        DestroyWindow(parent);
+        Scintilla_ReleaseResources();
+        return 0;
+    }
     MarkdownFence fence;
     fence.Scan("plain\r\n  ~~");
     fence.Scan("~~python example\r\n~~~\n~~~~ not a close\n");

@@ -103,6 +103,17 @@ bool MarkdownImages::Append(std::string& rtf, const Path& directory, std::string
     DWORD read = 0;
     if (!ReadFile(file, encoded.data(), length.LowPart, &read, nullptr) || read != length.LowPart)
         return false;
+    return Decode(rtf, container, encoded, widthTwips, dpi, minLineTwips);
+}
+
+bool MarkdownImages::AppendPng(std::string& rtf, std::span<const BYTE> png, int widthTwips, int dpi, int minLineTwips) {
+    if (++attempts_ > 32 || !remainingPixels_ || widthTwips < 60 || png.empty() || png.size() > 1024 * 1024)
+        return false;
+    return Decode(rtf, &GUID_ContainerFormatPng, png, widthTwips, dpi, minLineTwips);
+}
+
+bool MarkdownImages::Decode(std::string& rtf, const GUID* container, std::span<const BYTE> encoded,
+                            int widthTwips, int dpi, int minLineTwips) {
     Apartment com;
     if (FAILED(com.status) && com.status != RPC_E_CHANGED_MODE)
         return false;
@@ -113,7 +124,7 @@ bool MarkdownImages::Append(std::string& rtf, const Path& directory, std::string
     UINT originalWidth = 0, originalHeight = 0;
     if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory))) ||
         FAILED(factory->CreateStream(&stream)) ||
-        FAILED(stream->InitializeFromMemory(encoded.data(), length.LowPart)))
+        FAILED(stream->InitializeFromMemory(const_cast<BYTE*>(encoded.data()), static_cast<DWORD>(encoded.size()))))
         return false;
 
     if (FAILED(factory->CreateDecoder(*container, &GUID_VendorMicrosoft, &decoder)) ||

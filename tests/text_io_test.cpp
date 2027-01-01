@@ -612,6 +612,7 @@ void TestPortablePreferences() {
     settings.chineseFontFace = L"微软雅黑";
     settings.fontSize = 15;
     settings.zoomPercent = 140;
+    settings.enhancedPreview = false;
     settings.spaces = settings.manualPreview = true;
     settings.pauseFiles = settings.pauseSearches = true;
     settings.newEncoding = Encoding::utf16BE;
@@ -623,7 +624,7 @@ void TestPortablePreferences() {
     Check(!restored.wrap && restored.tabsAtBottom && !restored.floatingSearch && restored.fontFace == settings.fontFace &&
           restored.chineseFontFace == settings.chineseFontFace &&
           restored.fontSize == 15 && restored.zoomPercent == 140 &&
-          restored.spaces && restored.manualPreview && restored.pauseFiles && restored.pauseSearches &&
+          restored.spaces && restored.manualPreview && !restored.enhancedPreview && restored.pauseFiles && restored.pauseSearches &&
           restored.newEncoding == Encoding::utf16BE && restored.newEol == 2 && restored.indentWidth == 3 &&
           restored.uiLanguage == UiLanguage::simplifiedChinese,
           "Portable settings lost font, language or view preferences.");

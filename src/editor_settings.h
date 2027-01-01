@@ -29,7 +29,7 @@ struct EditorSettings {
     int fontSize = 11;
     int zoomPercent = 100;
     bool pauseFiles = false, pauseSearches = false;
-    bool manualPreview = false, spaces = false;
+    bool manualPreview = false, spaces = false, enhancedPreview = true;
     Encoding newEncoding = Encoding::utf8;
     int newEol = 0; // Scintilla CRLF, CR, LF
     int indentWidth = 4;

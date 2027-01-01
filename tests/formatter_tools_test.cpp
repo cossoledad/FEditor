@@ -49,7 +49,7 @@ void TestCatalog() {
 void TestPortableTools(bool download, bool latest = false) {
     TestCatalog();
     auto catalog = components::Catalog();
-    Check(catalog.size() == Tools().size() + 2 && catalog[0].Bundled() && catalog[1].Bundled() &&
+    Check(catalog.size() == Tools().size() + 5 && catalog[0].Bundled() && catalog[1].Bundled() &&
           !catalog[0].installed.label.empty() && !catalog[1].remove, "Invalid bundled components");
     Check(components::Pending(catalog).empty(), "Clean package should not trigger downloads");
     catalog[2].installed.number = "?";

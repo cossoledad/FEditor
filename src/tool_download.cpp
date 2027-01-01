@@ -64,7 +64,7 @@ namespace {
 std::string HashFile(const Path& file, unsigned expected, std::stop_token stop) {
     std::error_code error;
     const auto size = std::filesystem::file_size(file, error);
-    if (error || !size || size > 256 * 1024 * 1024 || (expected && size != expected))
+    if (error || !size || (expected ? size != expected : size > 256 * 1024 * 1024))
         return {};
     Hash hash;
     if (BCryptCreateHash(BCRYPT_SHA256_ALG_HANDLE, &hash.handle, nullptr, 0, nullptr, 0, 0) < 0)
@@ -241,6 +241,40 @@ Result CheckLatest(Tool& tool, std::stop_token stop) try {
     return Result::download;
 }
 
+Result PrepareWebViewRuntime(const Scratch& scratch, const Path& directory, std::stop_token stop) {
+    // The fixed runtime's Windows 10 AppContainer needs RX on the extracted
+    // runtime only. Windows 11 already supports the runtime's default ACLs.
+    OSVERSIONINFOW os{sizeof(os)};
+    using GetVersionFn = LONG (WINAPI*)(OSVERSIONINFOW*);
+    const auto getVersion = reinterpret_cast<GetVersionFn>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlGetVersion"));
+    if (getVersion && getVersion(&os) == 0 && os.dwBuildNumber >= 22000)
+        return Result::complete;
+    return Run(scratch, L"icacls.exe", directory.filename().wstring() +
+               L" /grant *S-1-15-2-1:(OI)(CI)(RX) *S-1-15-2-2:(OI)(CI)(RX)", stop);
+}
+
+Result FetchPackage(const Scratch& scratch, const Asset& asset, std::wstring_view members,
+                    std::atomic<unsigned>& progress, std::stop_token stop, unsigned offset) {
+    const auto payload = scratch.path / L"payload";
+    const auto args = L"-q --silent --fail --location --proto =https --proto-redir =https "
+                      L"--connect-timeout 20 --max-time 900 --max-filesize " + std::to_wstring(asset.bytes ? asset.bytes : 256 * 1024 * 1024) +
+                      L" --output payload " + asset.url;
+    auto result = Run(scratch, L"curl.exe", args, stop, &progress, offset);
+    if (result != Result::complete)
+        return result;
+    offset += asset.bytes;
+    progress = offset;
+    if (!VerifyFile(payload, asset, stop))
+        return stop.stop_requested() ? Result::cancelled : Result::checksum;
+
+    if (!members.empty()) {
+        result = Run(scratch, L"tar.exe", std::wstring(L"-xf payload ") + std::wstring(members), stop);
+        if (result != Result::complete)
+            return result;
+    }
+    return Result::complete;
+}
+
 Result Install(const Tool& tool, std::atomic<unsigned>& received, std::stop_token stop) try {
     if (stop.stop_requested())
         return Result::cancelled;
@@ -251,21 +285,11 @@ Result Install(const Tool& tool, std::atomic<unsigned>& received, std::stop_toke
     std::string driver;
     unsigned offset = 0;
     for (const auto& asset : tool.assets) {
-        const auto args = L"-q --silent --fail --location --proto =https --proto-redir =https "
-                          L"--connect-timeout 20 --max-time 900 --max-filesize " + std::to_wstring(asset.bytes ? asset.bytes : 256 * 1024 * 1024) +
-                          L" --output payload " + asset.url;
-        auto result = Run(scratch, L"curl.exe", args, stop, &received, offset);
+        const auto result = FetchPackage(scratch, asset, asset.member, received, stop, offset);
         if (result != Result::complete)
             return result;
         offset += asset.bytes;
-        received = offset;
-        if (!VerifyFile(payload, asset, stop))
-            return stop.stop_requested() ? Result::cancelled : Result::checksum;
-
         if (!asset.member.empty()) {
-            result = Run(scratch, L"tar.exe", std::wstring(L"-xf payload ") + asset.member, stop);
-            if (result != Result::complete)
-                return result;
             Path member = scratch.path / asset.member;
             if (asset.member.ends_with(L".dll")) {
                 for (const auto& entry : std::filesystem::directory_iterator(member.parent_path())) {

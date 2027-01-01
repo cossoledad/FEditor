@@ -118,6 +118,8 @@ svn diff --diff-cmd "C:\Tools\FEditor\FEditor.exe" working.txt
 
 默认采用 [Folio Research](https://github.com/cossoledad/FolioResearch) 排版，支持本地图片、三线表和带语言标记的代码块高亮。大文档按阅读位置分段预览，跨区保留代码围栏状态。不下载网络图片。[实现与限制](docs/markdown-preview.md)
 
+**图表**可在**帮助 → 组件管理**按需下载 Mermaid 或 PlantUML（含 Graphviz），然后用 `Ctrl+Shift+V` 打开预览。代码围栏使用 `mermaid`、`plantuml` 或 `dot`。在**视图 → 渲染 Markdown 图表**切换源码与图像。已有系统 WebView2 时无需额外下载运行时。图表在本机生成。
+
 ## 构建
 
 需要 MSVC（C++20）、Windows SDK 和 CMake 3.24+。
@@ -129,4 +131,4 @@ ctest --test-dir build/vs -C Release --output-on-failure
 cpack --config build/vs/CPackConfig.cmake -C Release -B build/dist
 ```
 
-离线构建可指定 `-DFEDITOR_DEPENDENCY_ARCHIVES=<目录>`，目录中需包含 `scintilla569.zip`、`lexilla555.zip`、`pcre2-10.49.zip` 和 `md4c-0.6.0.zip`。VS Code 按 `F5` 调试。推送与 CMake 版本一致的 `vX.Y.Z` 标签会自动发布 ZIP 和 SHA-256。
+离线构建可指定 `-DFEDITOR_DEPENDENCY_ARCHIVES=<目录>`，目录中需包含 `scintilla569.zip`、`lexilla555.zip`、`pcre2-10.49.zip`、`md4c-0.6.0.zip`、`clang_format-23.1.5-py2.py3-none-win_amd64.whl` 和 [WebView2 SDK](https://www.nuget.org/packages/Microsoft.Web.WebView2/1.0.3650.58)（将 nupkg 命名为 `webview2-1.0.3650.58.zip`）。VS Code 按 `F5` 调试。推送与 CMake 版本一致的 `vX.Y.Z` 标签会自动发布 ZIP 和 SHA-256。

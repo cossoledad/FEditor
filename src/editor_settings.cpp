@@ -14,6 +14,7 @@ struct Setting {
 };
 constexpr Setting settingsList[]{
     {L"PauseFileHistory", &EditorSettings::pauseFiles}, {L"PauseSearchHistory", &EditorSettings::pauseSearches},
+    {L"EnhancedMarkdownPreview", &EditorSettings::enhancedPreview},
     {L"ManualMarkdownPreview", &EditorSettings::manualPreview}, {L"IndentWithSpaces", &EditorSettings::spaces},
     {L"Wrap", &EditorSettings::wrap}, {L"LineNumbers", &EditorSettings::lineNumbers},
     {L"ShowEol", &EditorSettings::showEol}, {L"ShowWhitespace", &EditorSettings::showWhitespace},

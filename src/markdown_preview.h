@@ -28,6 +28,7 @@ public:
     int SplitAt(int x, int width) const;
     int Place(HWND editor, int width, int top, int height, int split, int verticalBar, int horizontalBar);
     void Changed(UINT delay = 170);
+    void ReloadComponents();
     void Edited(std::size_t byte, UINT delay = 170) {
         fences_.Invalidate(byte);
         Changed(delay);
@@ -45,6 +46,8 @@ private:
     int widthTwips_ = 0;
     std::stop_source stop_;
     std::future<MarkdownPage> parsing_;
+    std::future<diagrams::Batch> rendering_;
+    std::shared_ptr<const diagrams::Batch> cache_;
     std::size_t begin_ = 0, end_ = 0, length_ = 0;
     std::size_t refreshBefore_ = 0, refreshAfter_ = 0;
     bool ole_ = false, pictures_ = false;
